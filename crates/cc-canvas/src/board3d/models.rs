@@ -144,8 +144,8 @@ fn position(m: &Model3d, f: &Placed, scene: &Scene) -> Affine {
         // Scaled first, then turned clockwise around x, y and z.
         let mut v = [0.0; 3];
         v[k] = m.scale[k];
-        for axis in 0..3 {
-            let (s, c) = (-m.rotate[axis]).to_radians().sin_cos();
+        for (axis, angle) in m.rotate.iter().enumerate() {
+            let (s, c) = (-angle).to_radians().sin_cos();
             let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
             (v[a], v[b]) = (v[a] * c - v[b] * s, v[a] * s + v[b] * c);
         }

@@ -999,8 +999,8 @@ fn cells(ui: &mut Ui, t: &mut Table, s: &mut AppState, grid: Id) {
         let (rows, columns) = t.selection();
         let first = (view.top() / Tokens::ROW).max(0.0) as usize;
         let last = ((view.bottom() / Tokens::ROW).ceil() as usize).min(t.down.len());
-        for i in first..last {
-            let row = &t.rows[t.down[i]];
+        for (i, down) in t.down.iter().enumerate().take(last).skip(first) {
+            let row = &t.rows[*down];
             for (n, c) in t.across.iter().enumerate() {
                 let rect = rect_of(origin, i, n);
                 if !seen.intersects(rect) {

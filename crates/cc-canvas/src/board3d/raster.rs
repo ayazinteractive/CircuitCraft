@@ -182,8 +182,8 @@ fn place(
                 color: shade(*color, k),
             });
             let band = |y: f32| (y.max(0.0) as usize / high).min(bands - 1);
-            for b in band(y0)..=band(y1) {
-                out.bands[b].push(id);
+            for b in &mut out.bands[band(y0)..=band(y1)] {
+                b.push(id);
             }
         }
     }
