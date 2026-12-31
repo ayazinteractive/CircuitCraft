@@ -30,6 +30,8 @@ enum Window {
         found: Vec<String>,
     },
     Preferences(preferences::Page),
+    /// What an import left out or changed.
+    Notes(Vec<String>),
     /// The project has changes that would be lost.
     Unsaved(Next),
 }
@@ -100,16 +102,8 @@ pub fn run(project: Option<PathBuf>) -> Result<(), String> {
             app.s.chat.open = std::env::var_os("CIRCUITCRAFT_CHAT").is_some();
             app.workspace = workspace;
             app.screenshot = screenshot;
-            let opened = project.is_some_and(|dir| {
-                // The user may name the folder or the project file inside it.
-                let file = dir.file_name().is_some_and(|n| n == "project.ccraft");
-                let dir = dir
-                    .parent()
-                    .filter(|_| file)
-                    .map_or(dir.clone(), Into::into);
-                let dir = std::path::absolute(&dir).unwrap_or(dir);
-                app.s.replace("project.open", json!({ "path": dir }))
-            });
+            app.s.picker = Some(crate::pick::native);
+            let opened = project.is_some_and(|path| app.open_project(&path));
             if asked.is_err() && app.screenshot.is_none() && !opened {
                 app.command("app.home");
             }
@@ -233,7 +227,7 @@ impl App {
         }
         let done = match &next {
             Next::Command(id) => self.s.replace(id, json!({})),
-            Next::Open(path) => self.s.replace("project.open", json!({ "path": path })),
+            Next::Open(path) => self.open_project(path.as_ref()),
             Next::Close => {
                 if let Some(ctx) = ctx {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -244,6 +238,19 @@ impl App {
         if done {
             self.window = None;
         }
+    }
+
+    /// The path is a project folder, the project file inside it, or a KiCad file.
+    fn open_project(&mut self, path: &std::path::Path) -> bool {
+        let path = std::path::absolute(path).unwrap_or(path.into());
+        let kind = path.extension().and_then(|e| e.to_str());
+        if matches!(kind, Some("kicad_pro" | "kicad_sch" | "kicad_pcb")) {
+            let q = json!({ "path": path });
+            return self.s.replace("project.import_kicad", q);
+        }
+        let file = path.file_name().is_some_and(|n| n == "project.ccraft");
+        let dir = path.parent().filter(|_| file).unwrap_or(&path);
+        self.s.replace("project.open", json!({ "path": dir }))
     }
 
     fn command(&mut self, id: &str) {
@@ -265,6 +272,12 @@ impl App {
         match id {
             "project.save" => self.s.save(),
             "project.new" | "project.sample" => self.go_on(Next::Command(id.into()), None),
+            "app.save_as" => self.s.save_as(),
+            "project.open" if self.s.picker.is_some() => {
+                if let Some(path) = self.s.pick(crate::pick::Pick::Project) {
+                    self.go_on(Next::Open(path.to_string_lossy().into_owned()), None);
+                }
+            }
             "project.open" => {
                 let found = crate::state::projects_dir()
                     .map(|d| crate::state::projects_in(&d))
@@ -435,6 +448,9 @@ impl App {
     }
 
     fn window(&mut self, ctx: &egui::Context) {
+        if !self.s.notes.is_empty() {
+            self.window = Some(Window::Notes(std::mem::take(&mut self.s.notes)));
+        }
         let Some(mut window) = self.window.take() else {
             return;
         };
@@ -470,6 +486,23 @@ impl App {
                         chosen = Some(expand_home(path.trim()));
                     }
                     next = chosen.map(Next::Open);
+                })
+            }
+            Window::Notes(notes) => {
+                cc_ui::shell::window(ctx, "notes", t("Imported with changes"), 640.0, |ui| {
+                    ui.label(t(
+                        "The project is open. These things differ from the KiCad files:",
+                    ));
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for n in notes.iter() {
+                                ui.add(egui::Label::new(format!("•  {n}")).wrap());
+                                ui.add_space(4.0);
+                            }
+                        });
                 })
             }
             Window::Preferences(page) => {

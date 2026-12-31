@@ -21,6 +21,7 @@ cc-ui.workspace = true
 cc-canvas.workspace = true
 egui.workspace = true
 eframe.workspace = true
+rfd.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 cc-mcp.workspace = true

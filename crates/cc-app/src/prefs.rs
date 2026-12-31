@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 const VERSION: u32 = 1;
 const RECENT: usize = 8;
 /// Shell actions that are not project commands: id, label, default key.
-pub const APP_ACTIONS: [(&str, &str, &str); 7] = [
+pub const APP_ACTIONS: [(&str, &str, &str); 8] = [
     ("app.search", "Search", "Cmd+K"),
     ("app.preferences", "Preferences", "Cmd+,"),
+    ("app.save_as", "Save project as…", "Cmd+Shift+S"),
     ("app.left_dock", "Show or hide the left panel", "Cmd+1"),
     ("app.right_dock", "Show or hide the right panel", "Cmd+2"),
     ("app.assistant", "Show or hide the assistant", "Cmd+J"),

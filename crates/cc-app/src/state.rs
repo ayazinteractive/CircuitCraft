@@ -46,8 +46,12 @@ pub struct AppState {
     pub action: Option<(&'static str, &'static str)>,
     /// Set by a workspace to open another one; the shell switches after drawing and clears it.
     pub go: Option<Workspace>,
+    /// What an import left out or changed; the shell shows it and clears it.
+    pub notes: Vec<String>,
     pub libraries: Libraries,
     pub work: Option<Work>,
+    /// The file dialogs; none in tests, where a path is typed instead.
+    pub picker: Option<crate::pick::Picker>,
     /// The folder the project is saved in; none if it was never saved.
     pub path: Option<std::path::PathBuf>,
     pub saved_revision: u64,
@@ -138,6 +142,8 @@ impl AppState {
     pub fn new(session: Session) -> Self {
         let mut s = AppState {
             path: None,
+            picker: None,
+            notes: Vec::new(),
             saved_revision: session.revision(),
             session,
             schematic: Default::default(),
@@ -343,8 +349,33 @@ impl AppState {
     pub fn dirty(&self) -> bool {
         self.session.revision() != self.saved_revision
     }
-    /// Without a path, picks an unused folder name under `~/Documents/CircuitCraft`.
+    /// Asks the user for a path; `None` if they cancel or there are no dialogs.
+    pub fn pick(&self, what: crate::pick::Pick) -> Option<std::path::PathBuf> {
+        let near = self.path.as_ref().and_then(|p| Some(p.parent()?.into()));
+        let start = near.or_else(projects_dir).unwrap_or_default();
+        if what == crate::pick::Pick::SaveAs {
+            // The dialog falls back to another folder if this one is missing.
+            let _ = std::fs::create_dir_all(&start);
+        }
+        self.picker?(what, &start)
+    }
+    /// Saves into a new folder, which becomes the project's own.
+    pub fn save_as(&mut self) {
+        let Some(path) = self.pick(crate::pick::Pick::SaveAs) else {
+            return;
+        };
+        // The dialog has asked before replacing a project.
+        let replace = path.join("project.ccraft").exists();
+        if replace && Some(&path) == self.path.as_ref() {
+            return self.save();
+        }
+        self.save_to(path, replace);
+    }
+    /// The first save asks for a place; without dialogs it takes an unused name under `~/Documents/CircuitCraft`.
     pub fn save(&mut self) {
+        if self.path.is_none() && self.picker.is_some() {
+            return self.save_as();
+        }
         let path = match &self.path {
             Some(p) => p.clone(),
             None => {
@@ -356,8 +387,10 @@ impl AppState {
             }
         };
         // Overwriting is allowed only in the project's own folder.
-        let params =
-            serde_json::json!({ "path": path.to_string_lossy(), "overwrite": self.path.is_some() });
+        self.save_to(path, self.path.is_some());
+    }
+    fn save_to(&mut self, path: std::path::PathBuf, overwrite: bool) {
+        let params = serde_json::json!({ "path": path.to_string_lossy(), "overwrite": overwrite });
         if self.run("project.save", params).is_some() {
             self.saved_revision = self.session.revision();
             self.notice = Some(format!("Saved: {}", path.display()));
@@ -374,7 +407,8 @@ impl AppState {
         );
         self.warned.replace(now.clone()) == Some(now)
     }
-    /// Replaces the project (`project.new`, `project.sample`, `project.open`) unless it has unsaved changes.
+    /// Replaces the project (`project.new`, `project.sample`, `project.open`, `project.import_kicad`) unless it has
+    /// unsaved changes.
     pub fn replace(&mut self, id: &str, params: Value) -> bool {
         if self.dirty() {
             self.notice = Some("Save the project first (Cmd+S).".into());
@@ -387,16 +421,26 @@ impl AppState {
             );
             return false;
         }
-        let path = params["path"].as_str().map(std::path::PathBuf::from);
-        if self.run(id, params).is_none() {
+        let import = id == "project.import_kicad";
+        let path = params["path"].as_str().filter(|_| !import);
+        let path = path.map(std::path::PathBuf::from);
+        let Some(reply) = self.run(id, params) else {
             return false;
-        }
+        };
         if let Some(path) = &path {
             self.prefs.remember(path);
         }
         self.path = path;
         self.session.forget_history();
         self.saved_revision = self.session.revision();
+        if import {
+            // It is not saved as a project of ours yet.
+            self.saved_revision = u64::MAX;
+            let notes = reply["warnings"].as_array().into_iter().flatten();
+            self.notes = notes
+                .filter_map(|n| Some(n.as_str()?.to_string()))
+                .collect();
+        }
         self.library = Default::default();
         self.schematic.selected.clear();
         self.schematic.fitted = false;

@@ -81,6 +81,7 @@ impl Palette {
                 "app.right_dock" => "panel_right",
                 "app.assistant" => "assistant",
                 "app.home" => "home",
+                "app.save_as" => "save",
                 "app.theme" => "theme",
                 _ => "settings",
             };

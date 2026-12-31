@@ -39,7 +39,12 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str) -> Option<Eve
                     .into_iter()
                     .enumerate()
                     {
-                        if forms::push_button(ui, t(label), i == 0) {
+                        let button = ui.scope(|ui| forms::push_button(ui, t(label), i == 0));
+                        if id == "project.open" {
+                            let text = t("A CircuitCraft or KiCad project");
+                            button.response.on_hover_text(text);
+                        }
+                        if button.inner {
                             event = Some(Event::Command(id));
                         }
                     }

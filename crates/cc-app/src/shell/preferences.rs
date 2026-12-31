@@ -157,6 +157,13 @@ impl Page {
             && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             let add = forms::push_button(ui, t("Add folder"), true);
+            if s.picker.is_some()
+                && forms::push_button(ui, t("Browse…"), false)
+                && let Some(path) = s.pick(crate::pick::Pick::Folder)
+            {
+                self.folder = path.to_string_lossy().into_owned();
+                self.add(&mut s.prefs, &found);
+            }
             if (add || entered) && !self.folder.trim().is_empty() {
                 self.add(&mut s.prefs, &found);
             }

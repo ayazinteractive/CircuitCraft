@@ -416,3 +416,47 @@ fn png_is_written() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(&bytes[..4], b"\x89PNG");
 }
+
+#[test]
+fn a_kicad_project_is_opened_and_saved_as_ours() {
+    let (mut app, ctx) = (app(), egui::Context::default());
+    let dir = std::env::temp_dir().join(format!("cc-shell-kicad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("lamp.kicad_pcb");
+    let board = cc_kicad_text(&mut app, &file);
+    assert!(board.contains("kicad_pcb"));
+    assert!(app.open_project(&file), "{:?}", app.s.notice);
+    // Nothing of ours is on disk yet.
+    assert!(app.s.dirty() && app.s.path.is_none() && !app.s.session.can_undo());
+    app.s.notes = vec!["A rule area was left out".into()];
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let texts = frame(&mut app, &ctx, vec![]);
+    at(&texts, "Imported with changes");
+    press(&mut app, &ctx, Key::Escape, Modifiers::NONE);
+    assert_eq!(app.window, None);
+    // The first save asks where; a cancelled dialog saves nothing.
+    app.s.picker = Some(|_, _| None);
+    app.command("project.save");
+    assert!(app.s.dirty() && app.s.path.is_none());
+    app.s.picker = Some(|what, _| {
+        assert_eq!(what, crate::pick::Pick::SaveAs);
+        Some(std::env::temp_dir().join(format!("cc-shell-kicad-{}/ours", std::process::id())))
+    });
+    app.command("project.save");
+    assert_eq!(app.s.path, Some(dir.join("ours")), "{:?}", app.s.notice);
+    assert!(!app.s.dirty() && dir.join("ours/project.ccraft").exists());
+    // The project file itself opens the folder.
+    assert!(app.open_project(&dir.join("ours/project.ccraft")));
+    assert_eq!(app.s.path, Some(dir.join("ours")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// Writes the sample's board as KiCad does and marks the sample as saved.
+fn cc_kicad_text(app: &mut App, file: &std::path::Path) -> String {
+    app.s
+        .run("export.kicad_pcb", json!({"path": file}))
+        .unwrap();
+    app.s.saved_revision = app.s.session.revision();
+    std::fs::read_to_string(file).unwrap()
+}
