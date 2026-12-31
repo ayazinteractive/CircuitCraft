@@ -1,11 +1,14 @@
 //! KiCad formats; written only from published documentation.
-/// Shared source, not a copy: neither crate depends on the other.
+mod footprint;
 mod sexp;
+mod symbol;
 use cc_fab::common;
 use cc_model::*;
+pub use footprint::{pad_count, parse_footprint};
 use sexp::S;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+pub use symbol::{SymbolHeader, parse_symbol, parse_symbols, symbol_headers};
 
 /// KiCad 8 layer numbers; the cc-model constants use them too. 0..=31 are copper.
 const TECH: [&str; 18] = [
@@ -28,6 +31,8 @@ const TECH: [&str; 18] = [
     "B.Fab",
     "F.Fab",
 ];
+/// Zones from this priority on are teardrops; the same number as `cc_drc::TEARDROP`, which this crate cannot see.
+const TEARDROP: u32 = 1_000_000;
 fn layer_name(l: LayerId) -> Result<String, String> {
     match l.0 {
         0 => Ok("F.Cu".into()),
@@ -83,29 +88,32 @@ fn ring(mut p: Vec<Pt>, filled: bool) -> Vec<DrawingKind> {
     p.extend(p.first().copied());
     lines(&p)
 }
-/// Shared body for symbol, footprint and pad drawings; an unknown item returns empty.
-fn graphic(s: &S) -> Result<Vec<DrawingKind>, String> {
-    let filled = s.get("fill").is_some_and(|f| {
+fn filled(s: &S) -> bool {
+    s.get("fill").is_some_and(|f| {
         let v = f.get("type").unwrap_or(f).arg(1);
         matches!(v, "yes" | "solid" | "outline")
-    });
+    })
+}
+/// Shared body for symbol, footprint and pad drawings; an unknown item returns empty.
+fn graphic(s: &S) -> Result<Vec<DrawingKind>, String> {
+    let filled = filled(s);
     Ok(match s.head() {
         "polyline" if !filled => lines(&points(s)?),
         "polyline" | "fp_poly" => ring(points(s)?, filled),
-        "fp_line" => lines(&[s.pt_of("start")?, s.pt_of("end")?]),
-        "rectangle" | "fp_rect" => {
+        "fp_line" | "gr_line" => lines(&[s.pt_of("start")?, s.pt_of("end")?]),
+        "rectangle" | "fp_rect" | "gr_rect" => {
             let (a, b) = (s.pt_of("start")?, s.pt_of("end")?);
             ring(
                 vec![a, Pt { x: b.x, y: a.y }, b, Pt { x: a.x, y: b.y }],
                 filled,
             )
         }
-        "arc" | "fp_arc" => vec![DrawingKind::Seg(Seg::Arc {
+        "arc" | "fp_arc" | "gr_arc" => vec![DrawingKind::Seg(Seg::Arc {
             a: s.pt_of("start")?,
             mid: s.pt_of("mid")?,
             b: s.pt_of("end")?,
         })],
-        "circle" | "fp_circle" => {
+        "circle" | "fp_circle" | "gr_circle" => {
             let c = s.pt_of("center")?;
             let r = match s.get("radius") {
                 Some(r) => Nm::mm(r.num(1)?),
@@ -113,8 +121,35 @@ fn graphic(s: &S) -> Result<Vec<DrawingKind>, String> {
             };
             vec![DrawingKind::Circle { c, r }]
         }
+        "bezier" | "fp_curve" => match points(s)?.as_slice() {
+            &[a, b, c, d] => lines(&bezier([a, b, c, d])),
+            _ => vec![],
+        },
+        "text_box" => match (s.pt_of("at"), s.pt_of("size")) {
+            (Ok(a), Ok(size)) => {
+                let b = a + size;
+                ring(
+                    vec![a, Pt { x: b.x, y: a.y }, b, Pt { x: a.x, y: b.y }],
+                    false,
+                )
+            }
+            _ => vec![],
+        },
         _ => vec![],
     })
+}
+fn bezier(p: [Pt; 4]) -> Vec<Pt> {
+    let at = |i: i32| {
+        let t = f64::from(i) / 16.0;
+        let u = 1.0 - t;
+        let k = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+        let sum = |f: fn(&Pt) -> i64| -> i64 {
+            let v: f64 = p.iter().zip(k).map(|(p, k)| f(p) as f64 * k).sum();
+            v.round() as i64
+        };
+        Pt::new(sum(|p| p.x.0), sum(|p| p.y.0))
+    };
+    (0..=16).map(at).collect()
 }
 fn map_pts(k: &mut DrawingKind, f: impl Fn(Pt) -> Pt) {
     match k {
@@ -130,200 +165,76 @@ fn map_pts(k: &mut DrawingKind, f: impl Fn(Pt) -> Pt) {
     }
 }
 
-pub fn parse_symbols(s: &str) -> Result<Vec<Part>, String> {
-    let root = sexp::parse(s)?;
-    if root.head() != "kicad_symbol_lib" {
-        return Err("not a KiCad symbol library".into());
+/// (left top, right bottom)
+fn bounds(k: &DrawingKind) -> Option<(Pt, Pt)> {
+    let mut all = Vec::new();
+    match k {
+        DrawingKind::Seg(Seg::Line { a, b }) => all.extend([*a, *b]),
+        DrawingKind::Seg(Seg::Arc { a, mid, b }) => all.extend([*a, *mid, *b]),
+        DrawingKind::Circle { c, r } => {
+            let r = Pt { x: *r, y: *r };
+            all.extend([*c - r, *c + r]);
+        }
+        DrawingKind::Text { at, .. } => all.push(*at),
+        DrawingKind::Poly(p) => all.extend(&p.outer),
     }
-    let by_name: BTreeMap<&str, &S> = root.all("symbol").map(|s| (s.arg(1), s)).collect();
-    root.all("symbol")
-        .map(|sym| {
-            let mut chain = vec![sym];
-            let mut base = sym;
-            while let Some(e) = base.get("extends") {
-                base = by_name
-                    .get(e.arg(1))
-                    .ok_or_else(|| format!("base symbol is missing: {}", e.arg(1)))?;
-                if chain.len() > 16 {
-                    return Err(format!("extends cycle: {}", sym.arg(1)));
-                }
-                chain.push(base);
-            }
-            let mut part = Part {
-                name: sym.arg(1).into(),
-                ..Part::default()
-            };
-            for p in chain.iter().rev().flat_map(|s| s.all("property")) {
-                part.fields.insert(p.arg(1).into(), p.arg(2).into());
-            }
-            part.prefix = part.fields.remove("Reference").unwrap_or_default();
-            symbol_body(base, &mut part).map_err(|e| format!("{}: {e}", part.name))?;
-            Ok(part)
-        })
-        .collect()
+    Some((
+        Pt {
+            x: all.iter().map(|p| p.x).min()?,
+            y: all.iter().map(|p| p.y).min()?,
+        },
+        Pt {
+            x: all.iter().map(|p| p.x).max()?,
+            y: all.iter().map(|p| p.y).max()?,
+        },
+    ))
+}
+/// `(hide yes)`, or the bare word in older files; for texts it may stand in the effects.
+fn hidden(s: &S) -> bool {
+    let own = |s: &S| {
+        s.items().iter().any(|i| i.text() == "hide")
+            || s.get("hide").is_some_and(|h| h.arg(1) != "no")
+    };
+    own(s) || s.get("effects").is_some_and(own)
+}
+/// Texts are centred in the model. `down`: 1 if y points down in the file, otherwise -1.
+fn text(s: &S, words: &str, rot: Angle, down: i64) -> Result<Option<DrawingKind>, String> {
+    if words.trim().is_empty() || hidden(s) {
+        return Ok(None);
+    }
+    let effects = s.get("effects");
+    let size = effects
+        .and_then(|e| e.get("font"))
+        .and_then(|f| f.get("size"));
+    let height = Nm::mm(size.map_or(Ok(1.27), |v| v.num(1))?);
+    let side = |name| {
+        let j = effects.and_then(|e| e.get("justify"));
+        i64::from(j.is_some_and(|j| j.items().iter().any(|i| i.text() == name)))
+    };
+    // shortcut: a character counts as 0.8 of its height; measure the font when justified texts look misplaced
+    let half = height.0 * 2 / 5 * words.chars().count().min(1000) as i64;
+    let shift = Pt::new(
+        (side("left") - side("right")) * half,
+        (side("top") - side("bottom")) * height.0 / 2,
+    );
+    let shift = cc_geom::place(shift, Pt::default(), rot, false);
+    Ok(Some(DrawingKind::Text {
+        at: s.pt_of("at")? + Pt::new(shift.x.0, shift.y.0 * down),
+        text: words.into(),
+        height,
+        rot,
+    }))
 }
 
-fn symbol_body(sym: &S, part: &mut Part) -> Result<(), String> {
-    let mut units: BTreeMap<u32, (Vec<Pin>, Vec<Drawing>)> = BTreeMap::new();
-    for body in sym.all("symbol") {
-        // Name: <symbol>_<unit>_<style>; style 2 is the De Morgan view.
-        let mut tail = body.arg(1).rsplit('_');
-        let style = tail.next().unwrap_or("");
-        let unit = tail.next().and_then(|u| u.parse().ok()).unwrap_or(0);
-        if !matches!(style, "0" | "1") {
-            continue;
-        }
-        let (pins, drawings) = units.entry(unit).or_default();
-        for item in body.items() {
-            let width = item.width()?;
-            let mut kinds = graphic(item)?;
-            if item.head() == "pin" {
-                let at = item.need("at")?;
-                let mut pin = Pin {
-                    number: item.need("number")?.arg(1).into(),
-                    name: item.need("name")?.arg(1).into(),
-                    at: at.pt()?,
-                    dir: angle(at)?,
-                    kind: match item.arg(1) {
-                        "input" => PinKind::Input,
-                        "output" | "tri_state" => PinKind::Output,
-                        "bidirectional" => PinKind::Bidirectional,
-                        "power_in" => PinKind::PowerIn,
-                        "power_out" => PinKind::PowerOut,
-                        "open_collector" => PinKind::OpenCollector,
-                        "no_connect" => PinKind::NoConnect,
-                        _ => PinKind::Passive,
-                    },
-                };
-                let len = Nm::mm(item.get("length").map_or(Ok(0.0), |l| l.num(1))?);
-                // In the file y points up: the y of the rotation is negated here, and everything is flipped together below.
-                let d = cc_geom::place(Pt { x: len, y: Nm(0) }, Pt::new(0, 0), pin.dir, false);
-                if len.0 > 0 {
-                    kinds = lines(&[pin.at, pin.at + Pt::new(d.x.0, -d.y.0)]);
-                }
-                // In KiCad the angle points to the body, in the model away from it.
-                pin.dir = Angle((pin.dir.0.rem_euclid(360_000) + 180_000) % 360_000);
-                pins.push(pin);
-            }
-            drawings.extend(kinds.into_iter().map(|kind| Drawing {
-                layer: LayerId::default(),
-                width,
-                kind,
-            }));
-        }
-    }
-    // The model has no units: multi-unit symbols are stacked vertically so that they do not overlap.
-    let mut next_top: Option<i64> = None;
-    for (unit, (mut pins, mut drawings)) in units {
-        let mut ys = Vec::new();
-        for d in &mut drawings {
-            map_pts(&mut d.kind, |p| Pt::new(p.x.0, -p.y.0));
-            let mut k = d.kind.clone();
-            let seen = std::cell::RefCell::new(Vec::new());
-            map_pts(&mut k, |p| {
-                seen.borrow_mut().push(p.y.0);
-                p
-            });
-            ys.extend(seen.into_inner());
-        }
-        for p in &mut pins {
-            p.at = Pt::new(p.at.x.0, -p.at.y.0);
-            ys.push(p.at.y.0);
-        }
-        if unit > 0 {
-            let lo = ys.iter().min().copied().unwrap_or(0);
-            let hi = ys.iter().max().copied().unwrap_or(0);
-            const GRID: i64 = 1_270_000;
-            let dy = next_top.map_or(0, |t| ((t - lo) / GRID + 1) * GRID);
-            next_top = Some(hi + dy + 2 * GRID);
-            let shift = |p: Pt| p + Pt::new(0, dy);
-            drawings
-                .iter_mut()
-                .for_each(|d| map_pts(&mut d.kind, shift));
-            pins.iter_mut().for_each(|p| p.at = shift(p.at));
-        }
-        part.pins.extend(pins);
-        part.drawings.extend(drawings);
-    }
-    Ok(())
-}
-
-pub fn parse_footprint(s: &str) -> Result<Footprint, String> {
+/// The entries of a `sym-lib-table` or `fp-lib-table` as (type, path); switched-off ones are left out.
+pub fn library_table(s: &str) -> Result<Vec<(String, String)>, String> {
     let root = sexp::parse(s)?;
-    if !matches!(root.head(), "footprint" | "module") {
-        return Err("not a KiCad footprint".into());
+    if !matches!(root.head(), "sym_lib_table" | "fp_lib_table") {
+        return Err("not a KiCad library table".into());
     }
-    let mut out = Footprint {
-        name: root.arg(1).into(),
-        ..Footprint::default()
-    };
-    for item in root.items() {
-        if item.head() == "pad" {
-            out.pads
-                .push(pad(item).map_err(|e| format!("pad {}: {e}", item.arg(1)))?);
-            continue;
-        }
-        let Some(layer) = item
-            .get("layer")
-            .and_then(|l| layer_ids(l.arg(1)).first().copied())
-        else {
-            continue;
-        };
-        let width = item.width()?;
-        out.drawings.extend(
-            graphic(item)?
-                .into_iter()
-                .map(|kind| Drawing { layer, width, kind }),
-        );
-    }
-    Ok(out)
-}
-// shortcut: drill offset and trapezoid delta are ignored; only the first polygon of a custom pad is read.
-fn pad(s: &S) -> Result<Pad, String> {
-    let at = s.need("at")?;
-    let size = s.pt_of("size")?;
-    let shape = match s.arg(3) {
-        "circle" => PadShape::Round,
-        "oval" => PadShape::Oval,
-        "roundrect" => PadShape::RoundRect {
-            radius: Nm::mm(
-                size.x.to_mm().min(size.y.to_mm())
-                    * s.get("roundrect_rratio").map_or(Ok(0.25), |r| r.num(1))?,
-            ),
-        },
-        "custom" => match s.get("primitives").and_then(|p| p.get("gr_poly")) {
-            Some(p) => PadShape::Polygon(points(p)?),
-            None => PadShape::Rect,
-        },
-        _ => PadShape::Rect,
-    };
-    let drill = match s.get("drill") {
-        Some(d) if d.arg(1) == "oval" => {
-            let x = d.num(2)?;
-            let y = if d.arg(3).is_empty() { x } else { d.num(3)? };
-            Some(Pt::mm(x, y))
-        }
-        Some(d) if !d.arg(1).is_empty() => Some(Pt::mm(d.num(1)?, d.num(1)?)),
-        _ => None,
-    };
-    Ok(Pad {
-        number: s.arg(1).into(),
-        at: at.pt()?,
-        rot: angle(at)?,
-        size,
-        shape,
-        drill: drill.map(|size| Drill {
-            size,
-            plated: s.arg(2) != "np_thru_hole",
-        }),
-        layers: s
-            .need("layers")?
-            .items()
-            .iter()
-            .skip(1)
-            .flat_map(|l| layer_ids(l.text()))
-            .collect(),
-    })
+    let word = |l: &S, key: &str| l.get(key).map_or("", |v| v.arg(1)).to_string();
+    let used = root.all("lib").filter(|l| l.get("disabled").is_none());
+    Ok(used.map(|l| (word(l, "type"), word(l, "uri"))).collect())
 }
 
 fn q(s: &str) -> String {
@@ -476,7 +387,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
     }
     for (id, at) in common::designators(b) {
         if let Some(f) = b.footprints.get(&id) {
-            footprint(&mut o, f, at, &nets)?;
+            footprint(&mut o, f, at, &nets, value(p, f))?;
         }
     }
     for d in &b.outline {
@@ -520,6 +431,8 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
     for z in b.zones.values() {
         let layers: Result<Vec<_>, _> = z.layers.iter().map(|l| layer_name(*l)).collect();
         let layers: Vec<_> = layers?.iter().map(|l| q(l)).collect();
+        // A teardrop only works if it is joined to its pad without thermal gaps.
+        let solid = if z.priority >= TEARDROP { " yes" } else { "" };
         let body = if z.keepout {
             "(keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))"
         } else {
@@ -541,7 +454,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
         }
         let _ = writeln!(
             o,
-            "(zone (net {}) (net_name {}) (layers {}) (hatch edge 0.5) (priority {}) (connect_pads (clearance 0.2)) (min_thickness 0.25) (filled_areas_thickness no) {body} (polygon {}){fill})",
+            "(zone (net {}) (net_name {}) (layers {}) (hatch edge 0.5) (priority {}) (connect_pads{solid} (clearance 0.2)) (min_thickness 0.25) (filled_areas_thickness no) {body} (polygon {}){fill})",
             net(&z.net),
             q(z.net.as_ref().map_or("", |n| &n.0)),
             layers.join(" "),
@@ -553,11 +466,23 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
     Ok(o)
 }
 
+/// The value of the symbol, or the footprint's name for a part that has none.
+fn value<'a>(p: &'a Project, f: &'a Placed) -> &'a str {
+    let symbol = f.symbol.as_ref();
+    let symbol = symbol.and_then(|id| p.sheets.values().find_map(|s| s.symbols.get(id)));
+    symbol
+        .and_then(|s| {
+            let part = || p.parts.get(&s.part)?.fields.get("value");
+            s.fields.get("value").or_else(part)
+        })
+        .map_or(&f.footprint.name, |v| v)
+}
 fn footprint(
     o: &mut String,
     f: &Placed,
     label: Pt,
     nets: &BTreeMap<&str, usize>,
+    value: &str,
 ) -> Result<(), String> {
     // In the file, items on the back are already mirrored; the pad angle is absolute.
     let side = |l: LayerId| if f.back { flip(l) } else { l };
@@ -579,8 +504,8 @@ fn footprint(
     let label = cc_geom::place(label - f.at, Pt::default(), Angle(-f.rot.0), false);
     let size = common::HEIGHT.to_mm();
     for (key, val, layer, at, turn) in [
-        ("Reference", &f.designator, F_SILK, label, 0),
-        ("Value", &f.footprint.name, LayerId(49), above, f.rot.0),
+        ("Reference", f.designator.as_str(), F_SILK, label, 0),
+        ("Value", value, LayerId(49), above, f.rot.0),
     ] {
         let _ = writeln!(
             o,
@@ -620,7 +545,10 @@ fn footprint(
                 ("roundrect", format!(" (roundrect_rratio {ratio})"))
             }
             PadShape::Polygon(v) => {
-                size = Pt::mm(0.1, 0.1);
+                // The anchor is copper too: the hole hides it, a smaller one would hide the hole in plots.
+                let d = p.drill.as_ref().map(|d| d.size.x.min(d.size.y));
+                let d = d.unwrap_or(Nm(100_000));
+                size = Pt { x: d, y: d };
                 let v: Vec<_> = v.iter().map(|q| local(*q)).collect();
                 (
                     "custom",
@@ -664,6 +592,17 @@ fn footprint(
             deg(f.rot.0 + turn(p.rot.0)),
             xy(size),
             layers.join(" ")
+        );
+    }
+    for m in &f.footprint.models {
+        let xyz = |v: [f64; 3]| format!("(xyz {} {} {})", v[0], v[1], v[2]);
+        let _ = writeln!(
+            o,
+            "(model {} (offset {}) (scale {}) (rotate {}))",
+            q(&m.path),
+            xyz(m.offset),
+            xyz(m.scale),
+            xyz(m.rotate)
         );
     }
     o.push_str(")\n");

@@ -69,7 +69,7 @@ fn pad(number: usize, x: f64, y: f64, w: f64, h: f64) -> Pad {
         size: Pt::mm(w, h),
         shape: PadShape::Rect,
         drill: None,
-        layers: vec![F_CU],
+        layers: vec![F_CU, F_MASK, F_PASTE],
     }
 }
 fn footprint(name: &str, pads: Vec<Pad>, half: (f64, f64), silk: &[Pt], height: f64) -> Footprint {
@@ -85,6 +85,7 @@ fn footprint(name: &str, pads: Vec<Pad>, half: (f64, f64), silk: &[Pt], height: 
         pads,
         drawings,
         height: Nm::mm(height),
+        models: Vec::new(),
     }
 }
 fn chip() -> Footprint {
@@ -121,7 +122,7 @@ fn header() -> Footprint {
                 size: Pt::mm(1.0, 1.0),
                 plated: true,
             }),
-            layers: vec![F_CU, B_CU],
+            layers: vec![F_CU, B_CU, F_MASK, B_MASK],
             ..pad(n, x, 0.0, 1.7, 1.7)
         })
         .collect();

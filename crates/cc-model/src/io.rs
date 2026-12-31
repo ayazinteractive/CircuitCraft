@@ -5,7 +5,8 @@ use serde_json::Value;
 use std::{fs, io::Write, path::Path};
 
 /// The format this version writes, and the newest one it can read.
-pub const FORMAT: u32 = 1;
+/// 2: a pad lists its mask and paste openings; format 1 left them unsaid.
+pub const FORMAT: u32 = 2;
 const MANIFEST: &str = "project.ccraft";
 /// While this file exists the `.tmp` files are complete and are the project; see `save`.
 const COMMITTED: &str = "save.commit";
@@ -24,6 +25,8 @@ struct Manifest {
     classes: BTreeMap<ClassId, NetClass>,
     rules: BTreeMap<RuleId, Rule>,
     analyses: BTreeMap<AnalysisId, Analysis>,
+    #[serde(default)]
+    info: BTreeMap<String, String>,
 }
 
 fn file(kind: &str, id: u128) -> String {
@@ -216,11 +219,12 @@ fn stage_all(p: &Project, dir: &Path) -> Result<(), String> {
         classes: p.classes.clone(),
         rules: p.rules.clone(),
         analyses: p.analyses.clone(),
+        info: p.info.clone(),
     };
     stage(dir, MANIFEST, &manifest)
 }
 /// Every child sheet exists, is used once and does not contain itself.
-fn check_tree(p: &Project) -> Result<(), String> {
+pub fn check_tree(p: &Project) -> Result<(), String> {
     let mut parent = BTreeMap::new();
     for (id, s) in &p.sheets {
         for c in &s.children {
@@ -245,7 +249,7 @@ pub fn load(dir: &Path) -> Result<Project, String> {
     let m: Manifest = read(dir, MANIFEST)?;
     let sheets = m.sheets.into_iter();
     let parts = m.parts.into_iter();
-    let p = Project {
+    let mut p = Project {
         format: m.format,
         name: m.name,
         root: m.root,
@@ -259,14 +263,57 @@ pub fn load(dir: &Path) -> Result<Project, String> {
         classes: m.classes,
         rules: m.rules,
         analyses: m.analyses,
+        info: m.info,
     };
     check_tree(&p)?;
+    if p.format < 2 {
+        let own = p.parts.values_mut().filter_map(|x| x.footprint.as_mut());
+        let placed = p.board.iter_mut().flat_map(|b| b.footprints.values_mut());
+        own.chain(placed.map(|f| &mut f.footprint))
+            .flat_map(|f| &mut f.pads)
+            .for_each(open_pad);
+    }
+    p.format = FORMAT;
     Ok(p)
+}
+/// What format 1 meant by a pad that listed copper only.
+fn open_pad(pad: &mut Pad) {
+    if pad
+        .layers
+        .iter()
+        .any(|l| [F_MASK, B_MASK, F_PASTE, B_PASTE].contains(l))
+    {
+        return;
+    }
+    for (cu, mask, paste) in [(F_CU, F_MASK, F_PASTE), (B_CU, B_MASK, B_PASTE)] {
+        if pad.layers.contains(&cu) {
+            pad.layers.push(mask);
+            if pad.drill.is_none() {
+                pad.layers.push(paste);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn format_1_pads_keep_their_openings() {
+        let dir = std::env::temp_dir().join(format!("cc-model-v1-{}", std::process::id()));
+        let mut p = samples::divider();
+        p.format = 1;
+        for q in p.parts.values_mut().filter_map(|q| q.footprint.as_mut()) {
+            q.pads
+                .iter_mut()
+                .for_each(|x| x.layers.retain(|l| l.0 <= B_CU.0));
+        }
+        save(&p, &dir).unwrap();
+        let back = load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(back.format, FORMAT);
+        assert_eq!(back.parts, samples::divider().parts);
+    }
     #[test]
     fn round_trip_and_rejections() {
         let base = std::env::temp_dir().join(format!("ccraft-{:032x}", SheetId::new().0));
@@ -291,7 +338,7 @@ mod tests {
             fs::write(a.join(n), old).unwrap();
             e
         };
-        assert!(edit(MANIFEST, "\"format\": 1", "\"format\": 2").contains("newer"));
+        assert!(edit(MANIFEST, "\"format\": 2", "\"format\": 99").contains("newer"));
         assert!(edit(&sheet, "\"mirror\"", "\"foreign\": 1, \"mirror\"").contains("foreign"));
         edit("board.json", "{", "");
         assert!(load(&a).is_ok());

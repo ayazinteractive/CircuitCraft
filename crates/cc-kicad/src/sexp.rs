@@ -1,22 +1,23 @@
-//! S-expression reader with a depth limit.
+//! S-expression reader with a depth limit. Atoms borrow from the text: the installed libraries are 400 MB.
 use cc_model::{Nm, Pt};
+use std::borrow::Cow;
 
 const MAX_DEPTH: usize = 64;
 
 #[derive(Debug)]
-pub enum S {
-    Atom(String),
-    List(Vec<S>),
+pub enum S<'t> {
+    Atom(Cow<'t, str>),
+    List(Vec<S<'t>>),
 }
 
-impl S {
+impl<'t> S<'t> {
     pub fn text(&self) -> &str {
         match self {
             S::Atom(s) => s,
             S::List(_) => "",
         }
     }
-    pub fn items(&self) -> &[S] {
+    pub fn items(&self) -> &[S<'t>] {
         match self {
             S::List(v) => v,
             S::Atom(_) => &[],
@@ -28,10 +29,10 @@ impl S {
     pub fn arg(&self, i: usize) -> &str {
         self.items().get(i).map_or("", S::text)
     }
-    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a S> {
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a S<'t>> {
         self.items().iter().filter(move |s| s.head() == name)
     }
-    pub fn get(&self, name: &str) -> Option<&S> {
+    pub fn get(&self, name: &str) -> Option<&S<'t>> {
         self.items().iter().find(|s| s.head() == name)
     }
     pub fn num(&self, i: usize) -> Result<f64, String> {
@@ -48,7 +49,7 @@ impl S {
     pub fn pt_of(&self, name: &str) -> Result<Pt, String> {
         self.need(name)?.pt()
     }
-    pub fn need(&self, name: &str) -> Result<&S, String> {
+    pub fn need(&self, name: &str) -> Result<&S<'t>, String> {
         self.get(name)
             .ok_or_else(|| format!("({name}) is missing in ({})", self.head()))
     }
@@ -60,50 +61,61 @@ impl S {
     }
 }
 
-pub fn parse(s: &str) -> Result<S, String> {
+pub fn parse(s: &str) -> Result<S<'_>, String> {
+    let s = s.trim_start_matches('\u{feff}');
+    let b = s.as_bytes();
     let mut stack: Vec<Vec<S>> = Vec::new();
-    let mut it = s.trim_start_matches('\u{feff}').chars().peekable();
     let mut root = None;
-    while let Some(c) = it.next() {
-        if c.is_whitespace() {
+    let mut i = 0;
+    // Every byte tested here is ASCII, so the slices below always fall on character borders.
+    while let Some(&c) = b.get(i) {
+        if c.is_ascii_whitespace() {
+            i += 1;
             continue;
         }
         if root.is_some() {
             return Err("extra data after the s-expression".into());
         }
+        i += 1;
         let done = match c {
-            '(' if stack.len() >= MAX_DEPTH => {
+            b'(' if stack.len() >= MAX_DEPTH => {
                 return Err("s-expression is nested too deeply".into());
             }
-            '(' => {
+            b'(' => {
                 stack.push(Vec::new());
                 continue;
             }
-            ')' => S::List(stack.pop().ok_or("unexpected ')'")?),
-            '"' => {
-                let mut t = String::new();
+            b')' => S::List(stack.pop().ok_or("unexpected ')'")?),
+            b'"' => {
+                let from = i;
+                let mut escaped = false;
                 loop {
-                    match it.next().ok_or("unterminated string")? {
-                        '"' => break,
-                        '\\' => t.push(match it.next().ok_or("unterminated string")? {
-                            'n' => '\n',
-                            'r' => '\r',
-                            't' => '\t',
-                            e => e,
-                        }),
-                        ch => t.push(ch),
+                    match b.get(i).ok_or("unterminated string")? {
+                        b'"' => break,
+                        b'\\' => {
+                            escaped = true;
+                            i += 2;
+                        }
+                        _ => i += 1,
                     }
                 }
-                S::Atom(t)
+                let raw = s.get(from..i).unwrap_or_default();
+                i += 1;
+                S::Atom(if escaped {
+                    unescape(raw).into()
+                } else {
+                    raw.into()
+                })
             }
             _ => {
-                let mut t = String::from(c);
-                while let Some(ch) =
-                    it.next_if(|ch| !ch.is_whitespace() && !matches!(ch, '(' | ')' | '"'))
+                let from = i - 1;
+                while b
+                    .get(i)
+                    .is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'(' | b')' | b'"'))
                 {
-                    t.push(ch);
+                    i += 1;
                 }
-                S::Atom(t)
+                S::Atom(s.get(from..i).unwrap_or_default().into())
             }
         };
         match stack.last_mut() {
@@ -115,4 +127,21 @@ pub fn parse(s: &str) -> Result<S, String> {
         return Err("missing ')'".into());
     }
     root.ok_or_else(|| "file is empty".into())
+}
+fn unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut it = raw.chars();
+    while let Some(c) = it.next() {
+        out.push(match c {
+            '\\' => match it.next() {
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some(e) => e,
+                None => break,
+            },
+            c => c,
+        });
+    }
+    out
 }

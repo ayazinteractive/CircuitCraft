@@ -50,6 +50,9 @@ pub struct Project {
     pub classes: BTreeMap<ClassId, NetClass>,
     pub rules: BTreeMap<RuleId, Rule>,
     pub analyses: BTreeMap<AnalysisId, Analysis>,
+    /// Title block fields: company, revision, author, date and any others.
+    #[serde(default)]
+    pub info: BTreeMap<String, String>,
 }
 
 // --- Schematic ---
@@ -62,6 +65,9 @@ pub struct Sheet {
     pub no_connects: Vec<Pt>,
     pub children: Vec<SheetRef>,
     pub shapes: BTreeMap<ShapeId, Drawing>,
+    /// Paper size of the drawing frame, such as "A4"; empty for no frame.
+    #[serde(default)]
+    pub paper: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheetRef {
@@ -134,6 +140,14 @@ pub struct SpiceModel {
     pub nodes: Vec<String>,
     pub card: Option<String>,
 }
+/// A 3D body as KiCad places it: millimetres and degrees.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Model3d {
+    pub path: String,
+    pub offset: [f64; 3],
+    pub scale: [f64; 3],
+    pub rotate: [f64; 3],
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Footprint {
@@ -141,6 +155,9 @@ pub struct Footprint {
     pub pads: Vec<Pad>,
     pub drawings: Vec<Drawing>,
     pub height: Nm,
+    /// 3D bodies by reference; the files are not copied into the project.
+    #[serde(default)]
+    pub models: Vec<Model3d>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -337,6 +354,10 @@ pub struct Finding {
 pub enum Item {
     /// A child sheet's box: the parent, then the child.
     Sheet(SheetId, SheetId),
+    /// A drawing on a sheet.
+    Shape(SheetId, ShapeId),
+    /// A drawing on the board, outside any footprint.
+    BoardShape(ShapeId),
     Symbol(SheetId, SymbolId),
     Wire(SheetId, WireId),
     Net(NetName),

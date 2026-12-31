@@ -543,6 +543,7 @@ dependencies = [
  "cc-canvas",
  "cc-engine",
  "cc-geom",
+ "cc-library",
  "cc-look",
  "cc-mcp",
  "cc-model",
@@ -571,6 +572,7 @@ dependencies = [
 name = "cc-drc"
 version = "0.1.0"
 dependencies = [
+ "cc-fab",
  "cc-geom",
  "cc-model",
  "rstar",
@@ -586,6 +588,7 @@ dependencies = [
  "cc-fab",
  "cc-geom",
  "cc-kicad",
+ "cc-library",
  "cc-model",
  "cc-net",
  "cc-pour",
@@ -623,6 +626,17 @@ version = "0.1.0"
 dependencies = [
  "cc-fab",
  "cc-geom",
+ "cc-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cc-library"
+version = "0.1.0"
+dependencies = [
+ "cc-geom",
+ "cc-kicad",
  "cc-model",
  "serde",
  "serde_json",
