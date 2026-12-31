@@ -515,11 +515,12 @@ fn every_way_a_permission_request_can_end() {
     c.answer_permission("5", Some("r2")).unwrap();
     assert!(c.answer_permission("5", None).is_err());
     c.answer_permission("\"5\"", Some("a1")).unwrap();
-    until(&mut c, |e| *e == ClientEvent::PermissionGone("6".into()));
-    until(
+    // Both may come at once.
+    let seen = until(
         &mut c,
         |e| matches!(e, ClientEvent::Permission { id, .. } if id == "7"),
     );
+    assert!(seen.contains(&ClientEvent::PermissionGone("6".into())));
     c.cancel().unwrap();
     let seen = until(&mut c, ended("cancelled"));
     // What arrives while the turn stops is shown; the error of the stop and the late question are not.
