@@ -36,8 +36,10 @@ iconutil -c icns "$dist/circuitcraft.iconset" -o "$app/Contents/Resources/circui
 rm -r "$dist/circuitcraft.iconset"
 python3 packaging/licences.py --texts "$app/Contents/Resources/THIRD-PARTY.txt"
 cp LICENSE-MIT LICENSE-APACHE "$app/Contents/Resources/"
+[ -d target/ngspice ] || packaging/ngspice.sh
+cp -R target/ngspice "$app/Contents/Resources/ngspice"
 
-# PATH: Finder starts programs without the folders of Homebrew, so ngspice and the agents would not be found.
+# PATH: Finder starts programs without the folders of Homebrew, so the agents would not be found.
 # No document types: opening a file from Finder arrives as an event that the program cannot receive yet.
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -65,10 +67,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist"
 if [ "$sign" = - ]; then
-  codesign --force --sign - "$app/Contents/MacOS/circuitcraft-cli"
+  codesign --force --sign - "$app/Contents/Resources/ngspice/bin/ngspice" "$app/Contents/Resources/ngspice/code-models/"*.cm \
+    "$app/Contents/MacOS/circuitcraft-cli"
   codesign --force --sign - "$app"
 else
-  codesign --force --options runtime --timestamp --sign "$sign" "$app/Contents/MacOS/circuitcraft-cli"
+  codesign --force --options runtime --timestamp --sign "$sign" "$app/Contents/Resources/ngspice/bin/ngspice" \
+    "$app/Contents/Resources/ngspice/code-models/"*.cm "$app/Contents/MacOS/circuitcraft-cli"
   codesign --force --options runtime --timestamp --sign "$sign" "$app"
 fi
 codesign --verify --strict "$app"

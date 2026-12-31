@@ -34,7 +34,8 @@ the project. Without `overwrite: true`, writing over an existing file fails with
 
 ## Checked
 
-With KiCad 10.0.9 and ngspice 47 on macOS:
+The packages contain ngspice 47, built from its source without the parts under the GPL. With KiCad 10.0.9 and ngspice 47 on
+macOS:
 
 - A board of 11 parts from KiCad's libraries, built only over MCP from an empty project to the output folder: ERC and DRC
   are clean, and `kicad-cli pcb drc` finds 0 unconnected items and no violations except unknown library names.

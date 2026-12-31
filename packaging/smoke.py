@@ -22,11 +22,20 @@ for name, content in json.loads(example.read_text("utf-8")).items():
     file = out / "board" / name
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text(json.dumps(content), "utf-8")
-steps = [("project.open", {"path": "board"}), ("export.all", {"path": "files", "overwrite": True})]
+steps = [
+    ("project.open", {"path": "board"}),
+    ("export.all", {"path": "files", "overwrite": True}),
+    # The same resistor as a polynomial, which ngspice can only run with its code models.
+    ("schematic.set_model", {"id": "R1", "nodes": ["1", "2"],
+                             "card": ".subckt POLYR a b\nG1 a b POLY(1) a b 0 3.03m\n.ends"}),
+    ("sim.run", {"analysis": {"Transient": {"step": 2e-3, "stop": 3, "start": 0}}}),
+]
 lines = [json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {
     "name": "call_command", "arguments": {"id": id, "params": params}}}) for i, (id, params) in enumerate(steps)]
+# Nothing of what is installed here: the package brings its own ngspice.
+bare = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE")}
 run = subprocess.run([programs / f"circuitcraft-cli{end}", "mcp"], input="\n".join(lines) + "\n", cwd=out,
-                     capture_output=True, encoding="utf-8", timeout=300)
+                     capture_output=True, encoding="utf-8", timeout=300, env=bare)
 answers = [json.loads(line) for line in run.stdout.splitlines()]
 if len(answers) != len(steps):
     sys.exit(f"{len(answers)} of {len(steps)} answers\n{run.stdout}\n{run.stderr}")
@@ -35,6 +44,8 @@ for (id, _), answer in zip(steps, answers):
     print(id, text[:600])
     if "error" in answer or answer["result"].get("isError"):
         sys.exit(f"{id} failed: {text}")
+if "v(red)" not in json.dumps(answers[-1]):
+    sys.exit(f"The simulation has no result: {answers[-1]}")
 files = [f for f in (out / "files").rglob("*") if f.is_file()]
 print(len(files), "files")
 if len(files) < 10:

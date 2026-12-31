@@ -17,7 +17,8 @@ elsewhere, add the folder under **Preferences**, **Libraries**. If KiCad was ins
 
 ### ngspice was not found
 
-Install it. If it is installed but not found, set the environment variable `NGSPICE_PATH` to
+The packages have it inside: keep the files of a package together. If you built CircuitCraft yourself, install ngspice, see
+[Getting started](getting-started.md#install-what-it-works-with). If it is installed but not found, set the environment variable `NGSPICE_PATH` to
 its program file and start CircuitCraft again.
 
 ## Schematic

@@ -54,12 +54,11 @@
 
 The [user guide](docs/guide/README.md) explains everything step by step.
 
-Packages for macOS, Windows and Linux are built from every change: open the newest green run under
-[Build](https://github.com/ayazinteractive/CircuitCraft/actions/workflows/build.yml?query=branch%3Amain) and look for
-**Artifacts** (GitHub asks you to sign in). They are not signed, so your system warns at the first start.
+**[Download it](https://github.com/ayazinteractive/CircuitCraft/releases/latest)** for macOS, Windows or Linux. The simulator
+is included. The packages are not signed, so your system warns at the first start.
 
-To build it yourself you need [Rust](https://rustup.rs). [ngspice](https://ngspice.sourceforge.io/) is needed for simulation, and the libraries
-of an installed [KiCad](https://www.kicad.org) give you thousands of parts; both are optional. CircuitCraft is developed on
+To build it yourself you need [Rust](https://rustup.rs), and an installed [ngspice](https://ngspice.sourceforge.io/) for
+simulation. The libraries of an installed [KiCad](https://www.kicad.org) give you thousands of parts. CircuitCraft is developed on
 macOS with Apple silicon; the tests also run on Linux and Windows.
 
 ```bash

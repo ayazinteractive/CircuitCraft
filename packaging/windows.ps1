@@ -11,5 +11,7 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item target/release/circuitcraft.exe, target/release/circuitcraft-cli.exe, LICENSE-MIT, LICENSE-APACHE, packaging/icon/circuitcraft.ico $dir
 python packaging/licences.py --texts "$dir/THIRD-PARTY.txt"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (-not (Test-Path target/ngspice)) { throw "First run packaging/ngspice.sh in the UCRT64 shell of MSYS2" }
+Copy-Item -Recurse target/ngspice "$dir/ngspice"
 Compress-Archive -Force -Path $dir -DestinationPath "target/dist/$name.zip"
 Write-Output "target/dist/$name.zip"

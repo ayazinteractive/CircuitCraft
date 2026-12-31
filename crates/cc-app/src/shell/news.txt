@@ -1,4 +1,5 @@
 ## 0.1.0
+- The simulator, ngspice, is part of the packages. Nothing else has to be installed.
 - Pick and place: parts on the bottom now have the angle that KiCad gives them, 180 degrees from earlier exports.
 - PCB: voltage drop and current in the copper, and estimates of impedance, skew and crosstalk, in the Check tab.
 - PCB: vias can be open, covered, plugged, filled or capped. Finished tracks can be improved.

@@ -1,0 +1,74 @@
+#!/bin/sh
+# Builds the ngspice that goes into every package: packaging/ngspice.sh [archive with the source], result in target/ngspice.
+#
+# CircuitCraft starts it as a program of its own. Left out are the parts under the GPL (the code model "table", FFTW) and
+# what CircuitCraft does not use: windows, line editing, OSDI and the bridges to Verilog and VHDL.
+# On Windows it runs in the UCRT64 shell of MSYS2.
+set -eu
+cd "$(dirname "$0")/.."
+version=47
+sum=894e649651f1838a14095e5a5439e7d3aa63e87ede14d283173fda4fcdef675f
+root=$PWD
+work=$root/target/ngspice-build
+out=$root/target/ngspice
+rm -rf "$work" "$out"
+mkdir -p "$work/build"
+source=$root/target/ngspice-$version.tar.gz
+if [ $# -gt 0 ]; then cp "$1" "$source"; fi
+if [ ! -f "$source" ]; then
+  curl -fsSL --retry 5 --retry-all-errors -o "$source" \
+    "https://sourceforge.net/projects/ngspice/files/ng-spice-rework/$version/ngspice-$version.tar.gz/download"
+fi
+if command -v sha256sum > /dev/null; then found=$(sha256sum "$source"); else found=$(shasum -a 256 "$source"); fi
+[ "${found%% *}" = "$sum" ] || { echo "$source is not the source that was checked" >&2; exit 1; }
+tar -C "$work" -xzf "$source"
+
+flags=-O2
+link=
+case $(uname -s) in
+  Darwin)
+    export MACOSX_DEPLOYMENT_TARGET=11.0
+    link="-arch arm64 -arch x86_64"
+    flags="$flags $link"
+    ;;
+  Linux) link="-static-libgcc -static-libstdc++" ;;
+  *) link=-static ;;
+esac
+cd "$work/build"
+"$work/ngspice-$version/configure" --without-x --with-readline=no --with-editline=no \
+  --with-fftw3=no --disable-openmp --disable-debug --disable-osdi --disable-shared --disable-dependency-tracking \
+  CFLAGS="$flags" CXXFLAGS="$flags" LDFLAGS="$link" > configure.log 2>&1 || { tail -40 configure.log; exit 1; }
+sed 's/^CMDIRS = .*/CMDIRS = spice2poly digital analog xtradev xtraevt/' src/xspice/icm/GNUmakefile > x
+cat x > src/xspice/icm/GNUmakefile
+sed 's/^\(SUBDIRS = .*\) verilog vhdl/\1/' src/xspice/Makefile > x
+cat x > src/xspice/Makefile
+make -j"$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 4)" > make.log 2>&1 || { grep -n -B5 'Error' make.log | tail -60; exit 1; }
+
+# On Windows it looks for the rest beside its own folder, wherever that is. Elsewhere CircuitCraft shows it the way.
+mkdir -p "$out/bin"
+if [ -f src/ngspice.exe ]; then
+  strip -o "$out/bin/ngspice.exe" src/ngspice.exe
+  models=$out/lib/ngspice
+  mkdir -p "$models" "$out/share/ngspice/scripts"
+  start=$out/share/ngspice/scripts/spinit
+  echo "* Loads the code models." > "$start"
+else
+  strip -o "$out/bin/ngspice" src/ngspice
+  models=$out/code-models
+  mkdir "$models"
+  start=
+fi
+for m in spice2poly analog digital xtradev xtraevt; do
+  strip -x -o "$models/$m.cm" "src/xspice/icm/$m/$m.cm"
+  if [ -n "$start" ]; then echo "codemodel ../lib/ngspice/$m.cm" >> "$start"; fi
+done
+{
+  echo "This is ngspice $version, a program of its own that CircuitCraft starts to simulate a circuit."
+  echo "It was built from the unchanged source, which is at https://ngspice.sourceforge.io and beside every release of"
+  echo "CircuitCraft, with packaging/ngspice.sh of CircuitCraft. You may replace it with a build of your own."
+  echo
+  cat "$work/ngspice-$version/COPYING"
+} > "$out/LICENSE.txt"
+cd "$root"
+rm -r "$work"
+du -sh "$out"

@@ -26,6 +26,7 @@ The old version (TypeScript) is in the `../CircuitAILegacy` folder. Port its **b
    artwork is under a separate brand license (`LICENSE-BRAND`, section 3a). Our own icons are in `cc-look`.
 4. **GPL/LGPL/AGPL code is not copied, translated or read**: KiCad, Freerouting, LibrePCB, gEDA/pcb, Horizon.
    Published file format documentation may be read. `kicad-cli` is run only in tests, as a separate process.
+   ngspice goes into the packages as a program of its own, without its GPL parts (`packaging/ngspice.sh`).
 5. **Length is `Nm(i64)`.** The model has no floating-point coordinates. Intersection and contact decisions are made with
    integers; cross products are `i128`.
 6. **Single source of truth.** Connectivity is computed only in `cc-net`, the clearance rule only in `cc-drc`. The router,

@@ -4,7 +4,8 @@ set -eu
 cd "$(dirname "$0")"
 to=${1:-$HOME/.local}
 mkdir -p "$to"
-cp -R bin share "$to/"
+rm -rf "$to/lib/circuitcraft"
+cp -R bin lib share "$to/"
 # Menus do not always have ~/.local/bin in their PATH. A path with special characters needs the quotes.
 sed -i "s|^Exec=circuitcraft|Exec=\"$to/bin/circuitcraft\"|" "$to/share/applications/circuitcraft.desktop"
 for c in "update-mime-database $to/share/mime" "update-desktop-database $to/share/applications"; do

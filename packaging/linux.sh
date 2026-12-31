@@ -21,5 +21,8 @@ cp packaging/linux/circuitcraft.desktop "$dir/share/applications/"
 cp packaging/linux/circuitcraft.xml "$dir/share/mime/packages/"
 cp packaging/linux/install.sh LICENSE-MIT LICENSE-APACHE "$dir/"
 python3 packaging/licences.py --texts "$dir/THIRD-PARTY.txt"
+[ -d target/ngspice ] || packaging/ngspice.sh
+mkdir -p "$dir/lib/circuitcraft"
+cp -R target/ngspice "$dir/lib/circuitcraft/ngspice"
 tar -C target/dist -czf "target/dist/$name.tar.gz" "$name"
 echo "target/dist/$name.tar.gz"

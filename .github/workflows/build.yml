@@ -1,5 +1,5 @@
 # Packages for macOS, Linux and Windows, each unpacked and tried. They are at the bottom of the page of a run for 30 days.
-# A tag such as v0.2.0 also puts them on a draft release, which a person looks at and publishes.
+# A tag such as v0.2.0 also publishes them as a release, if all three were built and work.
 name: Build
 
 on:
@@ -64,7 +64,27 @@ jobs:
             ~/.cargo/registry/cache
             target
             !target/dist
+            !target/ngspice*
           key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - id: ngspice
+        uses: actions/cache@v6
+        with:
+          path: |
+            target/ngspice
+            target/ngspice-*.tar.gz
+          key: ngspice-${{ matrix.os }}-${{ hashFiles('packaging/ngspice.sh') }}
+      - name: Build ngspice
+        if: steps.ngspice.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        run: packaging/ngspice.sh
+      - name: Build ngspice (Windows)
+        if: steps.ngspice.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: C:\msys64\usr\bin\bash.exe -leo pipefail {0}
+        env:
+          MSYSTEM: UCRT64
+          CHERE_INVOKING: 1
+        run: |
+          pacman -Sy --noconfirm --needed make diffutils bison flex mingw-w64-ucrt-x86_64-gcc
+          packaging/ngspice.sh
       - run: ${{ matrix.run }}
         env:
           TARGETS: ${{ matrix.targets }}
@@ -102,23 +122,35 @@ jobs:
             target/dist/*.zip
           if-no-files-found: error
           retention-days: 30
+      # The licence of ngspice asks for its source beside the program.
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag' && runner.os == 'Linux'
+        with:
+          name: CircuitCraft-source-of-ngspice
+          path: target/ngspice-*.tar.gz
+          if-no-files-found: error
 
-  draft:
+  release:
     if: github.ref_type == 'tag'
     needs: package
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: CircuitCraft-*
           merge-multiple: true
-      - name: Create the draft
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version=${GITHUB_REF_NAME#v}
+          python3 packaging/notes.py "$version" > notes.md
           cd dist
           sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "CircuitCraft ${GITHUB_REF_NAME#v}" ./*
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "CircuitCraft $version" --notes-file ../notes.md ./*

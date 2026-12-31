@@ -2,15 +2,12 @@
 
 ## Install CircuitCraft
 
-Take the package for your system from the [releases page](https://github.com/ayazinteractive/CircuitCraft/releases). If
-there is none yet, sign in to GitHub, open the newest green run under
-[Build](https://github.com/ayazinteractive/CircuitCraft/actions/workflows/build.yml?query=branch%3Amain), and look for
-*Artifacts*:
+Take the package for your system from the [releases page](https://github.com/ayazinteractive/CircuitCraft/releases/latest):
 
 | System | What to do |
 |---|---|
 | macOS 11 or later | Open the `.dmg` and drag CircuitCraft to Applications. The program is not notarized, so macOS stops it at the first start: open *System Settings*, *Privacy & Security*, and choose *Open Anyway*. |
-| Windows | Unpack the `.zip` and start `circuitcraft.exe`. It is not signed, so Windows warns at the first start. Keep `circuitcraft-cli.exe` beside it: the assistant needs it. |
+| Windows | Unpack the `.zip` and start `circuitcraft.exe`. It is not signed, so Windows warns at the first start. Keep the other files of the folder beside it: the simulator and the assistant need them. |
 | Linux | Unpack the `.tar.gz` and run `./install.sh` in it. It installs for you alone, in `~/.local`. |
 
 Without a package, build it. You need [Rust](https://rustup.rs) and git:
@@ -27,19 +24,22 @@ The programs are then in `target/release`.
 
 ## Install what it works with
 
-Both are optional. The start page says what is missing and has a button **Check again**.
+The packages bring their simulator, ngspice. KiCad's libraries are optional. The start page says what is missing and has a
+button **Check again**.
 
 **KiCad libraries** give you about 23,000 parts with footprints and 3D bodies. Install [KiCad](https://www.kicad.org);
 CircuitCraft finds its libraries by itself. If they are in an unusual place, add the folder under **Preferences**,
 **Libraries**. Without them you still have a dozen built-in parts, which are enough for the examples.
 
-**ngspice** runs the simulations:
+**ngspice** runs the simulations. Only a CircuitCraft that you built yourself needs it installed:
 
 | System | How |
 |---|---|
 | macOS | `brew install ngspice` |
 | Linux | `sudo apt install ngspice`, or the same package of your distribution |
 | Windows | Get it from [ngspice.sourceforge.io](https://ngspice.sourceforge.io) and set the environment variable `NGSPICE_PATH` to its program file |
+
+An `NGSPICE_PATH` of yours is used before the one in the package.
 
 ![The start page with the examples](images/start.png)
 

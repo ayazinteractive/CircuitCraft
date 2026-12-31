@@ -162,6 +162,22 @@ fn usual_folders() -> Vec<PathBuf> {
     out.extend(scoop.into_iter().flat_map(|p| [p.join("bin"), bin(p)]));
     out
 }
+/// The ngspice of the package that `exe` is in: beside it on Windows, in the app on macOS, in `lib` on Linux.
+fn bundled(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let name = if cfg!(windows) {
+        "ngspice.exe"
+    } else {
+        "ngspice"
+    };
+    let all = [
+        dir.join("ngspice"),
+        dir.join("../Resources/ngspice"),
+        dir.join("../lib/circuitcraft/ngspice"),
+    ];
+    let mut all = all.into_iter().map(|p| p.join("bin").join(name));
+    all.find(|p| p.is_file())
+}
 fn program() -> OsString {
     if let Some(own) = std::env::var_os("NGSPICE_PATH").filter(|p| !p.is_empty()) {
         // Without the window, if that is there too.
@@ -173,6 +189,11 @@ fn program() -> OsString {
         } else {
             own
         };
+    }
+    // The tested one first. The program may have been started through a link.
+    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    if let Some(own) = exe.as_deref().and_then(bundled) {
+        return own.into();
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path: Vec<_> = std::env::split_paths(&path)
@@ -193,6 +214,29 @@ fn ngspice() -> Command {
         c.envs(std::env::var_os(k).map(|v| (k, v)));
     }
     c
+}
+
+/// The ngspice of our packages for macOS and Linux does not know its own place, and a path in its start file may not have
+/// every character. So its code models are linked into the folder it runs in. Another ngspice is left as it is.
+#[cfg(unix)]
+fn link_code_models(c: &mut Command, dir: &Path) -> std::io::Result<()> {
+    let from = Path::new(c.get_program()).parent();
+    let from = from.map(|p| p.join("../code-models"));
+    let Some(Ok(all)) = from.map(fs::read_dir) else {
+        return Ok(());
+    };
+    let mut start = "* Loads the code models.\n".to_owned();
+    for file in all.flatten() {
+        std::os::unix::fs::symlink(file.path(), dir.join(file.file_name()))?;
+        start += &format!("codemodel ./{}\n", file.file_name().to_string_lossy());
+    }
+    fs::write(dir.join("spinit"), start)?;
+    c.env("SPICE_SCRIPTS", ".");
+    Ok(())
+}
+#[cfg(not(unix))]
+fn link_code_models(_: &mut Command, _: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 pub fn version() -> Option<String> {
@@ -1072,6 +1116,7 @@ fn run_in(
     let out = fs::File::create(dir.join("log")).map_err(io)?;
     let err = out.try_clone().map_err(io)?;
     let mut command = ngspice();
+    link_code_models(&mut command, dir).map_err(io)?;
     command
         // PSpice dialect: without it IF() is unknown and LIMIT(x, a, b) is 0, without any message.
         .args(["-D", "ngbehavior=psa", "-b", "deck.cir"])
@@ -1589,11 +1634,36 @@ mod tests {
             .replace('@', &dir.display().to_string());
         fs::write(dir.join("raw.cir"), d).unwrap();
         let mut raw = ngspice();
+        link_code_models(&mut raw, &dir).unwrap();
         raw.args(["-b", "raw.cir"])
             .current_dir(&dir)
             .output()
             .unwrap();
         assert!(mark.exists(), "the trap itself did not work");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_package_brings_its_own_ngspice() {
+        let dir = std::env::temp_dir().join(format!("cc-own-{}", String::from(SheetId::new())));
+        let name = if cfg!(windows) {
+            "ngspice.exe"
+        } else {
+            "ngspice"
+        };
+        for (exe, own) in [
+            ("w/circuitcraft.exe", "w/ngspice/bin"),
+            ("A.app/MacOS/circuitcraft", "A.app/Resources/ngspice/bin"),
+            ("l/bin/circuitcraft", "l/lib/circuitcraft/ngspice/bin"),
+        ] {
+            let exe = dir.join(exe);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            assert_eq!(bundled(&exe), None);
+            let own = dir.join(own);
+            fs::create_dir_all(&own).unwrap();
+            fs::write(own.join(name), "").unwrap();
+            let found = bundled(&exe).unwrap().canonicalize().unwrap();
+            assert_eq!(found, own.join(name).canonicalize().unwrap());
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
