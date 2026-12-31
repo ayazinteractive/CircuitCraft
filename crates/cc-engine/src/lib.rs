@@ -15,7 +15,7 @@ mod tracks;
 mod variants;
 pub use access::{Access, effect};
 use cc_model::Project;
-pub use layout::overlaps;
+pub use layout::{default_limits, unplaced};
 use serde_json::Value;
 use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +115,14 @@ impl Session {
         let mut out = run::run(id, params, &mut next, self.revision + 1, access)?;
         layout::follow(id, &self.project, &mut next, &mut out)?;
         // These leave fresh fills behind.
-        if !["pour.fill", "project.open", "project.import_kicad"].contains(&id) {
+        if ![
+            "pour.fill",
+            "project.open",
+            "project.import_kicad",
+            "route.auto",
+        ]
+        .contains(&id)
+        {
             expire_fills(&self.project, &mut next);
         }
         if !Arc::ptr_eq(&next, &self.project) && next != self.project {

@@ -856,3 +856,18 @@ fn links_and_foreign_files_are_left_alone() {
     );
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn autorouting_leaves_the_zones_filled() {
+    let mut s = Session::new(samples::divider());
+    run(&mut s, "pour.create", json!({"net": "0", "layer": 31}));
+    run(&mut s, "route.auto", json!({}));
+    let b = s.project().board.as_ref().unwrap();
+    assert!(
+        b.zones
+            .values()
+            .all(|z| z.filled_at.is_some() && !z.fill.is_empty())
+    );
+    assert!(cc_net::ratsnest(b).is_empty());
+    assert_eq!(run(&mut s, "drc.run", json!({}))["findings"], json!([]));
+}

@@ -1188,7 +1188,11 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         "route.tune" => out = tracks::tune(next, parse(v)?)?,
         "route.auto" => {
             let q: Auto = parse(v)?;
-            board(next)?;
+            // The router uses filled zones as connections; one that is not filled would be routed with tracks.
+            let pour = !board(next)?.zones.is_empty();
+            if pour {
+                fill_zones(next, rev)?;
+            }
             let r = cc_route::autoroute(
                 next,
                 &cc_route::RouteRequest {
@@ -1208,6 +1212,9 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             b.tracks
                 .extend(r.tracks.into_iter().map(|t| (TrackId::new(), t)));
             b.vias.extend(r.vias.into_iter().map(|t| (ViaId::new(), t)));
+            if pour {
+                fill_zones(next, rev)?;
+            }
         }
         "route.unroute" => {
             none()?;

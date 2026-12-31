@@ -596,6 +596,7 @@ dependencies = [
  "cc-pour",
  "cc-route",
  "cc-spice",
+ "cc-step",
  "serde",
  "serde_json",
 ]
@@ -722,7 +723,8 @@ dependencies = [
 name = "cc-step"
 version = "0.1.0"
 dependencies = [
- "i_overlay",
+ "cc-geom",
+ "cc-model",
 ]
 
 [[package]]
