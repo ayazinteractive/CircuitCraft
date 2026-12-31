@@ -1,3 +1,4 @@
+mod edits;
 use super::*;
 use cc_model::*;
 use serde_json::json;
@@ -643,4 +644,26 @@ fn connect_never_joins_a_third_net() {
     }
     let ask = json!({"from": "R1.2", "to": "R2.1"});
     refuse(&mut s, "schematic.connect", ask, "blocked", None);
+}
+
+#[test]
+fn moving_a_part_reports_lost_connections() {
+    let mut s = session();
+    let g = 1_270_000;
+    let id = place(&mut s, 0, 0)["id"].clone();
+    // The second part touches the first one pin to pin, without a wire.
+    place(&mut s, 4 * g, 0);
+    let stay = run(
+        &mut s,
+        "schematic.move",
+        json!({"id": id, "to": {"x": 0, "y": 0}}),
+    );
+    assert_eq!(stay, json!({}));
+    let away = run(
+        &mut s,
+        "schematic.move",
+        json!({"id": id, "to": {"x": 0, "y": 20 * g}}),
+    );
+    let lost = away["disconnected"][0].as_str().unwrap();
+    assert!(lost.starts_with("R1.2 from net"), "{lost}");
 }

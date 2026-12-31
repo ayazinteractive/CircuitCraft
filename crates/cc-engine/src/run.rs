@@ -116,7 +116,6 @@ params! {
     Auto { nets: Option<Vec<NetName>>, #[serde(default)] seed: u64 }
     Pour { net: NetName, layer: LayerId }
     Sim { analysis: Option<Analysis> }
-    Query { query: String }
 }
 
 fn ensure_root(p: &mut Project) {
@@ -131,7 +130,7 @@ fn ensure_root(p: &mut Project) {
         );
     }
 }
-fn ensure_board(p: &mut Project) -> &mut Board {
+pub(crate) fn ensure_board(p: &mut Project) -> &mut Board {
     p.board.get_or_insert_with(|| {
         let l = |id, name: &str, kind, thickness| Layer {
             id,
@@ -192,7 +191,7 @@ pub(crate) fn copper(p: &Project, layer: LayerId) -> Res<()> {
         )
     })
 }
-fn sheet_of(p: &Project, id: SymbolId) -> Res<SheetId> {
+pub(crate) fn sheet_of(p: &Project, id: SymbolId) -> Res<SheetId> {
     p.sheets
         .iter()
         .find(|(_, s)| s.symbols.contains_key(&id))
@@ -222,7 +221,7 @@ pub(crate) fn pins(p: &Project, sheet: SheetId) -> Vec<(PinRef, Pt)> {
     }
     out
 }
-fn on_wire(p: Pt, path: &[Pt]) -> bool {
+pub(crate) fn on_wire(p: Pt, path: &[Pt]) -> bool {
     path.contains(&p)
         || path
             .windows(2)
@@ -230,7 +229,13 @@ fn on_wire(p: Pt, path: &[Pt]) -> bool {
 }
 /// Orthogonal wire from a to b (L first, then Z). The best candidate touches no foreign pin or wire and, when it
 /// replaces `old`, loses nothing that touched the old path; the last resort extends the old path.
-fn elbow(p: &Project, sheet: SheetId, a: Pt, b: Pt, old: Option<(WireId, &[Pt])>) -> Vec<Pt> {
+pub(crate) fn elbow(
+    p: &Project,
+    sheet: SheetId,
+    a: Pt,
+    b: Pt,
+    old: Option<(WireId, &[Pt])>,
+) -> Vec<Pt> {
     let pt = |x, y| Pt { x, y };
     let mut c = vec![vec![a, pt(b.x, a.y), b], vec![a, pt(a.x, b.y), b]];
     for i in 1..=8 {
@@ -283,6 +288,7 @@ fn elbow(p: &Project, sheet: SheetId, a: Pt, b: Pt, old: Option<(WireId, &[Pt])>
 /// Edits the symbol and pulls the wires attached to it to the new pin positions.
 fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol)) -> Res<Value> {
     let sheet = sheet_of(next, id)?;
+    let nets = cc_net::extract(next).0;
     let p = Arc::make_mut(next);
     let before = pins(p, sheet);
     if let Some(s) = p
@@ -293,7 +299,29 @@ fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol
         f(s);
     }
     follow(p, sheet, before, |r| r.symbol == id);
-    Ok(json!({}))
+    let cut = disconnected(p, &nets, sheet, id);
+    Ok(if cut.is_empty() {
+        json!({})
+    } else {
+        json!({ "disconnected": cut })
+    })
+}
+/// Pins of the symbol that lost a pin they were connected to, such as "R1.2 from net out". Moving a part off a pin or
+/// the middle of a wire is allowed, but it is never silent.
+fn disconnected(p: &Project, before: &[cc_net::Net], sheet: SheetId, id: SymbolId) -> Vec<String> {
+    let after = cc_net::extract(p).0;
+    let name = p.sheets.get(&sheet).and_then(|s| s.symbols.get(&id));
+    let name = name.map_or("?", |s| s.designator.as_str());
+    let mut out = Vec::new();
+    for net in before {
+        for pin in net.pins.iter().filter(|(_, r)| r.symbol == id) {
+            let now = after.iter().find(|n| n.pins.contains(pin));
+            if now.is_none_or(|n| net.pins.iter().any(|q| !n.pins.contains(q))) {
+                out.push(format!("{name}.{} from net {}", pin.1.pin, net.name.0));
+            }
+        }
+    }
+    out
 }
 /// Pulls wire ends from where the `moved` pins were (`before`) to where they are now. An end whose pin is gone
 /// stays put.
@@ -384,7 +412,7 @@ fn designator_used(p: &Project, d: &str) -> bool {
         .flat_map(|s| s.symbols.values())
         .any(|s| s.designator == d)
 }
-fn check_designator(p: &Project, d: &str, field: &str) -> Res<()> {
+pub(crate) fn check_designator(p: &Project, d: &str, field: &str) -> Res<()> {
     if d.trim().is_empty() {
         return Err(bad(field, "Designator must not be empty"));
     }
@@ -413,9 +441,9 @@ fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
     let (pid, part) = match known {
         Some(x) => x,
         None => {
-            let part = samples::parts()
-                .into_iter()
-                .find(|x| x.name == q.part)
+            let installed = crate::parts::installed(&q.part).transpose()?;
+            let part = installed
+                .or_else(|| samples::parts().into_iter().find(|x| x.name == q.part))
                 .ok_or_else(|| CommandError {
                     field: Some("part".into()),
                     ..missing(&q.part)
@@ -470,6 +498,10 @@ fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
                 .sheets
                 .get_mut(s)
                 .is_some_and(|s| s.wires.remove(id).is_some()),
+            Item::Shape(s, id) => p
+                .sheets
+                .get_mut(s)
+                .is_some_and(|s| s.shapes.remove(id).is_some()),
             Item::Sheet(parent, child) => sheets::remove(p, *parent, *child),
             Item::Net(_) | Item::Pad(..) => {
                 return Err(bad(
@@ -482,6 +514,7 @@ fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
                 Item::Track(id) => b.tracks.remove(id).is_some(),
                 Item::Via(id) => b.vias.remove(id).is_some(),
                 Item::Zone(id) => b.zones.remove(id).is_some(),
+                Item::BoardShape(id) => b.drawings.remove(id).is_some(),
                 _ => false,
             }),
         };
@@ -494,20 +527,42 @@ fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
     }
     Ok(json!({}))
 }
+/// The board edge as one ring; pieces that do not close give their bounding box.
 fn outline_ring(b: &Board) -> Option<Vec<Pt>> {
-    let mut pts = Vec::new();
+    let mut open: Vec<Vec<Pt>> = Vec::new();
     for d in &b.outline {
         match &d.kind {
             DrawingKind::Poly(p) => return Some(p.outer.clone()),
-            DrawingKind::Seg(Seg::Line { a, b }) => pts.extend([*a, *b]),
-            DrawingKind::Seg(Seg::Arc { a, mid, b }) => pts.extend([*a, *mid, *b]),
+            DrawingKind::Seg(s) => open.push(cc_drc::flatten(s)),
             DrawingKind::Circle { c, r } => {
-                pts.extend([*c + Pt { x: *r, y: *r }, *c - Pt { x: *r, y: *r }])
+                let at = |x: i64, y: i64| *c + Pt::new(x * r.0, y * r.0);
+                for (a, mid, b) in [
+                    (at(1, 0), at(0, 1), at(-1, 0)),
+                    (at(-1, 0), at(0, -1), at(1, 0)),
+                ] {
+                    open.push(cc_drc::flatten(&Seg::Arc { a, mid, b }));
+                }
             }
             DrawingKind::Text { .. } => {}
         }
     }
-    // shortcut: an outline built from lines becomes its bounding box; chain the lines when a non-rectangular board is needed.
+    let pts: Vec<Pt> = open.iter().flatten().copied().collect();
+    let mut ring = open.pop()?;
+    while let Some(end) = ring.last().copied() {
+        let next = open
+            .iter()
+            .position(|s| s.first() == Some(&end) || s.last() == Some(&end));
+        let Some(i) = next else { break };
+        let mut s = open.swap_remove(i);
+        if s.first() != Some(&end) {
+            s.reverse();
+        }
+        ring.extend(s.into_iter().skip(1));
+    }
+    if open.is_empty() && ring.len() > 3 && ring.first() == ring.last() {
+        ring.pop();
+        return Some(ring);
+    }
     let (x0, x1) = (
         pts.iter().map(|p| p.x).min()?,
         pts.iter().map(|p| p.x).max()?,
@@ -572,14 +627,24 @@ fn inspect(p: &Project) -> Value {
                 })
                 .collect();
             json!({"id": id, "name": s.name, "symbols": symbols, "wires": s.wires, "junctions": s.junctions,
-                "no_connects": s.no_connects, "children": s.children})
+                "no_connects": s.no_connects, "children": s.children, "shapes": s.shapes, "paper": s.paper})
         })
         .collect();
-    json!({"name": p.name, "root": p.root, "sheets": sheets, "nets": nets(p),
+    json!({"name": p.name, "info": p.info, "root": p.root, "sheets": sheets, "nets": nets(p),
         "board": p.board, "classes": p.classes, "rules": p.rules, "analyses": p.analyses})
 }
 /// `rev`: the revision the session gets if this command succeeds.
 pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Access) -> Res<Value> {
+    for module in [
+        crate::edit_ops::run,
+        crate::board_ops::run,
+        crate::parts::run,
+        crate::outputs::run,
+    ] {
+        if let Some(r) = module(id, v, next, access) {
+            return r;
+        }
+    }
     let cancel = &access.cancel;
     let none = || parse::<Empty>(v);
     let mut out = json!({});
@@ -587,7 +652,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         "project.new" => {
             none()?;
             let mut p = Project {
-                format: 1,
+                format: io::FORMAT,
                 name: "Untitled".into(),
                 ..Default::default()
             };
@@ -930,23 +995,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             let r = cc_spice::run(&d, cancel);
             cancelled(cancel)?;
             let r = r.map_err(failed)?;
-            out = json!({"axis": r.axis, "x": r.x, "vectors": r.vectors, "phase": r.phase});
-        }
-        "library.search" => {
-            let q = parse::<Query>(v)?.query.to_lowercase();
-            let mut found: BTreeMap<String, Value> = BTreeMap::new();
-            let library = samples::parts().into_iter().map(|x| (x.name.clone(), x));
-            let own = next
-                .parts
-                .iter()
-                .map(|(id, x)| (String::from(*id), x.clone()));
-            for (id, x) in library.chain(own) {
-                if x.name.to_lowercase().contains(&q) {
-                    let row = json!({"id": id, "name": x.name, "pins": x.pins.len()});
-                    found.insert(x.name, row);
-                }
-            }
-            out = json!({"parts": found.into_values().collect::<Vec<_>>()});
+            out = json!({"axis": r.axis, "x": r.x, "vectors": r.vectors, "phase": r.phase, "log": r.log});
         }
         "library.part_save" => out = library::part_save(next, parse(v)?)?,
         "library.import_kicad" => {
@@ -973,10 +1022,6 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             may_write(&path, q.overwrite)?;
             let text = cc_kicad::write_pcb(next).map_err(failed)?;
             std::fs::write(path, text).map_err(failed)?;
-        }
-        "export.bom" => {
-            none()?;
-            out = json!({"csv": cc_fab::bom_csv(next)});
         }
         _ => {
             return Err(err(

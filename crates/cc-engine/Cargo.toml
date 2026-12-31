@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 cc-geom.workspace = true
 cc-model.workspace = true
+cc-library.workspace = true
 cc-net.workspace = true
 cc-drc.workspace = true
 cc-spice.workspace = true

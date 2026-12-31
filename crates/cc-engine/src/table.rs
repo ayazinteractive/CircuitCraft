@@ -4,8 +4,11 @@ use crate::{CommandSpec, Effect};
 macro_rules! schema {
     (pt) => { r#"{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}"# };
     (limits) => { concat!(r#"{"type":"object","description":"Lengths in nm; leave out what you do not limit","properties":{"clearance":{"type":"integer","minimum":0},"width":{"type":"array","description":"[min, preferred, max]","items":{"type":"integer","minimum":1},"minItems":3,"maxItems":3},"via":{"type":"array","description":"[size, drill]","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2},"annular":{"type":"integer","minimum":0},"pair_gap":{"type":"integer","minimum":1},"length":{"type":"array","description":"[min, max]","items":{"type":"integer","minimum":0},"minItems":2,"maxItems":2}},"additionalProperties":false}"#) };
-    (drawings) => { concat!(r#"{"type":"array","items":{"type":"object","properties":{"layer":{"type":"integer","minimum":0,"maximum":65535},"width":{"type":"integer"},"kind":{"oneOf":[{"type":"object","properties":{"Seg":{"oneOf":[{"type":"object","properties":{"Line":{"type":"object","properties":{"a":"#, schema!(pt), r#","b":"#, schema!(pt), r#"},"required":["a","b"]}},"required":["Line"]},{"type":"object","properties":{"Arc":{"type":"object","properties":{"a":"#, schema!(pt), r#","mid":"#, schema!(pt), r#","b":"#, schema!(pt), r#"},"required":["a","mid","b"]}},"required":["Arc"]}]}},"required":["Seg"]},{"type":"object","properties":{"Circle":{"type":"object","properties":{"c":"#, schema!(pt), r#","r":{"type":"integer"}},"required":["c","r"]}},"required":["Circle"]},{"type":"object","properties":{"Poly":{"type":"object","properties":{"outer":{"type":"array","items":"#, schema!(pt), r#"},"holes":{"type":"array","items":{"type":"array","items":"#, schema!(pt), r#"}}},"required":["outer","holes"]}},"required":["Poly"]},{"type":"object","properties":{"Text":{"type":"object","properties":{"at":"#, schema!(pt), r#","text":{"type":"string"},"height":{"type":"integer"},"rot":{"type":"integer"}},"required":["at","text","height","rot"]}},"required":["Text"]}]}},"required":["layer","width","kind"],"additionalProperties":false}}"#) };
+    (drawings) => { concat!(r#"{"type":"array","items":{"type":"object","properties":{"layer":{"type":"integer","minimum":0,"maximum":65535},"width":{"type":"integer"},"kind":"#, schema!(kind), r#"},"required":["layer","width","kind"],"additionalProperties":false}}"#) };
+    (kind) => { concat!(r#"{"oneOf":[{"type":"object","properties":{"Seg":{"oneOf":[{"type":"object","properties":{"Line":{"type":"object","properties":{"a":"#, schema!(pt), r#","b":"#, schema!(pt), r#"},"required":["a","b"]}},"required":["Line"]},{"type":"object","properties":{"Arc":{"type":"object","properties":{"a":"#, schema!(pt), r#","mid":"#, schema!(pt), r#","b":"#, schema!(pt), r#"},"required":["a","mid","b"]}},"required":["Arc"]}]}},"required":["Seg"]},{"type":"object","properties":{"Circle":{"type":"object","properties":{"c":"#, schema!(pt), r#","r":{"type":"integer"}},"required":["c","r"]}},"required":["Circle"]},{"type":"object","properties":{"Poly":{"type":"object","properties":{"outer":{"type":"array","items":"#, schema!(pt), r#"},"holes":{"type":"array","items":{"type":"array","items":"#, schema!(pt), r#"}}},"required":["outer","holes"]}},"required":["Poly"]},{"type":"object","properties":{"Text":{"type":"object","properties":{"at":"#, schema!(pt), r#","text":{"type":"string"},"height":{"type":"integer"},"rot":{"type":"integer"}},"required":["at","text","height","rot"]}},"required":["Text"]}]}"#) };
+    (items) => { r#"{"type":"array","minItems":1,"description":"Each item has one key: Symbol, Wire and Shape are [sheet, id]; Sheet is [parent sheet, child sheet], the box and everything on the child; the others are an id on the board","items":{"type":"object","minProperties":1,"maxProperties":1,"properties":{"Symbol":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2},"Wire":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2},"Shape":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2},"Sheet":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2},"Footprint":{"type":"string"},"Track":{"type":"string"},"Via":{"type":"string"},"Zone":{"type":"string"},"BoardShape":{"type":"string"}},"additionalProperties":false}}"# };
 }
+pub(crate) use schema;
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "project.new",
@@ -69,7 +72,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         icon: "delete",
         shortcut: Some("Delete"),
         effect: Effect::Destructive,
-        input: r#"{"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"oneOf":[{"type":"object","properties":{"Symbol":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Symbol"],"additionalProperties":false},{"type":"object","description":"[parent sheet, child sheet]: the box and everything on the child","properties":{"Sheet":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Sheet"],"additionalProperties":false},{"type":"object","properties":{"Wire":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Wire"],"additionalProperties":false},{"type":"object","properties":{"Footprint":{"type":"string"}},"required":["Footprint"],"additionalProperties":false},{"type":"object","properties":{"Track":{"type":"string"}},"required":["Track"],"additionalProperties":false},{"type":"object","properties":{"Via":{"type":"string"}},"required":["Via"],"additionalProperties":false},{"type":"object","properties":{"Zone":{"type":"string"}},"required":["Zone"],"additionalProperties":false}]}}},"required":["items"],"additionalProperties":false}"#,
+        input: concat!(
+            r#"{"type":"object","properties":{"items":"#,
+            schema!(items),
+            r#"},"required":["items"],"additionalProperties":false}"#
+        ),
     },
     CommandSpec {
         id: "schematic.place",
@@ -264,14 +271,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         input: r#"{"type":"object","properties":{"analysis":{"oneOf":[{"const":"Op"},{"type":"object","properties":{"Transient":{"type":"object","properties":{"step":{"type":"number"},"stop":{"type":"number"},"start":{"type":"number"}},"required":["step","stop","start"],"additionalProperties":false}},"required":["Transient"],"additionalProperties":false},{"type":"object","properties":{"Ac":{"type":"object","properties":{"points_per_decade":{"type":"integer","minimum":1},"from_hz":{"type":"number"},"to_hz":{"type":"number"}},"required":["points_per_decade","from_hz","to_hz"],"additionalProperties":false}},"required":["Ac"],"additionalProperties":false},{"type":"object","properties":{"DcSweep":{"type":"object","properties":{"source":{"type":"string"},"from":{"type":"number"},"to":{"type":"number"},"step":{"type":"number"}},"required":["source","from","to","step"],"additionalProperties":false}},"required":["DcSweep"],"additionalProperties":false}]}},"additionalProperties":false}"#,
     },
     CommandSpec {
-        id: "library.search",
-        label: "Search library",
-        icon: "search",
-        shortcut: None,
-        effect: Effect::Read,
-        input: r#"{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}"#,
-    },
-    CommandSpec {
         id: "library.import_kicad",
         label: "Import KiCad library",
         icon: "library",
@@ -294,14 +293,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: None,
         effect: Effect::File,
         input: r#"{"type":"object","properties":{"path":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path"],"additionalProperties":false}"#,
-    },
-    CommandSpec {
-        id: "export.bom",
-        label: "Export BOM",
-        icon: "bom",
-        shortcut: None,
-        effect: Effect::Read,
-        input: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
     },
     CommandSpec {
         id: "schematic.no_connect",
@@ -478,7 +469,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             schema!(pt),
             r#","plated":{"type":"boolean"}},"required":["size","plated"]},"layers":{"type":"array","items":{"type":"integer"}}},"required":["number","at","rot","size","shape","layers"],"additionalProperties":false}},"drawings":"#,
             schema!(drawings),
-            r#","height":{"type":"integer"}},"required":["name","pads","drawings","height"],"additionalProperties":false},"spice":{"type":["object","null"],"properties":{"element":{"type":"string","minLength":1,"maxLength":1},"nodes":{"type":"array","items":{"type":"string"}},"card":{"type":["string","null"]}},"required":["element","nodes"],"additionalProperties":false},"fields":{"type":"object","additionalProperties":{"type":"string"}}},"required":["name","prefix","pins","drawings","fields"],"additionalProperties":false}},"required":["part"],"additionalProperties":false}"#
+            r#","height":{"type":"integer"},"models":{"type":"array","description":"3D bodies: millimetres and degrees","items":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotate":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"required":["path","offset","scale","rotate"]}}},"required":["name","pads","drawings","height"],"additionalProperties":false},"spice":{"type":["object","null"],"properties":{"element":{"type":"string","minLength":1,"maxLength":1},"nodes":{"type":"array","items":{"type":"string"}},"card":{"type":["string","null"]}},"required":["element","nodes"],"additionalProperties":false},"fields":{"type":"object","additionalProperties":{"type":"string"}}},"required":["name","prefix","pins","drawings","fields"],"additionalProperties":false}},"required":["part"],"additionalProperties":false}"#
         ),
     },
 ];

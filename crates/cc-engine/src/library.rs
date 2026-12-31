@@ -45,7 +45,7 @@ pub fn import_kicad(next: &mut Arc<Project>, path: PathBuf) -> Res<Value> {
     }
     Ok(json!({"parts": out}))
 }
-fn check(part: &Part) -> Res<()> {
+pub(crate) fn check(part: &Part) -> Res<()> {
     let mut seen = BTreeSet::new();
     for pin in &part.pins {
         if pin.number.trim().is_empty() {

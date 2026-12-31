@@ -4,8 +4,8 @@ description: Draw a schematic in CircuitCraft over MCP - parts, wires, net names
 ---
 # Drawing a schematic
 
-Each line in a code block is one tool call: the tool, then its arguments. `$name = ` keeps the `id` from the reply;
-replace `"$name"` with that id in later calls.
+Each line in a code block is one tool call: the tool, then its arguments. `$name = ` keeps the `id` from the reply (the
+`clip` for `edit.copy`); replace `"$name"` with it in later calls. `find_commands {"query": "align"}` finds commands by words.
 
 ## Units
 
@@ -60,6 +60,50 @@ call_command {"id": "schematic.connect", "params": {"from": "R2.2", "to": "#PWR2
 $in = call_command {"id": "schematic.wire", "params": {"path": [{"x": 0, "y": -2540000}, {"x": -5080000, "y": -2540000}], "net_name": "in", "sheet": "$load"}}
 call_command {"id": "net.rename", "params": {"sheet": "$load", "wire": "$in", "name": "in"}}
 call_command {"id": "erc.run"}
+```
+
+## Installed libraries
+
+`library.search` also looks through the KiCad libraries on this computer; `ready` is false while they are still being read.
+An id looks like `Device:R`. `schematic.place` takes it directly and copies the part into the project.
+`library.footprints` lists what fits a part.
+
+```
+call_command {"id": "library.search", "params": {"query": "resistor", "limit": 5}}
+call_command {"id": "library.footprints", "params": {"part": "Device:R", "query": "0603", "limit": 5}}
+$lib = call_command {"id": "schematic.place", "params": {"part": "Device:R", "at": {"x": 45720000, "y": 0}, "value": "10k"}}
+call_command {"id": "schematic.set_footprint", "params": {"ids": ["$lib"], "footprint": "Resistor_SMD:R_0603_1608Metric"}}
+```
+
+## Selections and the clipboard
+
+Items are written as `{"Symbol": [sheet, id]}`, `{"Wire": [sheet, id]}`, `{"Footprint": id}` and so on. The examples use the
+sample project, whose ids are fixed.
+
+- `edit.move` keeps wires to the rest of the sheet attached. It fails with `blocked` when it would join or cut a net.
+- `edit.copy` returns a `clip` that also works in another project. `edit.paste` gives new designators where one is taken and
+  keeps net labels. `edit.duplicate` does both in one step.
+- `edit.align` lines up boxes: `left right top bottom center_x center_y distribute_x distribute_y`.
+- `schematic.annotate` numbers `R?` and duplicates (`missing`) or everything by position (`all`).
+
+```
+call_command {"id": "project.sample"}
+call_command {"id": "edit.move", "params": {"items": [{"Symbol": ["00000000000000000000000000000001", "00000000000000000000000000000004"]}], "by": {"x": 2540000, "y": 0}}}
+$clip = call_command {"id": "edit.copy", "params": {"items": [{"Symbol": ["00000000000000000000000000000001", "00000000000000000000000000000002"]}, {"Symbol": ["00000000000000000000000000000001", "00000000000000000000000000000004"]}]}}
+call_command {"id": "edit.paste", "params": {"clip": "$clip", "at": {"x": 0, "y": 25400000}}}
+call_command {"id": "edit.duplicate", "params": {"items": [{"Symbol": ["00000000000000000000000000000001", "00000000000000000000000000000003"]}], "by": {"x": 0, "y": 38100000}}}
+call_command {"id": "edit.align", "params": {"items": [{"Symbol": ["00000000000000000000000000000001", "00000000000000000000000000000003"]}, {"Symbol": ["00000000000000000000000000000001", "00000000000000000000000000000004"]}], "how": "top"}}
+call_command {"id": "schematic.annotate", "params": {"scope": "all", "order": "across"}}
+call_command {"id": "schematic.set_fields", "params": {"ids": ["00000000000000000000000000000002", "00000000000000000000000000000004"], "fields": {"tolerance": "1%"}}}
+call_command {"id": "schematic.replace", "params": {"find": "out", "with": "sense", "key": "net_name"}}
+```
+
+## Text, frame and title block
+
+```
+$note = call_command {"id": "schematic.shape", "params": {"kind": {"Text": {"at": {"x": 0, "y": -12700000}, "text": "Voltage divider", "height": 2540000, "rot": 0}}}}
+call_command {"id": "schematic.set_paper", "params": {"sheet": "00000000000000000000000000000001", "paper": "A4"}}
+call_command {"id": "project.set_info", "params": {"fields": {"revision": "B", "date": "2026-12-31"}}}
 ```
 
 ## Many steps at once

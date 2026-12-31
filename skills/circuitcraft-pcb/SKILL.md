@@ -23,6 +23,14 @@ call_command {"id": "board.move", "params": {"id": "0000000000000000000000000000
 call_command {"id": "board.rotate", "params": {"id": "00000000000000000000000000000004"}}
 ```
 
+Several items at once: `edit.move`, `edit.align`, `edit.copy` and `edit.paste` take footprints, tracks, vias, zones and board
+shapes. Tracks move only when they are in the selection. A locked item refuses to move until `edit.lock` unlocks it.
+
+```
+call_command {"id": "edit.align", "params": {"items": [{"Footprint": "00000000000000000000000000000001"}, {"Footprint": "00000000000000000000000000000003"}], "how": "center_y"}}
+call_command {"id": "edit.lock", "params": {"items": [{"Footprint": "00000000000000000000000000000001"}], "locked": true}}
+```
+
 ## Rules before copper
 
 `rule.set` limits all nets, an area, a net or a pair; `class.set` limits a list of nets. Priority: pair, net, class, area,

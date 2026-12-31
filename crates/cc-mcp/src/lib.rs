@@ -118,7 +118,7 @@ pub fn handle(s: &mut impl Host, line: &str) -> Option<String> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "circuitcraft", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Lengths are integers in nm and y points down. Read skill_reference (schematic, pcb or checking) before you start. Find a command with find_commands first, then run it with call_command."
+                "instructions": "Lengths are integers in nm and y points down. Read skill_reference (schematic, pcb or checking) before you start. Find a command with find_commands first, read its parameters with describe_command, then run it with call_command."
             })
         }
         "ping" => json!({}),
@@ -164,8 +164,8 @@ fn tools() -> Value {
     json!([
         tool(
             "find_commands",
-            "Search commands by words; an empty query returns all of them",
-            json!({"query": text}),
+            "Search commands by words, best match first; an empty query returns all of them. Rows are short: describe_command gives the full input schema",
+            json!({"query": text, "limit": {"type": "integer", "minimum": 1, "description": "12 if left out"}}),
             json!([])
         ),
         tool(
@@ -207,8 +207,8 @@ fn tools() -> Value {
         ),
         tool(
             "search_parts",
-            "Search the part library",
-            json!({"query": text}),
+            "Search the built-in, project and installed KiCad parts",
+            json!({"query": text, "limit": {"type": "integer", "minimum": 1}, "installed": {"type": "boolean"}}),
             json!(["query"])
         ),
         tool(
@@ -337,21 +337,83 @@ impl View {
     }
 }
 
+/// "items, by, sheet?": the parameters without their types.
+fn parameters(c: &CommandSpec) -> String {
+    let schema: Value = serde_json::from_str(c.input).unwrap_or_default();
+    let required = schema["required"].as_array();
+    let needed = |k: &String| required.is_some_and(|r| r.iter().any(|x| x == k));
+    let names = schema["properties"].as_object().into_iter().flatten();
+    let (must, may): (Vec<_>, Vec<_>) = names.map(|x| x.0).partition(|k| needed(k));
+    let may = may.into_iter().map(|k| format!("{k}?"));
+    let all: Vec<String> = must.into_iter().cloned().chain(may).collect();
+    all.join(", ")
+}
+/// How well one word of a query fits a command; 0 is not at all.
+fn fit(word: &str, c: &CommandSpec, parameters: &str) -> usize {
+    let best = |text: &str| {
+        let text = text.to_lowercase();
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        let one = |t: &str| {
+            if t == word {
+                4
+            } else if (word.len() > 1 && t.starts_with(word))
+                || (t.len() > 3 && word.starts_with(t))
+            {
+                2
+            } else {
+                usize::from(word.len() > 3 && t.contains(word))
+            }
+        };
+        words.map(one).max().unwrap_or_default()
+    };
+    // The names count more than the parameters.
+    (best(c.id) * 4)
+        .max(best(c.label) * 3)
+        .max(best(parameters))
+}
+fn find_commands(args: &Value) -> Outcome<Value> {
+    let query = args["query"].as_str().unwrap_or_default().to_lowercase();
+    let words: Vec<&str> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let limit = match args.get("limit") {
+        None if words.is_empty() => usize::MAX,
+        None => 12,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n > 0)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| invalid("limit", "Use a whole number, 1 or more"))?,
+    };
+    let mut found: Vec<_> = commands()
+        .iter()
+        .filter_map(|c| {
+            let parameters = parameters(c);
+            let fits = words.iter().map(|w| fit(w, c, &parameters));
+            let fits: Vec<usize> = fits.filter(|n| *n > 0).collect();
+            // First by the number of words that fit, then by how well.
+            let rank = (fits.len(), fits.iter().sum::<usize>());
+            (words.is_empty() || rank.0 > 0).then_some((rank, c, parameters))
+        })
+        .collect();
+    found.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let total = found.len();
+    let rows: Vec<Value> = found
+        .into_iter()
+        .take(limit)
+        .map(|(_, c, parameters)| {
+            json!({"id": c.id, "label": c.label, "effect": format!("{:?}", c.effect).to_lowercase(),
+                "parameters": parameters})
+        })
+        .collect();
+    Ok(json!({"commands": rows, "total": total}))
+}
+
 /// `None`: no such tool.
 fn call_tool(s: &mut impl Host, name: &str, args: &Value) -> Option<Result<Value, CommandError>> {
     Some(match name {
-        "find_commands" => {
-            let query = args["query"].as_str().unwrap_or_default().to_lowercase();
-            let found: Vec<Value> = commands()
-                .iter()
-                .filter(|c| {
-                    let hay = format!("{} {}", c.id, c.label).to_lowercase();
-                    query.split_whitespace().all(|w| hay.contains(w))
-                })
-                .map(describe)
-                .collect();
-            Ok(json!({"commands": found}))
-        }
+        "find_commands" => find_commands(args),
         "describe_command" => step(args).and_then(|(id, _)| {
             commands()
                 .iter()
@@ -491,13 +553,52 @@ mod tests {
         assert_eq!(lines[1]["id"], 7);
     }
 
+    #[test]
+    fn find_commands_ranks_and_stays_short() {
+        let mut s = session();
+        let mut find = |args| answer(&call(&mut s, "find_commands", args));
+        let ids = |v: &Value| -> Vec<String> {
+            let rows = v["commands"].as_array().unwrap().iter();
+            rows.map(|c| c["id"].as_str().unwrap().into()).collect()
+        };
+        for (query, first) in [
+            ("place part", "schematic.place"),
+            ("paste", "edit.paste"),
+            ("how do I copy the selected items", "edit.copy"),
+            ("renumber designators annotate", "schematic.annotate"),
+            ("board outline", "board.outline"),
+            ("run drc", "drc.run"),
+            ("route.via", "route.via"),
+            ("fill the pours", "pour.fill"),
+            ("paper size", "schematic.set_paper"),
+            ("rename a net", "net.rename"),
+        ] {
+            let v = find(json!({"query": query}));
+            assert_eq!(ids(&v)[0], first, "{query}: {:?}", ids(&v));
+            assert!(ids(&v).len() <= 12 && v.to_string().len() < 3000, "{query}");
+        }
+        let all = find(json!({}));
+        assert_eq!(ids(&all).len(), commands().len());
+        assert!(all.to_string().len() < 200 * commands().len());
+        let v = find(json!({"query": "schematic", "limit": 2}));
+        assert_eq!(ids(&v).len(), 2);
+        assert!(v["total"].as_u64().unwrap() > 10);
+        let v = find(json!({"query": "wire"}));
+        let row = v["commands"].as_array().unwrap().iter();
+        let row = row.clone().find(|c| c["id"] == "schematic.wire").unwrap();
+        assert_eq!(row["parameters"], "path, net_name?, sheet?");
+        assert_eq!(ids(&find(json!({"query": "zzz"}))).len(), 0);
+        assert_eq!(find(json!({"query": "a", "limit": 0}))["field"], "limit");
+    }
     fn answer(r: &Value) -> Value {
         serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     }
-    /// Runs every example line of a guide in order: `[$name = ]tool {arguments}`.
+    /// Runs every example line of a guide in order: `[$name = ]tool {arguments}`. Lines that use the installed KiCad
+    /// libraries are skipped when there are none.
     #[test]
     fn every_guide_example_works() {
         let dir = std::env::temp_dir().join(format!("cc-mcp-{}", uuid::Uuid::new_v4()));
+        let kicad = std::path::Path::new("/Applications/KiCad/KiCad.app/Contents/SharedSupport");
         for (skill, _) in SKILLS {
             let mut s = session();
             let r = call(&mut s, "skill_reference", json!({"skill": skill}));
@@ -505,6 +606,7 @@ mod tests {
             assert!(text.starts_with(&format!("---\nname: circuitcraft-{skill}\n")));
             let mut ids: Vec<(String, String)> = Vec::new();
             let mut ran = 0;
+            let mut skipped: Vec<String> = Vec::new();
             for line in text.split("```").skip(1).step_by(2).flat_map(str::lines) {
                 if line.is_empty() {
                     continue;
@@ -513,10 +615,17 @@ mod tests {
                     Some((n, rest)) => (Some(n), rest),
                     None => (None, line),
                 };
+                let library = line.contains("library.") && !line.contains("part_save");
+                let lost = skipped.iter().any(|n| line.contains(&format!("\"{n}\"")));
+                if !kicad.exists() && (library || line.contains("Device:") || lost) {
+                    println!("skipped, no KiCad: {line}");
+                    skipped.extend(name.map(String::from));
+                    continue;
+                }
                 let (tool, args) = rest.split_once(' ').unwrap();
                 let mut args = args.replace("\"out/", &format!("\"{}/", dir.display()));
                 for (n, id) in &ids {
-                    args = args.replace(&format!("\"{n}\""), &format!("\"{id}\""));
+                    args = args.replace(&format!("\"{n}\""), id);
                 }
                 assert!(!args.contains("\"$"), "unknown id: {line}");
                 std::fs::create_dir_all(&dir).unwrap();
@@ -530,7 +639,13 @@ mod tests {
                     "{skill}: {line}\n{out}"
                 );
                 if let Some(n) = name {
-                    ids.push((n.into(), out["id"].as_str().unwrap().into()));
+                    let kept = if out["id"].is_null() {
+                        &out["clip"]
+                    } else {
+                        &out["id"]
+                    };
+                    assert!(!kept.is_null(), "{line}\n{out}");
+                    ids.push((n.into(), kept.to_string()));
                 }
                 ran += 1;
             }

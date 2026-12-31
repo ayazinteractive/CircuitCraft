@@ -13,7 +13,7 @@ params! {
     NetRename { sheet: SheetId, wire: WireId, name: String }
 }
 /// "/" separates the sheet from the label in a net name.
-fn no_slash(field: &str, name: &str) -> Res<()> {
+pub fn no_slash(field: &str, name: &str) -> Res<()> {
     if name.contains('/') {
         return Err(bad(
             field,

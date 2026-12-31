@@ -1,6 +1,10 @@
 //! Session and commands. `Session::execute` is the only way to change the project.
 mod access;
+mod board_ops;
+mod edit_ops;
 mod library;
+mod outputs;
+mod parts;
 mod rules;
 mod run;
 mod sheets;
@@ -159,6 +163,7 @@ fn expire_fills(old: &Project, next: &mut Arc<Project>) {
                 && a.outline == b.outline
                 && a.layers == b.layers
                 && a.zones == b.zones
+                && a.drawings == b.drawings
         });
     if !same && let Some(b) = &mut Arc::make_mut(next).board {
         for z in b.zones.values_mut() {
@@ -167,7 +172,17 @@ fn expire_fills(old: &Project, next: &mut Arc<Project>) {
     }
 }
 pub fn commands() -> &'static [CommandSpec] {
-    table::COMMANDS
+    static ALL: std::sync::LazyLock<Vec<CommandSpec>> = std::sync::LazyLock::new(|| {
+        [
+            table::COMMANDS,
+            edit_ops::COMMANDS,
+            board_ops::COMMANDS,
+            parts::COMMANDS,
+            outputs::COMMANDS,
+        ]
+        .concat()
+    });
+    &ALL
 }
 #[cfg(test)]
 mod tests;
