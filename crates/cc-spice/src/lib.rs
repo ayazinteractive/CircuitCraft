@@ -190,8 +190,13 @@ fn program() -> OsString {
             own
         };
     }
-    // The tested one first. The program may have been started through a link.
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    // The tested one first. The program may have been started through a link; on Windows the path without links starts
+    // with \\?\, where ngspice cannot find its other files.
+    let exe = std::env::current_exe().ok();
+    let exe = exe.map(|p| match p.canonicalize() {
+        Ok(real) if !cfg!(windows) => real,
+        _ => p,
+    });
     if let Some(own) = exe.as_deref().and_then(bundled) {
         return own.into();
     }
