@@ -1,7 +1,7 @@
 //! Footprints (`.kicad_mod`).
-use super::{angle, bridged, graphic, hidden, layer_ids, points, text};
+use super::{angle, graphic, hidden, layer_ids, points, text};
 use crate::sexp::{self, S};
-use cc_fab::common;
+use cc_fab::common::{self, bridged};
 use cc_geom::{in_ring, ops, place};
 use cc_model::*;
 use std::collections::HashSet;
@@ -179,6 +179,17 @@ fn pads(s: &S, turn: Angle, base: PadMargin) -> Result<Vec<Pad>, String> {
     // A pad without copper is an opening of exactly its own size.
     if pad.layers.iter().any(|l| *l <= B_CU) {
         pad.margin = margin(s, base)?;
+        if s.arg(3) == "custom"
+            || matches!(pad.shape, PadShape::Polygon(_)) && s.get("chamfer").is_none()
+        {
+            // KiCad moves the edge of a free shape by the same length everywhere: the share of the width it states,
+            // which for a custom pad is that of its anchor. It shrinks the mask by half of that size at most.
+            let m = &mut pad.margin;
+            let share = (size.x.0 as f64 * m.paste_ratio).round() as i64;
+            m.paste = Nm(m.paste.0.saturating_add(share));
+            m.mask = m.mask.max(Nm(-short.0 / 2));
+            m.paste_ratio = 0.0;
+        }
     }
     let drill = s.get("drill");
     let hole = match drill {
@@ -361,7 +372,7 @@ pub(crate) fn arc(a: Pt, mid: Pt, b: Pt) -> Vec<Pt> {
     out
 }
 /// A point inside the ring: the middle of the widest crossing half way between two corners.
-fn inner_point(ring: &[Pt]) -> Pt {
+pub(crate) fn inner_point(ring: &[Pt]) -> Pt {
     let mut ys: Vec<i64> = ring.iter().map(|p| p.y.0).collect();
     ys.sort_unstable();
     ys.dedup();

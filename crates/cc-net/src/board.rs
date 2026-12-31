@@ -10,8 +10,8 @@ struct Copper<'a> {
     r: f64,
     layers: (u16, u16),
     fill: Option<Cow<'a, Poly>>,
-    /// Where the ratsnest meets it; tracks and fills are met at their corners.
-    anchor: Option<Pt>,
+    /// Where the ratsnest meets it; without any it joins what touches it but needs no connection of its own.
+    anchors: Vec<Pt>,
 }
 
 fn touches(a: &Copper, b: &Copper, box_a: &Bounds, box_b: &Bounds) -> bool {
@@ -260,7 +260,12 @@ fn pad_copper(f: &Placed, pad: &Pad) -> Vec<Copper<'static>> {
                 holes: Vec::new(),
             })
         }),
-        anchor: Some(world(Pt::default())),
+        // The ring of an unplated pad is no terminal, and the layers are not joined there.
+        anchors: if pad.drill.as_ref().is_some_and(|d| !d.plated) {
+            Vec::new()
+        } else {
+            vec![world(Pt::default())]
+        },
     };
     if pad.drill.as_ref().is_some_and(|d| d.plated) {
         return vec![on((F_CU.0, B_CU.0))];
@@ -273,15 +278,16 @@ fn pad_copper(f: &Placed, pad: &Pad) -> Vec<Copper<'static>> {
         .collect()
 }
 fn track_copper(t: &Track) -> Copper<'static> {
+    let path = flatten(&t.seg);
     Copper {
-        segs: match flatten(&t.seg).as_slice() {
+        segs: match path.as_slice() {
             [p] => vec![(*p, *p)],
             path => path.windows(2).map(|w| (w[0], w[1])).collect(),
         },
         r: t.width.0 as f64 / 2.0,
         layers: (t.layer.0, t.layer.0),
         fill: None,
-        anchor: None,
+        anchors: path,
     }
 }
 fn via_copper(v: &Via) -> Copper<'static> {
@@ -290,7 +296,7 @@ fn via_copper(v: &Via) -> Copper<'static> {
         r: v.size.0 as f64 / 2.0,
         layers: (v.from.0.min(v.to.0), v.from.0.max(v.to.0)),
         fill: None,
-        anchor: Some(v.at),
+        anchors: vec![v.at],
     }
 }
 
@@ -332,7 +338,12 @@ pub fn ratsnest(b: &Board) -> Vec<(NetName, Pt, Pt)> {
                     r: 0.0,
                     layers: (l, l),
                     fill: Some(Cow::Borrowed(p)),
-                    anchor: None,
+                    anchors: p
+                        .outer
+                        .iter()
+                        .chain(p.holes.iter().flatten())
+                        .copied()
+                        .collect(),
                 });
             }
         }
@@ -343,13 +354,7 @@ pub fn ratsnest(b: &Board) -> Vec<(NetName, Pt, Pt)> {
         let anchors: Vec<(usize, Pt)> = items
             .iter()
             .enumerate()
-            .flat_map(|(i, c)| {
-                let pts: Vec<Pt> = match c.anchor {
-                    Some(q) => vec![q],
-                    None => c.segs.iter().flat_map(|s| [s.0, s.1]).collect(),
-                };
-                pts.into_iter().map(move |p| (i, p))
-            })
+            .flat_map(|(i, c)| c.anchors.iter().map(move |p| (i, *p)))
             .collect();
         for (_, k, j) in spanning(&anchors, &mut dsu) {
             out.push((net.clone(), anchors[j].1, anchors[k].1));

@@ -280,3 +280,86 @@ fn units_stay_where_they_were_drawn() {
         .collect();
     assert_eq!(ids.len(), 1, "{v}");
 }
+/// A sheet with the installed LM358 whose units A and B stand at the two places, and more items.
+fn two_units(dir: &Path, more: &str) -> Option<PathBuf> {
+    let library = Path::new(KICAD).join("SharedSupport/symbols/Amplifier_Operational.kicad_sym");
+    let Ok(text) = std::fs::read_to_string(library) else {
+        eprintln!("skipped: no KiCad symbols");
+        return None;
+    };
+    // The entries stand one tab deep; LM358 is an alias of LM2904.
+    let entry = |name: &str| {
+        let start = text.find(&format!("\t(symbol \"{name}\"")).unwrap();
+        let end = start + text[start..].find("\n\t)\n").unwrap() + 3;
+        text[start..end].to_string()
+    };
+    let own = entry("LM2904").replacen("\"LM2904\"", "\"Amplifier_Operational:LM2904\"", 1);
+    let unit = |n: u8, y: f64| {
+        format!(
+            r#"(symbol (lib_id "Amplifier_Operational:LM2904") (at 101.6 {y} 0) (unit {n}) (uuid u{n}) (property "Reference" "U1" (at 0 0 0)) (property "Value" "LM2904" (at 0 0 0))
+ (instances (project "a" (path "/aa" (reference "U1") (unit {n})))))"#
+        )
+    };
+    let path = dir.join("a.kicad_sch");
+    let sheet = format!(
+        "(kicad_sch (version 20240101) (uuid aa) (paper \"A4\") (lib_symbols {own}) {} {} {more})",
+        unit(1, 50.8),
+        unit(2, 101.6)
+    );
+    std::fs::write(&path, sheet).unwrap();
+    Some(path)
+}
+#[test]
+fn wires_follow_the_unit_they_end_on() {
+    let dir = scratch("unit");
+    // The output of unit B; unit A has its own at the same place of the symbol.
+    let wire = "(wire (pts (xy 109.22 101.6) (xy 120.65 101.6)) (uuid w)) (label \"OUT\" (at 120.65 101.6 0) (uuid l))";
+    let Some(path) = two_units(&dir, wire) else {
+        return;
+    };
+    let (mut s, reply) = open(&path);
+    std::fs::remove_dir_all(dir).unwrap();
+    let joined = |p: &Project| {
+        let nets = cc_net::extract(p).0;
+        let out = nets.into_iter().find(|n| n.name.0 == "OUT").unwrap();
+        out.pins.into_iter().map(|p| p.1.pin).collect::<Vec<_>>()
+    };
+    assert_eq!(joined(s.project()), ["7"], "{reply}");
+    let p = s.project().clone();
+    let (id, y) = p.symbols().find(|x| x.1.unit == 2).unwrap();
+    let to = y.at + Pt::mm(0.0, 5.08);
+    s.execute("schematic.move", &json!({"id": id, "to": to}))
+        .unwrap();
+    assert_eq!(joined(s.project()), ["7"]);
+}
+#[test]
+fn nets_that_are_not_named_are_counted() {
+    let dir = scratch("names");
+    let path = dir.join("a.kicad_sch");
+    let line = |i: i32| {
+        let y = 20.32 + 5.08 * f64::from(i);
+        format!(
+            "(wire (pts (xy 50.8 {y}) (xy 76.2 {y})) (uuid w{i})) (label \"A{i}\" (at 50.8 {y} 0) (uuid a{i})) (label \"B{i}\" (at 76.2 {y} 0) (uuid b{i}))"
+        )
+    };
+    let warnings = |n: i32| {
+        let lines: String = (0..n).map(line).collect();
+        std::fs::write(
+            &path,
+            format!("(kicad_sch (version 20240101) (uuid aa) {lines})"),
+        )
+        .unwrap();
+        let all = open(&path).1["warnings"].clone();
+        let all = all.as_array().unwrap().iter();
+        all.map(|w| w.as_str().unwrap().to_string())
+            .filter(|w| w.contains("more than one name"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(warnings(20).len(), 20);
+    let many = warnings(30);
+    assert!(
+        many.len() == 21 && many[20].starts_with("10 more nets"),
+        "{many:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

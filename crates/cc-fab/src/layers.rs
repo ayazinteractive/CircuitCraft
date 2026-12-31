@@ -212,9 +212,10 @@ pub(crate) fn layer(pdf: &mut Pdf, p: &Project, art: &Art, l: LayerId, v: View, 
             .filter(|f| !paste || is_fitted(f, &absent))
         {
             for pad in &f.footprint.pads {
-                if opens(pad, f, on, &art.copper)
-                    && let Some(pad) = crate::common::opening(pad, on)
-                {
+                if !opens(pad, f, on, &art.copper) {
+                    continue;
+                }
+                for pad in crate::common::opening(pad, on) {
                     pdf.rings([&pad_ring(f, &pad, v)], fill(color));
                 }
             }

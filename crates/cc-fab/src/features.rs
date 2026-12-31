@@ -79,9 +79,10 @@ pub(crate) fn features<'a>(
                 continue;
             }
             for (i, pad) in f.footprint.pads.iter().enumerate() {
-                if opens(pad, f, on, &art.copper)
-                    && let Some(shape) = opening(pad, on)
-                {
+                if !opens(pad, f, on, &art.copper) {
+                    continue;
+                }
+                for shape in opening(pad, on) {
                     let net = pad_net(f, pad).filter(|_| dark);
                     add(net, dark, Owner::Pin(*id, i), Shape::Pad(f, shape));
                 }

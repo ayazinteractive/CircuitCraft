@@ -224,6 +224,9 @@ impl Bom {
         let mut out = format!(
             "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>{title} - Bill of materials</title>\n<style>{CSS}</style>\n</head>\n<body>\n<header>\n<p class=\"kind\">Bill of materials</p>\n<h1>{title}</h1>\n<dl>\n"
         );
+        if let Some(v) = crate::sheet::variant(p) {
+            let _ = writeln!(out, "<div><dt>Variant</dt><dd>{}</dd></div>", html(v));
+        }
         for (name, key) in [
             ("Company", "company"),
             ("Revision", "revision"),

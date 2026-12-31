@@ -7,9 +7,11 @@ mod sexp;
 mod symbol;
 use cc_fab::common;
 use cc_model::*;
+use common::bridged;
 pub use footprint::{pad_count, parse_footprint};
 pub use import::{Host, Import, NetPins, import};
 use sexp::S;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 pub use symbol::{SymbolHeader, parse_symbol, parse_symbols, symbol_headers};
@@ -314,43 +316,6 @@ fn drawing(d: &Drawing, pre: &str, layer: LayerId, turn: i32) -> Result<String, 
     })
 }
 
-/// Fills have no holes in this format: each hole is joined to the outer ring by a zero-width bridge that runs right from its rightmost corner.
-fn bridged(p: &Poly) -> Result<Vec<Pt>, String> {
-    let mut out = p.outer.clone();
-    let mut holes: Vec<_> = p
-        .holes
-        .iter()
-        .filter_map(|h| Some((h.iter().enumerate().max_by_key(|(_, q)| q.x)?, h)))
-        .collect();
-    // Rightmost first: any hole that could block the bridge is already part of the ring.
-    holes.sort_by_key(|((_, q), _)| std::cmp::Reverse(q.x));
-    for ((start, m), hole) in holes {
-        let (i, x) = (0..out.len())
-            .filter_map(|i| {
-                let (a, b) = (out[i], out[(i + 1) % out.len()]);
-                if (a.y > m.y) == (b.y > m.y) {
-                    return None;
-                }
-                let run = i128::from(b.x.0 - a.x.0) * i128::from(m.y.0 - a.y.0);
-                let x = a.x.0 + (run / i128::from(b.y.0 - a.y.0)) as i64;
-                (x >= m.x.0).then_some((i, x))
-            })
-            .min_by_key(|(_, x)| *x)
-            .ok_or("zone fill has a hole outside its outer ring")?;
-        let foot = Pt { x: Nm(x), y: m.y };
-        let (tail, head) = hole.split_at(start);
-        let bridge: Vec<Pt> = [foot]
-            .iter()
-            .chain(head)
-            .chain(tail)
-            .chain([m, &foot])
-            .copied()
-            .collect();
-        out.splice(i + 1..i + 1, bridge);
-    }
-    Ok(out)
-}
-
 /// KiCad 8 format (20240108). Up-to-date zone fills are written too.
 /// The thickness of the board in mm and its layers from top to bottom.
 fn stackup(b: &Board) -> Result<(f64, String), String> {
@@ -436,9 +401,11 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
     for (n, i) in &nets {
         let _ = writeln!(o, "(net {i} {})", q(n));
     }
+    let absent = cc_fab::not_fitted(p);
     for (id, at) in common::designators(b) {
         if let Some(f) = b.footprints.get(&id) {
-            footprint(&mut o, f, at, &nets, value(p, f))?;
+            let fitted = f.symbol.is_none_or(|s| !absent.contains(&s));
+            footprint(&mut o, f, at, &nets, value(p, f), fitted)?;
         }
     }
     for d in &b.outline {
@@ -533,12 +500,64 @@ fn value<'a>(p: &'a Project, f: &'a Placed) -> &'a str {
         })
         .map_or(&f.footprint.name, |v| v)
 }
+/// The size of the round anchor of a custom pad. KiCad shrinks the mask opening by half of it at most, so it is as large as
+/// the copper allows. It is copper too: the hole hides it, a smaller one than the hole would hide the hole in plots.
+fn anchor(p: &Pad, ring: &[Pt]) -> Nm {
+    let o = Pt::default();
+    let edges = ring.iter().zip(ring.iter().cycle().skip(1));
+    let near = edges.map(|(a, b)| cc_geom::dist_pt_seg(o, *a, *b));
+    let near = near.fold(f64::MAX, f64::min) as i64;
+    // A micrometre off the edge, so that nothing is left over where they would touch.
+    let room = match cc_geom::in_ring(o, ring) {
+        true => 2 * (near - 1_000).max(0),
+        false => 0,
+    };
+    let hole = p.drill.as_ref().map_or(0, |d| d.size.x.min(d.size.y).0);
+    Nm(room.max(hole).max(1_000))
+}
+/// KiCad cannot shrink every free shape by its margins as we do; then the openings are pads of their own.
+fn apart(p: &Pad) -> Vec<Cow<'_, Pad>> {
+    let m = p.margin;
+    let PadShape::Polygon(ring) = &p.shape else {
+        return vec![Cow::Borrowed(p)];
+    };
+    let differs = |l: &LayerId| match *l {
+        F_MASK | B_MASK => m.mask.0 < -anchor(p, ring).0 / 2,
+        F_PASTE | B_PASTE => m.paste_ratio != 0.0,
+        _ => false,
+    };
+    let (own, rest): (Vec<LayerId>, Vec<LayerId>) = p.layers.iter().partition(|l| differs(l));
+    if own.is_empty() {
+        return vec![Cow::Borrowed(p)];
+    }
+    let mut out = vec![Cow::Owned(Pad {
+        layers: rest,
+        ..p.clone()
+    })];
+    for layer in own {
+        for piece in common::opening(p, layer) {
+            let ring = common::outline(&piece);
+            let c = footprint::inner_point(&ring);
+            out.push(Cow::Owned(Pad {
+                number: String::new(),
+                at: cc_geom::place(c, p.at, p.rot, false),
+                shape: PadShape::Polygon(ring.into_iter().map(|q| q - c).collect()),
+                drill: None,
+                layers: vec![layer],
+                margin: PadMargin::default(),
+                ..piece.into_owned()
+            }));
+        }
+    }
+    out
+}
 fn footprint(
     o: &mut String,
     f: &Placed,
     label: Pt,
     nets: &BTreeMap<&str, usize>,
     value: &str,
+    fitted: bool,
 ) -> Result<(), String> {
     // In the file, items on the back are already mirrored; the pad angle is absolute. KiCad turns a part over top to
     // bottom, the model left to right: half a turn more. 3D bodies depend on it.
@@ -577,7 +596,14 @@ fn footprint(
         );
     }
     let tht = f.footprint.pads.iter().any(|p| p.drill.is_some());
-    let _ = writeln!(o, "(attr {})", if tht { "through_hole" } else { "smd" });
+    let more = match fitted {
+        // As in our own list of positions.
+        false => " exclude_from_pos_files dnp",
+        true if cc_fab::bare(f) => " exclude_from_pos_files exclude_from_bom",
+        true => "",
+    };
+    let kind = if tht { "through_hole" } else { "smd" };
+    let _ = writeln!(o, "(attr {kind}{more})");
     for d in &f.footprint.drawings {
         let mut d = d.clone();
         map_pts(&mut d.kind, local);
@@ -586,7 +612,7 @@ fn footprint(
         }
         *o += &drawing(&d, "fp", side(d.layer), f.rot.0)?;
     }
-    for p in &f.footprint.pads {
+    for p in f.footprint.pads.iter().flat_map(apart) {
         let kind = match &p.drill {
             None => "smd",
             Some(d) if d.plated => "thru_hole",
@@ -603,9 +629,7 @@ fn footprint(
                 ("roundrect", format!(" (roundrect_rratio {ratio})"))
             }
             PadShape::Polygon(v) => {
-                // The anchor is copper too: the hole hides it, a smaller one would hide the hole in plots.
-                let d = p.drill.as_ref().map(|d| d.size.x.min(d.size.y));
-                let d = d.unwrap_or(Nm(100_000));
+                let d = anchor(&p, v);
                 size = Pt { x: d, y: d };
                 let v: Vec<_> = v.iter().map(|q| local(*q)).collect();
                 (
@@ -625,7 +649,7 @@ fn footprint(
             }
         });
         let mut layers = Vec::new();
-        for l in common::pad_layers(p) {
+        for l in p.layers.iter().copied() {
             layers.push(match l.0 {
                 // A pad with a hole also passes through the inner layers.
                 0..=31 if p.drill.is_some() => q("*.Cu"),

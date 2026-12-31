@@ -790,3 +790,96 @@ fn the_stackup_survives_kicad() {
         .collect();
     assert_eq!(got, want);
 }
+#[test]
+fn margins_of_free_shapes_survive() {
+    let pads = r#"(pad "1" smd custom (at 0 0) (size 0.6 0.3) (layers "F.Cu" "F.Mask" "F.Paste") (options (clearance outline) (anchor rect)) (solder_mask_margin -0.1) (solder_paste_margin 0.01) (solder_paste_margin_ratio -0.1)
+  (primitives (gr_poly (pts (xy -0.5 -0.5) (xy 0.7 -0.5) (xy 0.7 0.5) (xy -0.5 0.5)) (width 0) (fill yes))))
+ (pad "2" smd custom (at 5 0 90) (size 0.1 0.1) (layers "F.Cu" "F.Mask" "F.Paste") (options (clearance outline) (anchor rect)) (solder_mask_margin -0.05)
+  (primitives (gr_poly (pts (xy -0.9 -0.4) (xy -0.2 -0.4) (xy -0.2 -0.05) (xy 0.2 -0.05) (xy 0.2 -0.4) (xy 0.9 -0.4) (xy 0.9 0.4) (xy 0.2 0.4) (xy 0.2 0.05) (xy -0.2 0.05) (xy -0.2 0.4) (xy -0.9 0.4)) (width 0) (fill yes))))"#;
+    let board = format!(
+        "(kicad_pcb (net 0 \"\") (net 1 \"A\") (footprint \"X\" (layer \"F.Cu\") (at 10 10) {pads}))"
+    );
+    let mut p = open_board(&board).unwrap().project;
+    fn all(p: &mut Project) -> &mut Vec<Pad> {
+        let b = p.board.as_mut().unwrap();
+        &mut b.footprints.values_mut().next().unwrap().footprint.pads
+    }
+    // The share is that of the anchor: 0.01 - 0.1 * 0.6.
+    let m = all(&mut p)[0].margin;
+    assert_eq!(
+        (m.mask, m.paste, m.paste_ratio),
+        (Nm::mm(-0.1), Nm::mm(-0.05), 0.0)
+    );
+    let mut again = open_board(&write_pcb(&p).unwrap()).unwrap().project;
+    assert_eq!(all(&mut again)[0].margin, m);
+
+    // KiCad would stop at the narrow anchor: the two openings are pads of their own.
+    all(&mut p)[1].margin.mask = Nm::mm(-0.1);
+    let text = write_pcb(&p).unwrap();
+    let mut again = open_board(&text).unwrap().project;
+    let pads = all(&mut again);
+    assert_eq!(pads.len(), 4, "{text}");
+    assert_eq!(
+        (&pads[1].number, &pads[1].layers),
+        (&"2".into(), &vec![F_CU, F_PASTE])
+    );
+    for q in &pads[2..] {
+        assert_eq!((q.number.as_str(), &q.layers), ("", &vec![F_MASK]));
+        let ring = common::outline(q);
+        let wide = |f: fn(&Pt) -> Nm| {
+            ring.iter().map(f).max().unwrap() - ring.iter().map(f).min().unwrap()
+        };
+        assert_eq!(wide(|p| p.y), Nm::mm(0.6));
+        assert!((500_000..520_000).contains(&wide(|p| p.x).0));
+    }
+}
+#[test]
+fn not_fitted_parts_are_marked_on_the_board() {
+    let sheet = |dnp: &str| {
+        format!(
+            r#"(kicad_sch (version 20240101) (uuid aa) (lib_symbols (symbol "Device:R" (property "Reference" "R" (at 0 0 0))
+  (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1")))))
+ (symbol (lib_id "Device:R") (at 50.8 50.8 0) (unit 1) {dnp} (uuid bb) (property "Reference" "R9" (at 0 0 0))
+  (instances (project "p" (path "/aa" (reference "R9") (unit 1))))))"#
+        )
+    };
+    let pads = |kind: &str| {
+        format!(r#"(pad "" {kind} circle (at 0 0) (size 3 3) (drill 3) (layers "*.Cu" "*.Mask"))"#)
+    };
+    let board = |attr: &str| {
+        format!(
+            r#"(kicad_pcb (footprint "R" (layer "F.Cu") (at 10 10) (path "/bb") {attr} (property "Reference" "R9" (at 0 0)) (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))
+ (footprint "H" (layer "F.Cu") (at 30 10) (property "Reference" "H1" (at 0 0)) {}))"#,
+            pads("np_thru_hole")
+        )
+    };
+    let open = |dnp: &str, attr: &str| {
+        let (s, b) = (sheet(dnp), board(attr));
+        open_files(&[
+            ("p.kicad_pro", "{}"),
+            ("p.kicad_sch", &s),
+            ("p.kicad_pcb", &b),
+        ])
+        .unwrap()
+    };
+    let text = write_pcb(&open("(dnp yes)", "").project).unwrap();
+    assert!(
+        text.contains("(attr smd exclude_from_pos_files dnp)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("(attr through_hole exclude_from_pos_files exclude_from_bom)"),
+        "{text}"
+    );
+    let fitted = open("", "(attr smd)");
+    assert!(cc_fab::not_fitted(&fitted.project).is_empty());
+    assert!(!write_pcb(&fitted.project).unwrap().contains("dnp"));
+    // The board alone says so.
+    let read = open("", "(attr smd exclude_from_pos_files dnp)");
+    assert_eq!(cc_fab::not_fitted(&read.project).len(), 1);
+    let said = read.warnings.join("\n");
+    assert!(
+        said.contains("not fitted on the board") && !said.contains("attribute"),
+        "{said}"
+    );
+}

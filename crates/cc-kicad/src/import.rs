@@ -212,6 +212,7 @@ pub fn import(path: &Path, host: &Host) -> Result<Import, String> {
             project.info = std::mem::take(&mut b.info);
         }
         link(b, &project, &symbols, &mut log);
+        not_fitted(b, &mut project, &mut log);
         if !files.is_empty() {
             raw = rename(&mut b.board, &nets, &mut log);
         }
@@ -276,6 +277,27 @@ fn link(b: &mut pcb::Read, p: &Project, symbols: &HashMap<String, SymbolId>, log
         // A mounting hole or a logo has no symbol on purpose.
         if schematic && f.symbol.is_none() && f.nets.values().any(|n| !n.0.is_empty()) {
             log.note("footprint has no symbol in the schematic", &f.designator);
+        }
+    }
+}
+
+/// The model keeps "not fitted" on the symbol.
+fn not_fitted(b: &pcb::Read, p: &mut Project, log: &mut Log) {
+    for f in b.absent.iter().filter_map(|id| b.board.footprints.get(id)) {
+        let mut all = p.sheets.values_mut().flat_map(|s| &mut s.symbols);
+        match all.find(|(id, _)| Some(**id) == f.symbol) {
+            None => log.note(
+                "part marked as not fitted (dnp) has no symbol to keep that, it counts as fitted",
+                &f.designator,
+            ),
+            Some((_, y)) if y.fields.get("dnp").is_some_and(|v| v == "yes") => {}
+            Some((_, y)) => {
+                y.fields.insert("dnp".into(), "yes".into());
+                log.note(
+                    "not fitted on the board but fitted in the schematic, taken as not fitted",
+                    &f.designator,
+                );
+            }
         }
     }
 }

@@ -281,6 +281,9 @@ fn stop(access: &Access) -> Res<()> {
 }
 /// A project name as a file name.
 fn file_name(p: &Project) -> String {
+    safe_name(cc_fab::title(p))
+}
+fn safe_name(name: &str) -> String {
     let safe = |c: char| {
         if c.is_alphanumeric() || "-_ ".contains(c) {
             c
@@ -288,7 +291,7 @@ fn file_name(p: &Project) -> String {
             '_'
         }
     };
-    let name: String = cc_fab::title(p).chars().take(80).map(safe).collect();
+    let name: String = name.chars().take(80).map(safe).collect();
     match name.trim() {
         "" => "board".into(),
         n => n.into(),
@@ -383,10 +386,17 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
         .map(|(name, bytes)| (format!("gerber/{name}"), bytes))
         .collect();
     let mut add = |name: &str, bytes: Vec<u8>| files.push((name.into(), bytes));
-    add("assembly/bom.csv", table.csv().into_bytes());
-    add("assembly/bom.html", table.html(p).into_bytes());
+    // The lists of two variants must not be mistaken for each other.
+    let tag = cc_fab::variant(p).map_or(String::new(), |v| format!("-{}", safe_name(v)));
+    let csv = table.csv().into_bytes();
+    add(&format!("assembly/bom{tag}.csv"), csv);
+    let html = table.html(p).into_bytes();
+    add(&format!("assembly/bom{tag}.html"), html);
     let places = cc_fab::pick_place_csv(p);
-    add("assembly/pick-and-place.csv", places.into_bytes());
+    add(
+        &format!("assembly/pick-and-place{tag}.csv"),
+        places.into_bytes(),
+    );
     if !p.sheets.is_empty() {
         let bytes = cc_fab::pdf(p, true, None).map_err(failed)?;
         add("docs/schematic.pdf", bytes);
@@ -455,9 +465,9 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
 fn about(name: &str) -> String {
     let layer = |rest: &str| rest.trim_end_matches(".gbr").replace('-', " ");
     match name {
-        "assembly/bom.csv" => "Bill of materials for spreadsheets".into(),
-        "assembly/bom.html" => "Bill of materials for reading and printing".into(),
-        "assembly/pick-and-place.csv" => {
+        n if n.starts_with("assembly/bom") && n.ends_with(".csv") => "Bill of materials for spreadsheets".into(),
+        n if n.starts_with("assembly/bom") => "Bill of materials for reading and printing".into(),
+        n if n.starts_with("assembly/pick-and-place") => {
             "Part positions, mm, same origin as the Gerber files; angles counterclockwise, seen from the top".into()
         }
         "assembly/board.step" => "Board with its parts in 3D, STEP AP214, mm".into(),
@@ -539,6 +549,9 @@ fn readme(
             let title = if key == "date" { "Date" } else { "Revision" };
             rows.insert(0, (title, v.trim().replace(char::is_control, " ")));
         }
+    }
+    if let Some(v) = cc_fab::variant(p) {
+        rows.insert(0, ("Variant", v.replace(char::is_control, " ")));
     }
     let name = cc_fab::title(p).replace(char::is_control, " ");
     let mut out = format!("{name}\r\nMade with CircuitCraft\r\n\r\n");
@@ -873,5 +886,53 @@ mod tests {
         let depth = s.undo_depth();
         run(&mut s, "export.bom", json!({})).unwrap();
         assert_eq!(s.undo_depth(), depth);
+    }
+    #[test]
+    fn outputs_name_their_variant() {
+        let d = dir("variant");
+        let mut s = routed();
+        s.execute("pour.fill", &json!({})).unwrap();
+        let base = d.0.join("base");
+        let r = s.execute("export.all", &json!({"path": base})).unwrap();
+        let files = r["files"].to_string();
+        assert!(
+            files.contains("assembly/bom.csv") && files.contains("assembly/pick-and-place.csv")
+        );
+        for f in ["README.txt", "assembly/bom.html"] {
+            let text = std::fs::read_to_string(base.join(f)).unwrap();
+            assert!(!text.contains("Variant"), "{text}");
+        }
+        let id = s
+            .execute("variant.set", &json!({"name": "Lite/2"}))
+            .unwrap()["id"]
+            .clone();
+        let p = s.project().clone();
+        let r1 = p.symbols().find(|x| x.1.designator == "R1").unwrap().0;
+        // With and without a change of its own.
+        for to in ["empty", "changed"] {
+            s.execute("variant.activate", &json!({"id": id})).unwrap();
+            let r = s
+                .execute("export.all", &json!({"path": d.0.join(to)}))
+                .unwrap();
+            let files = r["files"].to_string();
+            for f in [
+                "bom-Lite_2.csv",
+                "bom-Lite_2.html",
+                "pick-and-place-Lite_2.csv",
+            ] {
+                assert!(files.contains(&format!("assembly/{f}")), "{files}");
+            }
+            let text = |f: &str| std::fs::read_to_string(d.0.join(to).join(f)).unwrap();
+            let readme = text("README.txt");
+            assert!(
+                readme.contains("Variant:            Lite/2\r\n"),
+                "{readme}"
+            );
+            let mut lines = readme.lines().filter(|l| l.contains("bom-Lite_2.csv"));
+            assert!(lines.next().unwrap().contains("spreadsheets"), "{readme}");
+            assert!(text("assembly/bom-Lite_2.html").contains("<dt>Variant</dt><dd>Lite/2</dd>"));
+            let absent = json!({"id": id, "symbols": [r1], "fitted": false});
+            s.execute("variant.assign", &absent).unwrap();
+        }
     }
 }

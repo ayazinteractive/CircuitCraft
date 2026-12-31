@@ -16,6 +16,7 @@ mod teardrop;
 mod thermal;
 use area::{Area, Solid, strictest};
 pub use art::{Art, art};
+pub use cc_fab::common::{bare_hole, drilled};
 pub use nets::{PAIR_FANOUT, PAIR_GAP_TOLERANCE, PAIR_UNCOUPLED};
 pub use teardrop::TEARDROP;
 pub use thermal::THERMAL_GAP;
@@ -184,6 +185,15 @@ fn via_shape(v: &Via) -> Shape {
     )
 }
 fn pad_shape(f: &Placed, p: &Pad) -> Shape {
+    // Copper keeps away from a bare hole whatever its net.
+    if let Some(d) = p.drill.as_ref().filter(|_| bare_hole(p)) {
+        let mut hole = hole_shape(f, p, d);
+        hole.net = None;
+        return hole;
+    }
+    copper_shape(f, p)
+}
+fn copper_shape(f: &Placed, p: &Pad) -> Shape {
     let (hx, hy) = (p.size.x.0 / 2, p.size.y.0 / 2);
     let rect = |r: i64| {
         let (x, y) = (hx - r, hy - r);
@@ -251,18 +261,7 @@ fn finding(code: &str, message: String, at: Pt, subjects: Vec<Item>) -> Finding 
 
 /// Pad hole; covers oval holes too.
 fn hole_shape(f: &Placed, p: &Pad, d: &Drill) -> Shape {
-    let hole = Pad {
-        size: d.size,
-        shape: PadShape::Round,
-        ..p.clone()
-    };
-    pad_shape(f, &hole)
-}
-/// A non-plated hole with no copper around it is only a hole, not a pad.
-fn bare_hole(p: &Pad) -> bool {
-    p.drill
-        .as_ref()
-        .is_some_and(|d| !d.plated && p.size.x <= d.size.x && p.size.y <= d.size.y)
+    copper_shape(f, &drilled(p, d))
 }
 
 type Node = GeomWithData<Rectangle<[f64; 2]>, usize>;
@@ -2026,5 +2025,25 @@ mod tests {
             one.elapsed() / 1000
         );
         assert!(all.as_secs_f64() < 2.0, "{all:?}");
+    }
+    #[test]
+    fn a_bare_hole_is_no_copper_of_its_net() {
+        let run = |size: i64, y| {
+            check_with(|b| {
+                let drill = Drill {
+                    size: Pt::new(2 * MM, 2 * MM),
+                    plated: false,
+                };
+                let q = pad(PadShape::Round, Pt::new(size, size), Some(drill));
+                b.footprints.insert(FootprintId(1), placed(0, 0, vec![q]));
+                let (a, z) = (Pt::new(-5 * MM, y), Pt::new(5 * MM, y));
+                b.tracks.insert(TrackId(1), track("B", a, z));
+            })
+        };
+        // The track is on the net the pad has. Hole 1 + clearance 0.2 + half the track.
+        assert!(run(2 * MM, 1_300_000).is_empty());
+        assert_eq!(run(2 * MM, 1_299_999).len(), 1);
+        assert_eq!(run(MM, 1_299_999).len(), 1, "the drill counts");
+        assert!(run(3 * MM, 1_299_999).is_empty(), "a ring is copper");
     }
 }

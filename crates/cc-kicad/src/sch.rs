@@ -1298,7 +1298,11 @@ fn follow_pins(p: &mut Project) {
     for sheet in p.sheets.values_mut() {
         let mut at: HashMap<Pt, PinRef> = HashMap::new();
         for (id, y) in &sheet.symbols {
-            for pin in p.parts.get(&y.part).iter().flat_map(|x| &x.pins) {
+            // Only the pins of its own unit: another unit may have one at the same place.
+            let Some(part) = p.parts.get(&y.part).map(|x| x.shown(y.unit)) else {
+                continue;
+            };
+            for pin in &part.pins {
                 let spot = place(pin.at, y.at, y.rot, y.mirror);
                 at.entry(spot).or_insert_with(|| PinRef {
                     symbol: *id,

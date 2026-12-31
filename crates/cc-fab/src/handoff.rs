@@ -142,7 +142,7 @@ pub(crate) struct Job<'a> {
     pub edge: Vec<Vec<Seg>>,
 }
 /// A mounting hole: nothing to buy, place or connect.
-pub(crate) fn bare(f: &Placed) -> bool {
+pub fn bare(f: &Placed) -> bool {
     f.symbol.is_none() && f.nets.is_empty() && f.footprint.pads.iter().all(|q| q.drill.is_some())
 }
 fn levels(art: &Art, names: &mut Names) -> Vec<Level> {

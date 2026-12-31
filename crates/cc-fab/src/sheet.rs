@@ -23,6 +23,11 @@ pub fn title(p: &Project) -> &str {
         t => t,
     }
 }
+/// The name of the variant the outputs are for; `None` for the base design.
+pub fn variant(p: &Project) -> Option<&str> {
+    let v = p.variants.get(&p.active_variant?)?;
+    Some(v.name.trim()).filter(|n| !n.is_empty())
+}
 /// Name and size in millimetres; everything is landscape.
 pub(crate) fn paper(name: &str) -> (&'static str, P) {
     let same = |shown: &&str| shown.replace(' ', "_").eq_ignore_ascii_case(name);
@@ -195,7 +200,13 @@ fn frame(pdf: &mut Pdf, p: &Project, size: P, l: &Label, (n, m): (usize, usize))
         fitted(pdf, (x + 1.5, y + h - 0.7), value, w - 3.0, style);
     };
     cell(0.0, 0.0, 130.0, 8.0, "Company", info(p, "company"), false);
-    cell(0.0, 8.0, 130.0, 11.0, "Title", title(p), true);
+    let wide = if let Some(v) = variant(p) {
+        cell(78.0, 8.0, 52.0, 11.0, "Variant", v, true);
+        78.0
+    } else {
+        130.0
+    };
+    cell(0.0, 8.0, wide, 11.0, "Title", title(p), true);
     cell(0.0, 19.0, 78.0, 8.0, "Drawing", &l.name, false);
     cell(78.0, 19.0, 26.0, 8.0, "Scale", &l.scale, false);
     cell(104.0, 19.0, 26.0, 8.0, "Paper", l.paper, false);

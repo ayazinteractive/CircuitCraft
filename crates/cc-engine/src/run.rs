@@ -1231,6 +1231,23 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                 .via
                 .unwrap_or((Nm(800_000), Nm(400_000)));
             let id = ViaId::new();
+            let b = board_mut(next)?;
+            // A track that runs through the via ends there, so both parts can be moved on their own.
+            let mut halves = Vec::new();
+            for t in b
+                .tracks
+                .values_mut()
+                .filter(|t| t.net == q.net && !t.locked)
+            {
+                let Seg::Line { a, b } = t.seg else { continue };
+                if a != q.at && b != q.at && cc_geom::dist_pt_seg(q.at, a, b) <= 1.0 {
+                    let mut half = t.clone();
+                    half.seg = Seg::Line { a: q.at, b };
+                    t.seg = Seg::Line { a, b: q.at };
+                    halves.push((TrackId::new(), half));
+                }
+            }
+            b.tracks.extend(halves);
             let via = Via {
                 net: q.net,
                 at: q.at,
@@ -1240,7 +1257,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                 to: B_CU,
                 locked: false,
             };
-            board_mut(next)?.vias.insert(id, via);
+            b.vias.insert(id, via);
             out = json!({"id": id});
         }
         "route.push" => out = tracks::push(next, parse(v)?)?,

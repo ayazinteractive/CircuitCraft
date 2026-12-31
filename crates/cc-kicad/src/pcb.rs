@@ -1,9 +1,8 @@
 //! Boards (`.kicad_pcb`).
 use crate::import::{Log, clean, expand};
 use crate::sexp::{self, S};
-use crate::{
-    TEARDROP, angle, bridged, flip, footprint, hidden, layer_id, layer_ids, map_pts, points,
-};
+use crate::{TEARDROP, angle, flip, footprint, hidden, layer_id, layer_ids, map_pts, points};
+use cc_fab::common::bridged;
 use cc_model::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -11,6 +10,8 @@ pub(crate) struct Read {
     pub board: Board,
     /// "/<sheet uuid>/<symbol uuid>" of the symbol of each footprint.
     pub links: Vec<(FootprintId, String)>,
+    /// Marked as not fitted.
+    pub absent: Vec<FootprintId>,
     pub info: BTreeMap<String, String>,
 }
 /// Net numbers of formats before KiCad 10, which has only names.
@@ -56,6 +57,7 @@ pub(crate) fn read(
     let known: BTreeSet<LayerId> = b.layers.iter().map(|l| l.id).collect();
     let nets = Nets(root.all("net").map(|n| (n.arg(1), n.arg(2))).collect());
     let mut links = Vec::new();
+    let mut absent = Vec::new();
     let base = match root.get("setup") {
         Some(s) => footprint::margin(s, PadMargin::default())?,
         None => PadMargin::default(),
@@ -68,6 +70,9 @@ pub(crate) fn read(
                     let (f, path) = placed(item, base, &nets, log)?;
                     let id = FootprintId::new();
                     links.push((id, path));
+                    if attributes(item).any(|a| a == "dnp") {
+                        absent.push(id);
+                    }
                     b.footprints.insert(id, f);
                 }
                 "segment" | "arc" => {
@@ -174,6 +179,7 @@ pub(crate) fn read(
     Ok(Read {
         board: b,
         links,
+        absent,
         info: crate::sch::info(&root, vars, log),
     })
 }
@@ -310,6 +316,11 @@ fn layers(root: &S, log: &mut Log) -> Vec<Layer> {
     out
 }
 
+fn attributes<'a>(s: &'a S<'a>) -> impl Iterator<Item = &'a str> {
+    let all = s.get("attr").map_or(&[][..], S::items);
+    all.iter().skip(1).map(S::text)
+}
+
 /// A footprint and the path of its symbol. The model shows the back as KiCad's library view turned over left to right,
 /// the file as turned over top to bottom; half a turn is the difference, so the footprint stays that of the library.
 fn placed(s: &S, base: PadMargin, nets: &Nets, log: &mut Log) -> Result<(Placed, String), String> {
@@ -397,12 +408,18 @@ fn placed(s: &S, base: PadMargin, nets: &Nets, log: &mut Log) -> Result<(Placed,
             }
         }
     }
-    for a in s.get("attr").map_or(&[][..], S::items).iter().skip(1) {
-        if !matches!(a.text(), "smd" | "through_hole" | "board_only") {
-            log.note(
-                &format!("footprint attribute {} is not kept", a.text()),
-                designator,
-            );
+    let dnp = attributes(s).any(|a| a == "dnp");
+    let nothing = found.is_empty() && f.pads.iter().all(|p| p.drill.is_some());
+    for a in attributes(s) {
+        // What is not fitted is not placed, and holes are in no list.
+        let kept = match a {
+            "smd" | "through_hole" | "board_only" | "dnp" => true,
+            "exclude_from_pos_files" => dnp || nothing,
+            "exclude_from_bom" => nothing,
+            _ => false,
+        };
+        if !kept {
+            log.note(&format!("footprint attribute {a} is not kept"), designator);
         }
     }
     const PAD: &[&str] = &[

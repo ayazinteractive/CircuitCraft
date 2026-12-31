@@ -16,14 +16,15 @@ mod tar;
 pub use bom::{Bom, bom, bom_csv, not_fitted, pick_place_csv, same_field};
 use cc_geom::{cross, place};
 use cc_model::*;
-use common::{HEIGHT, centre, designators, outline, pad_layers};
+use common::{HEIGHT, bare_hole, centre, designators, outline};
 use features::{Shape, features, halves, holes, sides};
+pub use handoff::bare;
 pub use ipc356::ipc356;
 pub use ipc2581::ipc2581;
 pub use layers::board_layers;
 pub use odb::{odb, odb_tgz};
 pub use picture::{Shot, board_svg, sheet_svg};
-pub use sheet::{pdf, title};
+pub use sheet::{pdf, title, variant};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -274,12 +275,10 @@ fn draw_text(d: Drawing) -> Vec<Drawing> {
 fn opens(pad: &Pad, f: &Placed, layer: LayerId, copper: &[LayerId]) -> bool {
     // A pad with a hole is also on the inner layers, as the connectivity, the DRC and the KiCad file have it.
     let through = pad.drill.is_some() && pad.layers.iter().any(|l| copper.contains(l));
-    if through && copper.contains(&layer) {
-        return true;
+    if copper.contains(&layer) && (through || bare_hole(pad)) {
+        return !bare_hole(pad);
     }
-    pad_layers(pad)
-        .into_iter()
-        .any(|l| side(l, f.back, copper) == layer)
+    pad.layers.iter().any(|l| side(*l, f.back, copper) == layer)
 }
 
 /// The board as it is plotted: footprints moved to their places and text turned into lines.
@@ -708,7 +707,7 @@ mod tests {
             },
             ..f.footprint.pads[0].clone()
         };
-        let size = |pad: &Pad, l| common::opening(pad, l).map(|q| q.size);
+        let size = |pad: &Pad, l| common::opening(pad, l).first().map(|q| q.size);
         assert_eq!(size(&pad, F_CU), Some(Pt::mm(2.0, 1.0)));
         assert_eq!(size(&pad, F_MASK), Some(Pt::mm(2.2, 1.2)));
         assert_eq!(size(&pad, F_PASTE), Some(Pt::mm(1.5, 0.7)));
@@ -719,7 +718,7 @@ mod tests {
         shut.size = Pt::mm(1.0, 1.0);
         assert_eq!(size(&shut, F_MASK), None);
         shut.margin.mask = Nm::mm(0.2);
-        let grown = common::outline(&common::opening(&shut, F_MASK).unwrap());
+        let grown = common::outline(&common::opening(&shut, F_MASK)[0]);
         assert_eq!(grown.iter().map(|q| q.x).max(), Some(Nm::mm(0.7)));
         let b = p.board.as_mut().unwrap();
         b.footprints.clear();
@@ -1029,5 +1028,107 @@ mod tests {
             all.iter()
                 .all(|(x, y)| *x > 0. && *x < 20. && *y > 0. && *y < 20.)
         );
+    }
+    /// One footprint with these pads on the board of the other tests.
+    fn with_pads(pads: Vec<Pad>) -> Project {
+        let mut p = board();
+        let b = p.board.as_mut().unwrap();
+        let mut f = b.footprints.values().next().unwrap().clone();
+        b.zones.clear();
+        b.vias.clear();
+        b.tracks.clear();
+        (f.rot, f.back) = (Angle(0), false);
+        f.footprint.pads = pads;
+        b.footprints = [(FootprintId(1), f)].into();
+        p
+    }
+    fn pad(shape: PadShape, size: f64, layers: &[LayerId]) -> Pad {
+        Pad {
+            margin: Default::default(),
+            number: "1".into(),
+            at: Pt::default(),
+            rot: Angle(0),
+            size: Pt::mm(size, size),
+            shape,
+            drill: None,
+            layers: layers.to_vec(),
+        }
+    }
+    #[test]
+    fn a_covered_hole_has_no_copper_and_listed_paste_stays() {
+        let all = [F_CU, B_CU, F_MASK, B_MASK, F_PASTE];
+        let hole = |shape, size, plated| Pad {
+            drill: Some(Drill {
+                size: Pt::mm(3.2, 3.2),
+                plated,
+            }),
+            ..pad(shape, size, &all)
+        };
+        let ring = PadShape::Polygon(square(-1.0, 1.0));
+        let p = with_pads(vec![
+            hole(PadShape::Round, 3.2, false),
+            hole(ring, 2.0, false),
+            hole(PadShape::Rect, 3.2, false),
+            hole(PadShape::Round, 4.0, false),
+            hole(PadShape::Round, 3.2, true),
+        ]);
+        let art = art(&p).unwrap();
+        let on = |l| -> Vec<usize> {
+            let all = features(&art, &BTreeSet::new(), l).unwrap();
+            let pads = all.iter().filter_map(|f| match f.owner {
+                features::Owner::Pin(_, i) => Some(i),
+                _ => None,
+            });
+            pads.collect()
+        };
+        // The corners of a square reach out of a round hole.
+        for l in [F_CU, LayerId(1), B_CU] {
+            assert_eq!(on(l), [2, 3, 4], "{l:?}");
+        }
+        for l in [F_MASK, F_PASTE] {
+            assert_eq!(on(l), [0, 1, 2, 3, 4], "{l:?}");
+        }
+        let points = ipc356(&p).unwrap();
+        assert_eq!(points.lines().filter(|l| l.starts_with("367")).count(), 2);
+    }
+    #[test]
+    fn a_shrunk_polygon_keeps_every_piece_and_hole() {
+        let area = |pad: &Pad, l| -> f64 {
+            let all = common::opening(pad, l);
+            all.iter()
+                .map(|q| super::area(&common::outline(q)) as f64 / 2e12)
+                .sum()
+        };
+        let neck = [
+            (-0.9, -0.4),
+            (-0.2, -0.4),
+            (-0.2, -0.05),
+            (0.2, -0.05),
+            (0.2, -0.4),
+            (0.9, -0.4),
+            (0.9, 0.4),
+            (0.2, 0.4),
+            (0.2, 0.05),
+            (-0.2, 0.05),
+            (-0.2, 0.4),
+            (-0.9, 0.4),
+        ];
+        let neck = PadShape::Polygon(neck.map(|(x, y)| Pt::mm(x, y)).into());
+        let mut q = pad(neck, 1.8, &[F_CU, F_MASK, F_PASTE]);
+        q.margin.mask = Nm::mm(-0.1);
+        assert_eq!(common::opening(&q, F_MASK).len(), 2);
+        // Two boxes of 0.5 x 0.6 mm; each bulges a little into the neck.
+        assert!((area(&q, F_MASK) - 0.6).abs() < 0.005);
+        // The share is that of the width and of the height.
+        q.margin.paste_ratio = -0.1;
+        assert!((area(&q, F_PASTE) - area(&q, F_CU) * 0.64).abs() < 1e-6);
+        q.margin.paste_ratio = -0.5;
+        assert!(common::opening(&q, F_PASTE).is_empty());
+        let frame = Poly {
+            outer: square(-1.0, 1.0),
+            holes: vec![square(-0.5, 0.5)],
+        };
+        q.shape = PadShape::Polygon(common::bridged(&frame).unwrap());
+        assert!((area(&q, F_MASK) - (1.8 * 1.8 - 1.2 * 1.2)).abs() < 0.01);
     }
 }

@@ -1,5 +1,5 @@
 //! Autorouter and interactive routing.
-use cc_drc::{Drc, art};
+use cc_drc::{Drc, art, bare_hole, drilled};
 use cc_geom::{cross, dist, dist_pt_seg, dist_seg_seg, in_ring, ops, place};
 mod auto;
 pub mod interactive;
@@ -188,6 +188,9 @@ fn board_shapes(b: &Board, cu: &[LayerId]) -> Vec<Shape> {
     let mut out = Vec::new();
     for f in b.footprints.values() {
         for pad in &f.footprint.pads {
+            let bare = bare_hole(pad);
+            let hole_only = pad.drill.as_ref().filter(|_| bare).map(|d| drilled(pad, d));
+            let pad = hole_only.as_ref().unwrap_or(pad);
             let (hx, hy) = (pad.size.x.0 / 2, pad.size.y.0 / 2);
             let (local, r) = match &pad.shape {
                 PadShape::Round | PadShape::Oval => {
@@ -237,7 +240,7 @@ fn board_shapes(b: &Board, cu: &[LayerId]) -> Vec<Shape> {
                 pts: local.into_iter().map(world).collect(),
                 r: r as f64,
                 layers,
-                net: f.nets.get(&pad.number).cloned(),
+                net: f.nets.get(&pad.number).filter(|_| !bare).cloned(),
                 kind: Kind::Copper,
                 anchors: if npth {
                     vec![]

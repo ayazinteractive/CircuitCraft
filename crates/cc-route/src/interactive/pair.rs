@@ -205,7 +205,8 @@ fn pad_near(p: &Project, t: &Track, o: Pt) -> Option<Pt> {
                 B_CU if f.back => F_CU,
                 l => l,
             };
-            let here = pad.drill.as_ref().is_some_and(|d| d.plated) || pad.layers.contains(&layer);
+            let drill = pad.drill.as_ref();
+            let here = drill.map_or(pad.layers.contains(&layer), |d| d.plated);
             if !here || f.nets.get(&pad.number) != t.net.as_ref() {
                 continue;
             }

@@ -859,3 +859,30 @@ fn ratsnest_follows_the_real_copper() {
     assert_eq!(open(round.clone(), Pt::mm(12.5, 12.5), arc.clone()), 1);
     assert_eq!(open(round, Pt::mm(11.5, 11.5), arc), 0);
 }
+#[test]
+fn an_unplated_pad_needs_no_connection() {
+    let mut b = samples::divider().board.unwrap();
+    let (k, mut f) = b.footprints.pop_first().unwrap();
+    let net = NetName("x".into());
+    (f.at, f.nets) = (Pt::default(), [("1".into(), net.clone())].into());
+    let pad = |x: f64, plated| Pad {
+        number: "1".into(),
+        at: Pt::mm(x, 0.0),
+        size: Pt::mm(3.0, 3.0),
+        shape: PadShape::Round,
+        drill: Some(Drill {
+            size: Pt::mm(1.0, 1.0),
+            plated,
+        }),
+        layers: vec![F_CU, B_CU],
+        ..f.footprint.pads[0].clone()
+    };
+    let mut open = |plated| {
+        let mut f = f.clone();
+        f.footprint.pads = vec![pad(0.0, true), pad(10.0, plated)];
+        b.footprints = [(k, f)].into();
+        (b.tracks, b.vias, b.zones) = Default::default();
+        ratsnest(&b).len()
+    };
+    assert_eq!((open(true), open(false)), (1, 0));
+}

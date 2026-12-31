@@ -100,12 +100,20 @@ pub fn output(id: &str, p: &Project) -> Option<Arc<Project>> {
     if !sim && !id.starts_with("export.") {
         return None;
     }
-    let std::borrow::Cow::Owned(mut out) = p.resolved() else {
+    let id = p.active_variant?;
+    let v = p.variants.get(&id)?;
+    // Without changes left it is applied already, or it never had any.
+    if v.not_fitted.is_empty() && v.fields.is_empty() {
         return None;
-    };
+    }
+    let mut out = p.resolved().into_owned();
+    // The name stays, the outputs print it.
+    if let Some(done) = out.variants.get_mut(&id) {
+        done.not_fitted.clear();
+        done.fields.clear();
+    }
     // `dnp` of the base design stays in the simulation: that is how test sources are kept off the board.
-    let variant = out.active_variant.take().and_then(|v| p.variants.get(&v));
-    if let Some(v) = variant.filter(|_| sim) {
+    if sim {
         for s in out.sheets.values_mut() {
             s.symbols.retain(|k, _| !v.not_fitted.contains(k));
         }

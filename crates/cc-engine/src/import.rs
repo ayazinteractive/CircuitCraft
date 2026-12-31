@@ -81,14 +81,21 @@ fn import(path: &Path, access: &Access) -> Res<(Project, Value)> {
     let mut warnings = out.warnings;
     // KiCad picks one of the names and may leave pieces with the others apart.
     let (_, findings) = cc_net::extract(&p);
-    let mixed = findings
+    let mut mixed = findings
         .iter()
         .filter(|f| f.code == "conflicting-net-names");
     warnings.extend(
         mixed
+            .by_ref()
             .take(20)
             .map(|f| format!("check this net against KiCad: {}", f.message)),
     );
+    match mixed.count() {
+        0 => {}
+        n => warnings.push(format!(
+            "{n} more nets have more than one name; erc.run lists them all"
+        )),
+    }
     let leads = p.leads();
     let symbols = p.symbols().filter(|(id, _)| leads.get(id) == Some(id));
     let parts = symbols.filter(|(_, y)| {

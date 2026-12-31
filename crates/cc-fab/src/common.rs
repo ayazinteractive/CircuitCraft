@@ -57,17 +57,34 @@ pub fn outline(pad: &Pad) -> Vec<Pt> {
     out.dedup();
     out
 }
-/// The layers a pad appears on: exactly those it lists, as in KiCad. A pad that lists only copper stays under the mask.
-/// Paste never goes into a hole.
-pub fn pad_layers(pad: &Pad) -> Vec<LayerId> {
-    let mut out = pad.layers.clone();
-    out.retain(|l| pad.drill.is_none() || ![F_PASTE, B_PASTE].contains(l));
-    out
+/// The one rule for a hole without copper: an unplated pad whose drill covers it, such as a mounting hole or a peg.
+pub fn bare_hole(pad: &Pad) -> bool {
+    let Some(d) = pad.drill.as_ref().filter(|d| !d.plated) else {
+        return false;
+    };
+    if matches!(pad.shape, PadShape::Round | PadShape::Oval) {
+        return pad.size.x <= d.size.x && pad.size.y <= d.size.y;
+    }
+    let (w, h) = (d.size.x.0 / 2, d.size.y.0 / 2);
+    let r = w.min(h);
+    let (a, b) = (Pt::new(r - w, r - h), Pt::new(w - r, h - r));
+    // The corners are rounded to whole nanometres.
+    let inside = |p: &Pt| dist_seg_seg(a, b, *p, *p) <= r as f64 + 2.0;
+    outline(pad).iter().all(inside)
+}
+/// The hole of a pad as a shape of its own.
+pub fn drilled(pad: &Pad, d: &Drill) -> Pad {
+    Pad {
+        size: d.size,
+        shape: PadShape::Round,
+        ..pad.clone()
+    }
 }
 
-/// The pad as large as its opening on a mask or paste layer; `None` when its margin closes it. On other layers it is
-/// the pad itself. The board has no margin of its own, so 0 is an opening of the size of the copper.
-pub fn opening(pad: &Pad, layer: LayerId) -> Option<Cow<'_, Pad>> {
+/// The pad as large as its opening on a mask or paste layer: nothing when its margin closes it, several pieces when a
+/// shrunk polygon falls apart. On other layers it is the pad itself. The board has no margin of its own, so 0 is an
+/// opening of the size of the copper.
+pub fn opening(pad: &Pad, layer: LayerId) -> Vec<Cow<'_, Pad>> {
     let m = pad.margin;
     let (by, ratio) = match layer {
         F_MASK | B_MASK => (m.mask.0, 0.0),
@@ -75,27 +92,88 @@ pub fn opening(pad: &Pad, layer: LayerId) -> Option<Cow<'_, Pad>> {
         _ => (0, 0.0),
     };
     if by == 0 && ratio == 0.0 {
-        return Some(Cow::Borrowed(pad));
+        return vec![Cow::Borrowed(pad)];
     }
     let grow = |v: Nm| by + (v.0 as f64 * ratio).round() as i64;
-    let mut out = pad.clone();
-    let least = grow(pad.size.x.min(pad.size.y));
-    match &mut out.shape {
-        PadShape::Polygon(ring) => {
-            let holes = Vec::new();
-            let outer = std::mem::take(ring);
-            // shortcut: shrinking may cut a ring in two and only the first piece stays, when such pads turn up keep all
-            let piece = cc_geom::ops::offset(&[Poly { outer, holes }], Nm(least));
-            *ring = piece.into_iter().next()?.outer;
+    if let PadShape::Polygon(ring) = &pad.shape {
+        let (lo, hi) = bounds(ring.iter()).unwrap_or_default();
+        let (x, y) = ((lo.x.0 + hi.x.0) / 2, (lo.y.0 + hi.y.0) / 2);
+        let scale = |v: Nm, mid: i64| v.0 + ((v.0 - mid) as f64 * 2.0 * ratio).round() as i64;
+        let scaled = |p: &Pt| Pt::new(scale(p.x, x), scale(p.y, y));
+        if ratio <= -0.5 {
+            return Vec::new();
         }
-        PadShape::RoundRect { radius } => radius.0 = (radius.0 + least).max(0),
-        _ => {}
+        let solid = Poly {
+            outer: ring.iter().map(scaled).collect(),
+            holes: Vec::new(),
+        };
+        let pieces = cc_geom::ops::offset(&[solid], Nm(by));
+        let piece = |q: Poly| {
+            // A hole that cannot be joined lies outside its ring, which no offset makes.
+            let ring = bridged(&q).unwrap_or(q.outer);
+            Cow::Owned(Pad {
+                shape: PadShape::Polygon(ring),
+                ..pad.clone()
+            })
+        };
+        return pieces.into_iter().map(piece).collect();
+    }
+    let mut out = pad.clone();
+    if let PadShape::RoundRect { radius } = &mut out.shape {
+        radius.0 = (radius.0 + grow(pad.size.x.min(pad.size.y))).max(0);
     }
     out.size = Pt {
         x: Nm(pad.size.x.0 + 2 * grow(pad.size.x)),
         y: Nm(pad.size.y.0 + 2 * grow(pad.size.y)),
     };
-    (out.size.x.0 > 0 && out.size.y.0 > 0).then_some(Cow::Owned(out))
+    let open = out.size.x.0 > 0 && out.size.y.0 > 0;
+    open.then_some(Cow::Owned(out)).into_iter().collect()
+}
+/// One ring for a shape with holes: each hole is joined to the outer ring by a zero-width bridge that runs right from its rightmost corner.
+pub fn bridged(p: &Poly) -> Result<Vec<Pt>, String> {
+    // A hole runs the other way round than the outer ring; otherwise the two add up to a filled shape.
+    let clockwise = |r: &[Pt]| {
+        let o = r.first().copied().unwrap_or_default();
+        r.windows(2).map(|w| cross(o, w[0], w[1])).sum::<i128>() > 0
+    };
+    let mut rings = p.holes.clone();
+    for r in &mut rings {
+        if clockwise(r) == clockwise(&p.outer) {
+            r.reverse();
+        }
+    }
+    let mut out = p.outer.clone();
+    let mut holes: Vec<_> = rings
+        .iter()
+        .filter_map(|h| Some((h.iter().enumerate().max_by_key(|(_, q)| q.x)?, h)))
+        .collect();
+    // Rightmost first: any hole that could block the bridge is already part of the ring.
+    holes.sort_by_key(|((_, q), _)| std::cmp::Reverse(q.x));
+    for ((start, m), hole) in holes {
+        let (i, x) = (0..out.len())
+            .filter_map(|i| {
+                let (a, b) = (out[i], out[(i + 1) % out.len()]);
+                if (a.y > m.y) == (b.y > m.y) {
+                    return None;
+                }
+                let run = i128::from(b.x.0 - a.x.0) * i128::from(m.y.0 - a.y.0);
+                let x = a.x.0 + (run / i128::from(b.y.0 - a.y.0)) as i64;
+                (x >= m.x.0).then_some((i, x))
+            })
+            .min_by_key(|(_, x)| *x)
+            .ok_or("a shape has a hole outside its outer ring")?;
+        let foot = Pt { x: Nm(x), y: m.y };
+        let (tail, head) = hole.split_at(start);
+        let bridge: Vec<Pt> = [foot]
+            .iter()
+            .chain(head)
+            .chain(tail)
+            .chain([m, &foot])
+            .copied()
+            .collect();
+        out.splice(i + 1..i + 1, bridge);
+    }
+    Ok(out)
 }
 
 /// A traced shape with the space it needs around it.

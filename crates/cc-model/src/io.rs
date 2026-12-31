@@ -333,6 +333,9 @@ pub fn load(dir: &Path) -> Result<Project, String> {
 }
 /// What format 1 meant by a pad that listed copper only.
 fn open_pad(pad: &mut Pad) {
+    // It never printed paste into a hole, whatever the pad listed.
+    pad.layers
+        .retain(|l| pad.drill.is_none() || ![F_PASTE, B_PASTE].contains(l));
     if pad
         .layers
         .iter()
@@ -561,5 +564,22 @@ mod tests {
                 ..child.clone()
             });
         assert!(check_tree(&q).is_err(), "a loop");
+    }
+    #[test]
+    fn format_1_printed_no_paste_into_holes() {
+        let p = samples::divider();
+        let mut pads = p
+            .parts
+            .values()
+            .filter_map(|q| q.footprint.as_ref())
+            .flat_map(|f| &f.pads);
+        let mut pad = pads.next().unwrap().clone();
+        pad.layers = vec![F_CU, B_CU, F_MASK, F_PASTE];
+        pad.drill = Some(Drill {
+            size: Pt::mm(1.0, 1.0),
+            plated: true,
+        });
+        open_pad(&mut pad);
+        assert_eq!(pad.layers, [F_CU, B_CU, F_MASK]);
     }
 }

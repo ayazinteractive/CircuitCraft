@@ -231,12 +231,13 @@ fn stacks(o: &mut Out, j: &Job) -> Result<BTreeMap<Owner, String>, String> {
     let copper = copper_names(j);
     for (id, f) in &j.art.b.footprints {
         for (i, pad) in f.footprint.pads.iter().enumerate() {
-            let here = j.layers.iter().filter_map(|l| {
-                if !opens(pad, f, l.id?, &j.art.copper) {
-                    return None;
-                }
-                Some((l.name.clone(), symbol(pad, f.back)?, "REGULAR"))
-            });
+            let on = j.layers.iter().filter_map(|l| Some((l.id?, &l.name)));
+            let here = on
+                .filter(|(l, _)| opens(pad, f, *l, &j.art.copper))
+                .flat_map(|(l, name)| {
+                    let shapes = crate::common::opening(pad, l).into_iter();
+                    shapes.filter_map(|q| Some((name.clone(), symbol(&q, f.back)?, "REGULAR")))
+                });
             let hole = pad.drill.as_ref().map(|d| {
                 let plating = if d.plated { "PLATED" } else { "NONPLATED" };
                 (d.size.x.min(d.size.y), plating)

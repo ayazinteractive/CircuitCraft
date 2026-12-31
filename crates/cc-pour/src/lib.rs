@@ -1,5 +1,5 @@
 //! Copper pour.
-use cc_drc::{Drc, TEARDROP, THERMAL_GAP, art};
+use cc_drc::{Drc, TEARDROP, THERMAL_GAP, art, bare_hole, drilled};
 use cc_geom::{dist, in_ring, ops, place, segments_touch};
 use cc_model::*;
 use std::f64::consts::{PI, TAU};
@@ -100,8 +100,11 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
                 holes: Vec::new(),
             };
             let at = place(pad.at, f.at, f.rot, f.back);
-            let shape = world(pad_ring(pad));
-            let net = f.nets.get(&pad.number);
+            let (shape, net) = match &pad.drill {
+                // Nothing connects to a bare hole.
+                Some(d) if bare_hole(pad) => (world(pad_ring(&drilled(pad, d))), None),
+                _ => (world(pad_ring(pad)), f.nets.get(&pad.number)),
+            };
             if same(net) {
                 anchors.push((at, at));
                 let ring = ops::offset(std::slice::from_ref(&shape), THERMAL_GAP);
@@ -856,5 +859,28 @@ mod tests {
             .filter(|f| f.subjects.iter().any(|s| matches!(s, Item::Zone(_))))
             .collect();
         assert!(pours.is_empty(), "{pours:#?}");
+    }
+    #[test]
+    fn a_bare_hole_gets_no_spokes() {
+        let mut p = project();
+        let b = p.board.as_mut().unwrap();
+        let pad = &mut b
+            .footprints
+            .get_mut(&FootprintId(1))
+            .unwrap()
+            .footprint
+            .pads[0];
+        pad.shape = PadShape::Round;
+        pad.drill = Some(Drill {
+            size: Pt::mm(2.0, 2.0),
+            plated: false,
+        });
+        // Something else has to hold the area.
+        let mut other = placed("0", 25.0, 10.0);
+        other.designator = "other".into();
+        b.footprints.insert(FootprintId(3), other);
+        let f = fill(&p, ZoneId(1), F_CU);
+        assert!(!covered(&f, 6.12, 10.0) && !covered(&f, 5.0, 11.12));
+        assert!(covered(&f, 6.3, 10.0));
     }
 }
