@@ -1,286 +1,48 @@
-//! The part list, the symbol and footprint views, and the form.
-use super::draft::{self, Draft, Sel};
-use super::{Library, Tool, apply, import, list};
+//! The Library workspace: status bar, browser, properties, and the views in the middle.
+use super::draft::Draft;
+use super::{Library, PANES, Pane, Panel, Pick, Tool, apply, canvas, props, table};
+use crate::parts_panel::{self, Scope};
 use crate::state::AppState;
-use cc_canvas::{View, board, schematic};
-use cc_look::{EdaTokens, Tokens};
+use cc_look::Tokens;
 use cc_model::*;
-use cc_ui::forms::{Action, check_row, choice_row, info_row, text_row, tool_panel};
+use cc_ui::dock;
+use cc_ui::shell::{Status, Tone};
 use cc_ui::tree::{self, Row};
-use egui::{Align2, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder};
-use std::collections::BTreeMap;
-
-/// Lengths typed by the user stay within one metre, so arithmetic on them is safe.
-const MAX: i64 = 1_000_000_000;
-const KINDS: [(PinKind, &str); 8] = [
-    (PinKind::Input, "Input"),
-    (PinKind::Output, "Output"),
-    (PinKind::Bidirectional, "Bidirectional"),
-    (PinKind::Passive, "Passive"),
-    (PinKind::PowerIn, "Power input"),
-    (PinKind::PowerOut, "Power output"),
-    (PinKind::OpenCollector, "Open collector"),
-    (PinKind::NoConnect, "Not connected"),
-];
-const DIRECTIONS: [&str; 4] = ["Right", "Up", "Left", "Down"];
-const SHAPES: [&str; 5] = ["Round", "Rectangle", "Oval", "Rounded rectangle", "Polygon"];
-
-fn length_row(ui: &mut egui::Ui, label: &str, v: &mut Nm, min: i64, notice: &mut Option<String>) {
-    let mut text = v.to_mm().to_string();
-    if !text_row(ui, label, &mut text) {
-        return;
-    }
-    match cc_geom::units::parse_length(&text) {
-        Some(n) if (min..=MAX).contains(&n.0) => *v = n,
-        _ => {
-            *notice = Some(format!(
-                "{label}: \"{text}\" is not a valid length. Type millimetres or a unit, such as 1.27 or 50mil."
-            ));
-        }
-    }
-}
-fn part_rows(ui: &mut egui::Ui, p: &mut Part, notice: &mut Option<String>) {
-    text_row(ui, "Name", &mut p.name);
-    text_row(ui, "Prefix", &mut p.prefix);
-    let mut value = p.fields.get("value").cloned().unwrap_or_default();
-    if text_row(ui, "Value", &mut value) {
-        p.fields.insert("value".into(), value);
-    }
-    let mut element = p.spice.as_ref().map_or(String::new(), |m| m.element.into());
-    if text_row(ui, "SPICE type", &mut element) {
-        let mut letters = element.trim().chars();
-        match (letters.next(), letters.next()) {
-            (None, _) => p.spice = None,
-            (Some(c), None) => match &mut p.spice {
-                Some(m) => m.element = c,
-                None => {
-                    p.spice = Some(SpiceModel {
-                        element: c,
-                        nodes: p.pins.iter().map(|x| x.number.clone()).collect(),
-                        card: None,
-                    });
-                }
-            },
-            _ => *notice = Some("SPICE type is one letter, such as R, D, Q or X.".into()),
-        }
-    }
-    if let Some(m) = &mut p.spice {
-        let mut nodes = m.nodes.join(" ");
-        if text_row(ui, "Nodes", &mut nodes) {
-            m.nodes = nodes.split_whitespace().map(Into::into).collect();
-        }
-        // One row per card line and an empty one to add the next; clearing a row removes the line.
-        let card = m.card.clone().unwrap_or_default();
-        let mut lines: Vec<String> = card.lines().map(Into::into).collect();
-        lines.push(String::new());
-        let mut changed = false;
-        for (i, line) in lines.iter_mut().enumerate() {
-            changed |= text_row(ui, &format!("Card {}", i + 1), line);
-        }
-        if changed {
-            lines.retain(|x| !x.trim().is_empty());
-            m.card = (!lines.is_empty()).then(|| lines.join("\n"));
-        }
-    }
-    let mut name = p
-        .footprint
-        .as_ref()
-        .map_or(String::new(), |f| f.name.clone());
-    if text_row(ui, "Footprint", &mut name) && (p.footprint.is_some() || !name.is_empty()) {
-        p.footprint.get_or_insert_default().name = name;
-    }
-    if let Some(f) = &mut p.footprint {
-        length_row(ui, "Height", &mut f.height, 0, notice);
-    }
-}
-fn pin_rows(ui: &mut egui::Ui, p: &mut Pin, notice: &mut Option<String>) {
-    text_row(ui, "Number", &mut p.number);
-    text_row(ui, "Name", &mut p.name);
-    let mut i = KINDS.iter().position(|k| k.0 == p.kind).unwrap_or(0);
-    if choice_row(ui, "Kind", &KINDS.map(|k| k.1), &mut i)
-        && let Some(k) = KINDS.get(i)
-    {
-        p.kind = k.0;
-    }
-    let turn = p.dir.0.rem_euclid(360_000);
-    // An angle between the four directions shows as an empty choice.
-    let mut i = if turn % 90_000 == 0 {
-        (turn / 90_000) as usize
-    } else {
-        DIRECTIONS.len()
-    };
-    if choice_row(ui, "Direction", &DIRECTIONS, &mut i) {
-        p.dir = Angle(i as i32 * 90_000);
-    }
-    length_row(ui, "X", &mut p.at.x, -MAX, notice);
-    length_row(ui, "Y", &mut p.at.y, -MAX, notice);
-}
-fn pad_rows(ui: &mut egui::Ui, p: &mut Pad, notice: &mut Option<String>) {
-    text_row(ui, "Number", &mut p.number);
-    let old = match &p.shape {
-        PadShape::Round => 0,
-        PadShape::Rect => 1,
-        PadShape::Oval => 2,
-        PadShape::RoundRect { .. } => 3,
-        PadShape::Polygon(_) => 4,
-    };
-    let mut i = old;
-    let shapes = SHAPES.get(..old.max(3) + 1).unwrap_or(&SHAPES);
-    if choice_row(ui, "Shape", shapes, &mut i) {
-        p.shape = match i {
-            0 => PadShape::Round,
-            1 => PadShape::Rect,
-            2 => PadShape::Oval,
-            3 => PadShape::RoundRect {
-                radius: Nm(p.size.x.min(p.size.y).0 / 4),
-            },
-            _ => p.shape.clone(),
-        };
-    }
-    if let PadShape::RoundRect { radius } = &mut p.shape {
-        length_row(ui, "Radius", radius, 0, notice);
-    }
-    length_row(ui, "Width", &mut p.size.x, 0, notice);
-    length_row(ui, "Height", &mut p.size.y, 0, notice);
-    let old = p.drill.as_ref().map_or(Pt::default(), |d| d.size);
-    let mut new = old;
-    length_row(ui, "Drill", &mut new.x, 0, notice);
-    if old.x == old.y {
-        new.y = new.x;
-    }
-    if p.drill.is_some() {
-        length_row(ui, "Drill height", &mut new.y, 0, notice);
-    }
-    if new != old {
-        draft::set_drill(p, new);
-    }
-    if let Some(d) = &mut p.drill {
-        check_row(ui, "Plated", &mut d.plated);
-    }
-    length_row(ui, "X", &mut p.at.x, -MAX, notice);
-    length_row(ui, "Y", &mut p.at.y, -MAX, notice);
-}
-fn form(ui: &mut egui::Ui, s: &mut AppState, p: &Project) {
-    if let Some(mut path) = s.library.import.clone() {
-        let act = tool_panel(ui, "folder", "Import KiCad library", |ui| {
-            text_row(ui, "Path", &mut path);
-            info_row(ui, "Files", ".kicad_sym, .kicad_mod");
-        });
-        s.library.import = Some(path.clone());
-        match act {
-            Some(Action::Cancel) => s.library.import = None,
-            Some(_) => import(s, &path),
-            None => {}
-        }
-        return;
-    }
-    let mut part = s.library.part();
-    let sel = s.library.sel;
-    let (icon, title) = match sel {
-        Some(Sel::Pin(_)) => ("part", "Pin"),
-        Some(Sel::Pad(_)) => ("footprint", "Pad"),
-        Some(Sel::Shape(_)) => ("outline", "Body line"),
-        None => ("component", "Part"),
-    };
-    let notice = &mut s.notice;
-    // The text typed for one item must not appear in the fields of the next one.
-    let act = ui
-        .push_id(format!("{sel:?}"), |ui| {
-            tool_panel(ui, icon, title, |ui| match sel {
-                None => part_rows(ui, &mut part, notice),
-                Some(Sel::Pin(i)) => {
-                    if let Some(x) = part.pins.get_mut(i) {
-                        pin_rows(ui, x, notice);
-                    }
-                }
-                Some(Sel::Pad(i)) => {
-                    let pads = part.footprint.as_mut().map(|f| &mut f.pads);
-                    if let Some(x) = pads.and_then(|v| v.get_mut(i)) {
-                        pad_rows(ui, x, notice);
-                    }
-                }
-                Some(Sel::Shape(i)) => {
-                    if let Some(x) = part.drawings.get_mut(i) {
-                        length_row(ui, "Line width", &mut x.width, 0, notice);
-                    }
-                }
-            })
-        })
-        .inner;
-    s.library.edit(p, part);
-    match act {
-        Some(Action::Cancel) => {
-            let Some(d) = s.library.drafts.last() else {
-                return;
-            };
-            if d.dirty() && d.base != Part::default() {
-                let base = d.base.clone();
-                if let Some(d) = s.library.drafts.last_mut() {
-                    d.undo.push(std::mem::replace(&mut d.part, base));
-                    d.redo.clear();
-                }
-                s.notice = Some("Changes discarded. Undo brings them back.".into());
-            }
-            s.library.sel = None;
-        }
-        Some(Action::Apply) => apply(s, "part.save"),
-        Some(Action::Done) => {
-            apply(s, "part.save");
-            s.library.sel = None;
-        }
-        None => {}
-    }
-}
+use egui::{Key, Stroke, UiBuilder};
 
 fn rows(l: &Library, p: &Project) -> Vec<Row> {
     let query = l.query.trim().to_lowercase();
-    let open = l.drafts.last();
-    let mut out = Vec::new();
-    let mut group = |label: &str, items: Vec<(String, String, bool)>| {
-        let items: Vec<_> = items
-            .into_iter()
-            .filter(|x| x.1.to_lowercase().contains(&query))
-            .collect();
-        if items.is_empty() {
-            return;
-        }
-        let row = |id: String, label: String, depth, selected| Row {
-            id,
-            label,
-            icon: if depth == 0 { "library" } else { "part" }.into(),
-            depth,
-            open: None,
-            visible: None,
-            selected,
-        };
-        out.push(row(format!("group:{label}"), label.into(), 0, false));
-        out.extend(items.into_iter().map(|(id, n, sel)| row(id, n, 1, sel)));
-    };
     let last = l.drafts.len().saturating_sub(1);
+    let row = |id: String, label: String, selected| Row {
+        id,
+        label,
+        icon: "part".into(),
+        depth: 0,
+        open: None,
+        visible: None,
+        selected,
+    };
+    // New parts and changed library parts are not in the project until they are saved.
     let new = l.drafts.iter().enumerate().filter(|(i, d)| {
         let known = d.id.is_some_and(|id| p.parts.contains_key(&id));
         !known && (d.dirty() || (*i == last && !d.builtin))
     });
-    group(
-        "Not saved",
-        new.map(|(i, d)| (format!("draft:{i}"), d.part.name.clone(), i == last))
-            .collect(),
-    );
-    let project = p.parts.iter().map(|(id, x)| {
+    let mut out: Vec<Row> = new
+        .map(|(i, d)| {
+            let label = format!("{} (not saved)", d.part.name);
+            row(format!("draft:{i}"), label, i == last)
+        })
+        .collect();
+    out.extend(p.parts.iter().map(|(id, x)| {
         let d = l.drafts.iter().find(|d| d.id == Some(*id));
         let name = match d {
             Some(d) if d.dirty() => format!("{} (not saved)", d.part.name),
             _ => x.name.clone(),
         };
-        let selected = open.is_some_and(|d| d.id == Some(*id));
-        (format!("part:{}", String::from(*id)), name, selected)
-    });
-    group("Project parts", project.collect());
-    let builtin = l.builtin.iter().map(|x| {
-        let selected = open.is_some_and(|d| d.builtin && d.part == *x);
-        (format!("builtin:{}", x.name), x.name.clone(), selected)
-    });
-    group("Built-in parts", builtin.collect());
+        let selected = l.drafts.last().is_some_and(|d| d.id == Some(*id));
+        row(format!("part:{}", String::from(*id)), name, selected)
+    }));
+    out.retain(|r| r.label.to_lowercase().contains(&query));
     out
 }
 fn browse(l: &mut Library, p: &Project, id: &str) {
@@ -289,7 +51,7 @@ fn browse(l: &mut Library, p: &Project, id: &str) {
             let i = i.parse::<usize>().ok().filter(|i| *i < l.drafts.len());
             if let Some(i) = i {
                 let d = l.drafts.remove(i);
-                l.pick(d);
+                l.open(d);
             }
         }
         Some(("part", hex)) => {
@@ -297,221 +59,8 @@ fn browse(l: &mut Library, p: &Project, id: &str) {
                 l.pick_id(p, id);
             }
         }
-        Some(("builtin", name)) => {
-            let d = l
-                .builtin
-                .iter()
-                .find(|x| x.name == name)
-                .map(Draft::builtin);
-            if let Some(d) = d {
-                l.pick(d);
-            }
-        }
         _ => {}
     }
-}
-
-/// The part placed once at the origin, so the views look exactly like the schematic and the board.
-fn scene(part: &Part) -> Project {
-    let mut fields = part.fields.clone();
-    fields.retain(|k, _| k == "value");
-    let symbol = Symbol {
-        part: PartId(0),
-        designator: format!("{}?", part.prefix),
-        at: Pt::default(),
-        rot: Angle(0),
-        mirror: false,
-        fields,
-        spice_override: None,
-    };
-    let placed = part.footprint.clone().map(|footprint| Placed {
-        symbol: None,
-        designator: String::new(),
-        footprint,
-        at: Pt::default(),
-        rot: Angle(0),
-        back: false,
-        locked: true,
-        nets: BTreeMap::new(),
-    });
-    let sheet = Sheet {
-        symbols: BTreeMap::from([(SymbolId(0), symbol)]),
-        ..Default::default()
-    };
-    Project {
-        sheets: BTreeMap::from([(SheetId(0), sheet)]),
-        parts: BTreeMap::from([(PartId(0), part.clone())]),
-        board: Some(Board {
-            footprints: placed.map(|f| (FootprintId(0), f)).into_iter().collect(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-/// Selects and drags in one view; a finished drag is one undo step.
-fn input(
-    ui: &egui::Ui,
-    resp: &egui::Response,
-    l: &mut Library,
-    p: &Project,
-    view: View,
-    pads: bool,
-) {
-    // Pressing here commits a text field before the selection changes.
-    if resp.is_pointer_button_down_on()
-        && let Some(id) = ui.memory(|m| m.focused())
-    {
-        ui.memory_mut(|m| m.surrender_focus(id));
-    }
-    let world = |q: Pos2| view.to_world(resp.rect, q);
-    let tol = 7.0 / view.scale;
-    let part = l.part();
-    let hit = |at| {
-        if pads {
-            draft::hit_pad(&part, at, tol)
-        } else {
-            draft::hit_symbol(&part, at, tol)
-        }
-    };
-    let origin = ui.input(|i| i.pointer.press_origin()).map(world);
-    let now = resp.interact_pointer_pos().map(world);
-    if !pads && l.tool != Tool::Select {
-        // The press position is gone in the frame that ends the drag.
-        if resp.drag_started_by(PointerButton::Primary) {
-            l.corner = origin;
-        }
-        let ends = l.corner.zip(now).filter(|_| {
-            resp.dragged_by(PointerButton::Primary) || resp.drag_stopped_by(PointerButton::Primary)
-        });
-        let Some((a, b)) = ends else { return };
-        let (a, b) = (draft::snap(a, draft::FINE), draft::snap(b, draft::FINE));
-        if resp.drag_stopped() {
-            let mut part = part;
-            if let Some(sel) = draft::add_shape(&mut part, a, b, l.tool == Tool::Rect) {
-                l.edit(p, part);
-                l.sel = Some(sel);
-            }
-            return;
-        }
-        let (a, b) = (view.to_screen(resp.rect, a), view.to_screen(resp.rect, b));
-        let stroke = Stroke::new(1.5, EdaTokens::get(ui.ctx()).selection);
-        let painter = ui.painter_at(resp.rect);
-        if l.tool == Tool::Rect {
-            painter.rect_stroke(Rect::from_two_pos(a, b), 0.0, stroke, StrokeKind::Middle);
-        } else {
-            painter.line_segment([a, b], stroke);
-        }
-        return;
-    }
-    if resp.clicked()
-        && let Some(at) = now
-    {
-        l.sel = hit(at);
-    }
-    if resp.drag_started_by(PointerButton::Primary) {
-        l.drag = origin.and_then(|at| Some((hit(at)?, at)));
-        if let Some((sel, _)) = l.drag {
-            l.sel = Some(sel);
-        }
-    }
-    if resp.drag_stopped_by(PointerButton::Primary)
-        && let Some((sel, from)) = l.drag.take()
-        && let Some(to) = now
-    {
-        let mut part = part;
-        draft::shift(&mut part, sel, to - from);
-        l.edit(p, part);
-    }
-}
-fn labels(ui: &egui::Ui, rect: Rect, view: View, part: &Part, sel: Option<Sel>, pads: bool) {
-    let (t, eda) = (Tokens::get(ui.ctx()), EdaTokens::get(ui.ctx()));
-    let painter = ui.painter_at(rect);
-    let at = |q: Pt| view.to_screen(rect, q);
-    // The schematic canvas labels its pins itself.
-    for p in part.footprint.iter().filter(|_| pads).flat_map(|f| &f.pads) {
-        // The number of a drilled pad stands on the hole, which has the canvas color.
-        let color = if p.drill.is_some() {
-            t.text
-        } else {
-            t.on_accent
-        };
-        let font = FontId::proportional(Tokens::BODY);
-        painter.text(at(p.at), Align2::CENTER_CENTER, &p.number, font, color);
-    }
-    let Some(sel) = sel.filter(|x| matches!(x, Sel::Pad(_)) == pads) else {
-        return;
-    };
-    let points: Vec<Pos2> = draft::outline(part, sel).into_iter().map(at).collect();
-    if !points.is_empty() {
-        let around = Rect::from_points(&points).expand(6.0);
-        let stroke = Stroke::new(1.5, eda.selection);
-        painter.rect_stroke(around, 2.0, stroke, StrokeKind::Outside);
-    }
-}
-fn canvas(ui: &mut egui::Ui, rect: Rect, l: &mut Library, p: &Project, pads: bool) {
-    let mut part = l.part();
-    let id = ui.scope_id().with(("part_view", pads));
-    let old = if pads {
-        l.footprint.view
-    } else {
-        l.symbol.view
-    };
-    // The pointer position of this frame shows the drag before it becomes an edit.
-    if let Some((sel, from)) = l.drag.filter(|d| matches!(d.0, Sel::Pad(_)) == pads)
-        && let Some(q) = ui.input(|i| i.pointer.interact_pos())
-    {
-        draft::shift(&mut part, sel, old.to_world(rect, q) - from);
-    }
-    let drawn = scene(&part);
-    ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(id), |ui| {
-        if pads {
-            let none = part.footprint.as_ref().is_none_or(|f| f.pads.is_empty());
-            if none && !l.footprint.fitted {
-                l.footprint
-                    .view
-                    .fit(rect, Pt::mm(-5.0, -5.0), Pt::mm(5.0, 5.0));
-                l.footprint.fitted = true;
-            }
-            board::show(ui, &drawn, &mut l.footprint);
-        } else {
-            let none = part.pins.len() + part.drawings.len() < 2;
-            if none && !l.symbol.fitted {
-                let far = Pt::new(8 * draft::GRID, 8 * draft::GRID);
-                l.symbol.view.fit(rect, Pt::default() - far, far);
-                l.symbol.fitted = true;
-            }
-            schematic::show(ui, &drawn, SheetId(0), &mut l.symbol);
-        }
-    });
-    let view = if pads {
-        l.footprint.view
-    } else {
-        l.symbol.view
-    };
-    labels(ui, rect, view, &part, l.sel, pads);
-    // On top of the canvas, which therefore only draws.
-    let resp = ui.interact(rect, id.with("input"), Sense::click_and_drag());
-    let name = if pads { "Footprint" } else { "Symbol" };
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, name));
-    input(ui, &resp, l, p, view, pads);
-    let mut next = view;
-    next.navigate(ui, &resp);
-    if next != view {
-        if pads {
-            l.footprint.view = next;
-        } else {
-            l.symbol.view = next;
-        }
-        ui.ctx().request_repaint();
-    }
-    let t = Tokens::get(ui.ctx());
-    ui.painter_at(rect).text(
-        rect.left_bottom() + egui::vec2(12.0, -12.0),
-        Align2::LEFT_BOTTOM,
-        name,
-        FontId::proportional(Tokens::HEADING),
-        t.text_dim,
-    );
 }
 fn keys(ui: &egui::Ui, s: &mut AppState) {
     if ui.ctx().text_edit_focused() {
@@ -519,15 +68,192 @@ fn keys(ui: &egui::Ui, s: &mut AppState) {
     }
     let hit = |k| ui.input(|i| i.key_pressed(k) && !i.modifiers.any());
     if hit(Key::Escape) {
+        s.library.corner = None;
         s.library.tool = Tool::Select;
         s.library.sel = None;
     }
     if hit(Key::Delete) || hit(Key::Backspace) {
         apply(s, "part.delete");
     }
+    if hit(Key::R) {
+        apply(s, "part.rotate");
+    }
     if hit(Key::F) {
         s.library.symbol.fitted = false;
         s.library.footprint.fitted = false;
+    }
+}
+fn problem_rows(ui: &mut egui::Ui, problems: &[Finding]) {
+    dock::section(ui, "Checks", |ui| {
+        if problems.is_empty() {
+            dock::note(ui, Tone::Good, "No problems found.");
+        }
+        for f in problems {
+            let tone = match f.severity {
+                Severity::Error => Tone::Error,
+                Severity::Warning => Tone::Warning,
+                Severity::Info => Tone::Plain,
+            };
+            dock::note(ui, tone, &f.message);
+        }
+    });
+}
+fn left(ui: &mut egui::Ui, s: &mut AppState, p: &Project, problems: &[Finding]) {
+    let mut tab = usize::from(s.library.installed);
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(Tokens::PAD as i8, 8))
+        .show(ui, |ui| {
+            // The label column of a form row is not wanted here.
+            let width = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, name) in ["Project", "Installed"].into_iter().enumerate() {
+                    let size = egui::vec2((width - 4.0) / 2.0, Tokens::CONTROL);
+                    let b = egui::Button::selectable(tab == i, name).min_size(size);
+                    if ui.add(b).clicked() {
+                        tab = i;
+                    }
+                }
+            });
+        });
+    s.library.installed = tab == 1;
+    let rest = ui.available_rect_before_wrap();
+    let checks = if s.library.findings {
+        (rest.height() * 0.4).min(48.0 + 40.0 * problems.len().max(1) as f32)
+    } else {
+        0.0
+    };
+    let (list, below) = rest.split_top_bottom_at_y(rest.bottom() - checks);
+    ui.scope_builder(UiBuilder::new().max_rect(list), |ui| {
+        if s.library.installed {
+            installed(ui, s);
+            return;
+        }
+        dock::filter(ui, "Filter parts", &mut s.library.query);
+        let rows = rows(&s.library, p);
+        if !rows.is_empty() {
+            if let Some(tree::Event::Select(id)) = tree::list(ui, &rows) {
+                s.library.pick = Some(Pick::Row(id));
+            }
+        } else if s.library.query.trim().is_empty() {
+            let text = "This project has no parts yet. Place one in the schematic or take one from the installed libraries.";
+            if dock::empty(ui, text, Some("Show installed parts")) {
+                s.library.installed = true;
+            }
+        } else {
+            let text = format!("No part matches \"{}\".", s.library.query.trim());
+            if dock::empty(ui, &text, Some("Clear the filter")) {
+                s.library.query.clear();
+            }
+        }
+    });
+    if s.library.findings {
+        ui.scope_builder(UiBuilder::new().max_rect(below), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("checks")
+                .auto_shrink([false, false])
+                .show(ui, |ui| problem_rows(ui, problems));
+        });
+    }
+}
+/// The installed and built-in parts; the selected one is read in the background and opened.
+fn installed(ui: &mut egui::Ui, s: &mut AppState) {
+    let mut browser = std::mem::take(&mut s.library.browser);
+    let add = parts_panel::list(ui, &mut browser, s, Scope::Installed);
+    let l = &mut s.library;
+    let id = browser.selected.as_ref().map(|r| r.id.clone());
+    if id != l.asked {
+        l.asked = id;
+        if let Some(row) = browser.selected.clone() {
+            let p = s.session.project().clone();
+            l.opening
+                .ask(ui.ctx(), move || parts_panel::load(&row, &p, None));
+        }
+    }
+    if std::mem::take(&mut browser.open_preferences) {
+        s.parts.open_preferences = true;
+    }
+    l.browser = browser;
+    let shown = l.drafts.last().is_some_and(|d| d.builtin && !d.dirty());
+    if add && shown && !l.opening.busy() {
+        l.queued = Some("part.add".into());
+    }
+}
+fn status(ui: &mut egui::Ui, s: &mut AppState, problems: &[Finding]) {
+    let l = &mut s.library;
+    let worst = problems.iter().map(|f| f.severity).max();
+    let (tone, text) = match (worst, problems.len()) {
+        (None, _) => (Tone::Good, "No problems".to_string()),
+        (Some(Severity::Error), 1) => (Tone::Error, "1 problem".into()),
+        (Some(Severity::Error), n) => (Tone::Error, format!("{n} problems")),
+        (Some(_), 1) => (Tone::Warning, "1 warning".into()),
+        (Some(_), n) => (Tone::Warning, format!("{n} warnings")),
+    };
+    let mut items = vec![Status {
+        id: "checks".into(),
+        text,
+        tone,
+    }];
+    if let Some(d) = l.drafts.last() {
+        let text = if d.builtin && !d.dirty() {
+            "Library part"
+        } else if d.dirty() || d.id.is_none() {
+            "Not saved"
+        } else {
+            "Saved in the project"
+        };
+        items.push(Status {
+            id: String::new(),
+            text: text.into(),
+            tone: Tone::Plain,
+        });
+    }
+    let tabs: Vec<_> = PANES.iter().map(|x| (x.1.to_string(), None)).collect();
+    let mut at = PANES.iter().position(|x| x.0 == l.pane).unwrap_or(0);
+    if cc_ui::shell::status_bar(ui, &tabs, &mut at, &items).as_deref() == Some("checks") {
+        l.findings = !l.findings;
+    }
+    let pane = PANES.get(at).map_or(Pane::Both, |x| x.0);
+    if pane != l.pane {
+        l.pane = pane;
+        l.symbol.fitted = false;
+        l.footprint.fitted = false;
+    }
+}
+fn middle(ui: &mut egui::Ui, s: &mut AppState, p: &Project) {
+    let rect = ui.available_rect_before_wrap();
+    match s.library.pane {
+        Pane::Pins => return table::show(ui, rect, s, p, false),
+        Pane::Pads => return table::show(ui, rect, s, p, true),
+        Pane::Symbol => canvas::show(ui, rect, &mut s.library, p, false),
+        Pane::Footprint => canvas::show(ui, rect, &mut s.library, p, true),
+        Pane::Both => {
+            let (symbol, footprint) = rect.split_left_right_at_fraction(0.5);
+            canvas::show(ui, symbol, &mut s.library, p, false);
+            canvas::show(ui, footprint, &mut s.library, p, true);
+            let t = Tokens::get(ui.ctx());
+            ui.painter()
+                .vline(symbol.right(), symbol.y_range(), Stroke::new(1.0, t.border));
+        }
+    }
+    let zoom = [
+        ("zoom_out", "zoom_out", "Zoom out"),
+        ("zoom_in", "zoom_in", "Zoom in"),
+        ("fit", "fit", "Fit (F)"),
+    ];
+    let l = &mut s.library;
+    let factor = match cc_ui::shell::nav_bar(ui, rect, &zoom).as_deref() {
+        Some("zoom_in") => 1.25,
+        Some("zoom_out") => 0.8,
+        Some(_) => {
+            l.symbol.fitted = false;
+            l.footprint.fitted = false;
+            return;
+        }
+        None => return,
+    };
+    for v in [&mut l.symbol.view, &mut l.footprint.view] {
+        v.scale = (v.scale * factor).clamp(1e-7, 1e-2);
     }
 }
 
@@ -535,43 +261,25 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let p = s.session.project().clone();
     s.library.sync(&p);
     keys(ui, s);
-    let full = ui.available_rect_before_wrap();
-    let (left, rest) = full.split_left_right_at_x(full.left() + 230.0);
-    let (middle, right) = rest.split_left_right_at_x((rest.right() - 290.0).max(rest.left()));
-    // The form goes first: a field that loses focus is committed before a click changes the selection.
-    ui.scope_builder(UiBuilder::new().max_rect(right.shrink(6.0)), |ui| {
-        form(ui, s, &p);
-    });
-    let p = s.session.project().clone();
-    let (symbol, footprint) = middle.split_left_right_at_fraction(0.5);
-    canvas(ui, symbol, &mut s.library, &p, false);
-    canvas(ui, footprint, &mut s.library, &p, true);
-    let t = Tokens::get(ui.ctx());
-    ui.painter()
-        .vline(symbol.right(), symbol.y_range(), Stroke::new(1.0, t.border));
-    let problems = s.library.problems(&p);
-    if let Some(first) = problems.iter().max_by_key(|f| f.severity) {
-        let color = match first.severity {
-            Severity::Error => t.error,
-            _ => t.warning,
-        };
-        let more = match problems.len() {
-            1 => String::new(),
-            n => format!(" (+{})", n - 1),
-        };
-        let pill = format!("{}{more}", first.message);
-        if cc_ui::shell::status_pills(ui, middle, &[(pill, color)]).is_some() {
-            s.notice = Some(list(&problems));
-        }
+    match s.library.opening.poll() {
+        Some(Ok(x)) => s.library.pick = Some(Pick::Part(Box::new(x))),
+        Some(Err(e)) => s.notice = Some(e),
+        None => {}
     }
-    let picked = ui
-        .scope_builder(UiBuilder::new().max_rect(left.shrink(6.0)), |ui| {
-            text_row(ui, "Search", &mut s.library.query);
-            tree::browser(ui, "Parts", &rows(&s.library, &p))
-        })
-        .inner;
-    if let Some(tree::Event::Select(id)) = picked {
-        browse(&mut s.library, &p, &id);
+    let problems = s.library.problems(&p);
+    status(ui, s, &problems);
+    dock::left(ui, "library_left", |ui| left(ui, s, &p, &problems));
+    // The fields come before the views: text is committed before a click changes the selection.
+    dock::right(ui, "library_right", |ui| props::show(ui, s, &p));
+    middle(ui, s, &p);
+    match s.library.pick.take() {
+        Some(Pick::Row(id)) => browse(&mut s.library, &p, &id),
+        Some(Pick::Part(x)) => {
+            s.library.open(Draft::builtin(&x.part));
+            s.library.fits = x.fits;
+            s.library.panel = Panel::Properties;
+        }
+        None => {}
     }
     if let Some(id) = s.library.queued.take() {
         apply(s, &id);
@@ -580,8 +288,10 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::draft::{self, Sel};
     use super::*;
-    use egui::{Event, Modifiers, pos2, vec2};
+    use cc_model::samples;
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
     fn frame(ctx: &egui::Context, s: &mut AppState, events: Vec<Event>) {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
@@ -626,12 +336,12 @@ mod tests {
         (ctx, s)
     }
     const SYMBOL: Rect = Rect {
-        min: pos2(230.0, 0.0),
-        max: pos2(570.0, 700.0),
+        min: pos2(240.0, 0.0),
+        max: pos2(580.0, 672.0),
     };
     const FOOTPRINT: Rect = Rect {
-        min: pos2(570.0, 0.0),
-        max: pos2(910.0, 700.0),
+        min: pos2(580.0, 0.0),
+        max: pos2(920.0, 672.0),
     };
     #[test]
     fn dragging_a_pin_and_a_pad_is_one_undo_step_each() {
@@ -680,7 +390,7 @@ mod tests {
         assert_eq!(s.library.sel, Some(Sel::Pin(0)));
         frame(&ctx, &mut s, vec![]);
         // The Number field is the first row under the header.
-        let field = pos2(1100.0, 6.0 + Tokens::HEADER + 12.0 + Tokens::CONTROL / 2.0);
+        let field = pos2(1100.0, 36.0 + 4.0 + Tokens::CONTROL / 2.0);
         click(&ctx, &mut s, field);
         assert!(ctx.text_edit_focused());
         frame(&ctx, &mut s, vec![Event::Text("7".into())]);
@@ -702,14 +412,102 @@ mod tests {
         assert!(now[1].number.contains('8'), "{now:?}");
     }
     #[test]
+    fn arc_needs_a_third_point_and_goes_on_the_chosen_layer() {
+        let (ctx, mut s) = start();
+        let old = s.library.part().footprint.unwrap().drawings.len();
+        s.library.layer = Some(draft::F_COURTYARD);
+        apply(&mut s, "tool.arc");
+        let v = s.library.footprint.view;
+        let at = |x, y| v.to_screen(FOOTPRINT, Pt::mm(x, y));
+        drag(&ctx, &mut s, at(-1.0, 1.0), at(1.0, 1.0));
+        assert_eq!(s.library.part().footprint.unwrap().drawings.len(), old);
+        click(&ctx, &mut s, at(0.0, 1.5));
+        let f = s.library.part().footprint.unwrap();
+        assert_eq!(f.drawings.len(), old + 1);
+        assert_eq!(f.drawings[old].layer, draft::F_COURTYARD);
+        let DrawingKind::Seg(Seg::Arc { a, mid, b }) = f.drawings[old].kind.clone() else {
+            panic!("{:?}", f.drawings[old]);
+        };
+        assert_eq!([a, mid, b], [Pt::mm(-1.0, 1.0), Pt::mm(0.0, 1.5), Pt::mm(1.0, 1.0)]);
+        apply(&mut s, "tool.text");
+        click(&ctx, &mut s, v.to_screen(FOOTPRINT, Pt::mm(0.0, -1.0)));
+        assert_eq!(s.library.sel, Some(Sel::Art(old + 1)));
+        assert_eq!(s.library.tool, Tool::Select);
+    }
+    fn press(ctx: &egui::Context, s: &mut AppState, key: Key) {
+        let event = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(ctx, s, vec![event]);
+        for _ in 0..3 {
+            frame(ctx, s, vec![]);
+        }
+    }
+    #[test]
+    fn pin_table_is_edited_with_the_keyboard() {
+        let (ctx, mut s) = start();
+        s.library.pane = Pane::Pins;
+        s.library.cell = Some((0, 1));
+        for _ in 0..3 {
+            frame(&ctx, &mut s, vec![]);
+        }
+        assert_eq!(s.library.sel, Some(Sel::Pin(0)));
+        // The text is selected, so typing replaces it.
+        frame(&ctx, &mut s, vec![Event::Text("IN".into())]);
+        press(&ctx, &mut s, Key::ArrowDown);
+        assert_eq!(s.library.sel, Some(Sel::Pin(1)));
+        frame(&ctx, &mut s, vec![Event::Text("OUT".into())]);
+        press(&ctx, &mut s, Key::Enter);
+        let pins = s.library.part().pins;
+        assert_eq!((pins[0].name.as_str(), pins[1].name.as_str()), ("IN", "OUT"));
+        assert_eq!(pins.len(), 3, "Enter after the last row adds a pin");
+        frame(&ctx, &mut s, vec![Event::Text("7".into())]);
+        press(&ctx, &mut s, Key::ArrowUp);
+        assert_eq!(s.library.part().pins[2].number, "7");
+        s.library.pane = Pane::Pads;
+        s.library.cell = Some((1, 7));
+        for _ in 0..3 {
+            frame(&ctx, &mut s, vec![]);
+        }
+        frame(&ctx, &mut s, vec![Event::Text("45".into())]);
+        press(&ctx, &mut s, Key::ArrowUp);
+        assert_eq!(s.library.part().footprint.unwrap().pads[1].rot, Angle(45_000));
+    }
+    #[test]
+    fn an_installed_row_opens_and_a_change_makes_a_copy() {
+        let (ctx, mut s) = start();
+        s.library.installed = true;
+        s.library.browser.search_for("operational");
+        for _ in 0..200 {
+            frame(&ctx, &mut s, vec![]);
+            if s.library.part().name == "OPAMP" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(s.library.drafts.last().unwrap().builtin);
+        apply(&mut s, "part.pin");
+        assert_eq!(s.library.part().name, "OPAMP copy");
+        // The same row must not be read again over the change.
+        for _ in 0..5 {
+            frame(&ctx, &mut s, vec![]);
+        }
+        assert_eq!(s.library.part().name, "OPAMP copy");
+    }
+    #[test]
     fn list_is_filtered_and_every_state_draws() {
         let (ctx, mut s) = start();
         let p = s.session.project().clone();
-        s.library.query = "2n".into();
+        s.library.query = "v".into();
         let names: Vec<_> = rows(&s.library, &p).into_iter().map(|r| r.label).collect();
-        assert_eq!(names, ["Built-in parts", "2N3904", "2N3906"]);
-        browse(&mut s.library, &p, "builtin:2N3904");
-        assert_eq!(s.library.part().name, "2N3904");
+        assert_eq!(names, ["V"]);
+        let v = String::from(samples::part_id("V"));
+        browse(&mut s.library, &p, &format!("part:{v}"));
+        assert_eq!(s.library.part().name, "V");
         for id in [
             "part.pad",
             "part.pin",
@@ -717,14 +515,21 @@ mod tests {
             "part.new",
             "part.pad",
             "part.import",
+            "part.pins",
+            "part.pads",
+            "part.wizard",
         ] {
             apply(&mut s, id);
             frame(&ctx, &mut s, vec![]);
         }
+        for pane in [Pane::Symbol, Pane::Footprint, Pane::Pins, Pane::Pads] {
+            s.library.pane = pane;
+            s.library.findings = true;
+            frame(&ctx, &mut s, vec![]);
+        }
         s.library.query.clear();
         let rows = rows(&s.library, &p);
-        assert_eq!(rows[0].label, "Not saved");
-        assert_eq!(rows[1].label, "2N3904 copy");
-        assert!(rows[2].selected);
+        assert_eq!(rows[0].label, "New part (not saved)");
+        assert!(rows[0].selected && rows.iter().any(|r| r.label == "V (not saved)"));
     }
 }

@@ -1,13 +1,21 @@
 //! The part editor. It works on drafts: the project changes only through `library.part_save`.
+mod canvas;
 mod draft;
+mod props;
+#[cfg(test)]
+mod shots;
+mod spice;
+mod table;
 mod view;
+mod wizard;
 pub use view::show;
 
+use crate::parts_panel::{self, Chooser, Latest, PartsPanel};
 use crate::state::AppState;
 use cc_canvas::{board, schematic};
 use cc_model::*;
 use cc_ui::shell::{Button, Section, Tab};
-use draft::{Draft, Sel};
+use draft::{Array, Draft, Order, Sel};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -16,21 +24,76 @@ enum Tool {
     Select,
     Line,
     Rect,
+    Circle,
+    Arc,
+    Text,
+}
+/// What the middle shows; the tabs of the status bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Pane {
+    #[default]
+    Both,
+    Symbol,
+    Footprint,
+    Pins,
+    Pads,
+}
+const PANES: [(Pane, &str); 5] = [
+    (Pane::Both, "Symbol and footprint"),
+    (Pane::Symbol, "Symbol"),
+    (Pane::Footprint, "Footprint"),
+    (Pane::Pins, "Pin table"),
+    (Pane::Pads, "Pad table"),
+];
+/// A form with steps; it takes the place of the properties.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Panel {
+    #[default]
+    Properties,
+    /// The path of a KiCad file.
+    Import(String),
+    Array(Array),
+    Wizard(wizard::Wizard),
+    /// The path of a SPICE file and the models found in it.
+    Models(String, Vec<(String, String)>),
+}
+/// A click in the left dock. It waits until the fields on the right have committed their text.
+enum Pick {
+    Row(String),
+    Part(Box<parts_panel::Loaded>),
 }
 #[derive(Default)]
 pub struct Library {
-    builtin: Vec<Part>,
     /// The last one is open; the others are kept because they have unsaved changes.
     drafts: Vec<Draft>,
     sel: Option<Sel>,
     tool: Tool,
     query: String,
-    /// The path typed in the import panel; `None`: the panel is closed.
-    import: Option<String>,
+    panel: Panel,
+    pane: Pane,
+    /// The left dock shows the installed parts, not the project's.
+    installed: bool,
+    /// The left dock lists the check results.
+    findings: bool,
+    browser: PartsPanel,
+    /// The installed part being read, after a click in the browser.
+    opening: Latest<Result<parts_panel::Loaded, String>>,
+    /// Its row, so the same click does not read it twice.
+    asked: Option<String>,
+    chooser: Chooser,
+    /// Footprints that fit the installed part on screen.
+    fits: Vec<String>,
+    /// The footprint being read for the part on screen.
+    footprint_file: Latest<Result<Footprint, String>>,
+    /// The layer the drawing tools use in the footprint.
+    layer: Option<LayerId>,
     /// The item being dragged and where it was grabbed.
     drag: Option<(Sel, Pt)>,
-    /// Where the line or rectangle being drawn starts.
-    corner: Option<Pt>,
+    /// The drawing in progress: in the footprint?, its first point, and the end of an arc.
+    corner: Option<(bool, Pt, Option<Pt>)>,
+    /// The table cell that gets the keyboard next: row and column.
+    cell: Option<(usize, usize)>,
+    pick: Option<Pick>,
     /// A ribbon click waits here until the form has committed the text field that loses focus.
     queued: Option<String>,
     symbol: schematic::State,
@@ -39,9 +102,6 @@ pub struct Library {
 impl Library {
     /// Follows the project: drafts without changes are read again, and one is always open.
     fn sync(&mut self, p: &Project) {
-        if self.builtin.is_empty() {
-            self.builtin = samples::parts();
-        }
         self.drafts.retain_mut(|d| {
             let Some(id) = d.id.filter(|_| !d.dirty()) else {
                 return true;
@@ -56,14 +116,24 @@ impl Library {
         });
         if self.drafts.is_empty() {
             let first = p.parts.iter().next();
-            self.pick(first.map_or_else(Draft::blank, |(id, x)| Draft::open(*id, x)));
+            self.open(first.map_or_else(Draft::blank, |(id, x)| Draft::open(*id, x)));
         }
     }
-    fn pick(&mut self, d: Draft) {
+    fn open(&mut self, d: Draft) {
         self.drafts.retain(Draft::dirty);
         self.drafts.push(d);
         self.sel = None;
         self.drag = None;
+        self.corner = None;
+        self.cell = None;
+        self.fits.clear();
+        self.footprint_file = Latest::default();
+        if matches!(
+            self.panel,
+            Panel::Wizard(_) | Panel::Array(_) | Panel::Models(..)
+        ) {
+            self.panel = Panel::Properties;
+        }
         self.symbol.fitted = false;
         self.footprint.fitted = false;
     }
@@ -71,14 +141,15 @@ impl Library {
     fn pick_id(&mut self, p: &Project, id: PartId) {
         if let Some(i) = self.drafts.iter().position(|d| d.id == Some(id)) {
             let d = self.drafts.remove(i);
-            self.pick(d);
+            self.open(d);
         } else if let Some(x) = p.parts.get(&id) {
-            self.pick(Draft::open(id, x));
+            self.open(Draft::open(id, x));
         }
     }
     fn names(&self, p: &Project) -> Vec<String> {
-        let drafts = self.drafts.iter().map(|d| &d.part);
-        let all = p.parts.values().chain(&self.builtin).chain(drafts);
+        let others = self.drafts.len().saturating_sub(1);
+        let drafts = self.drafts.iter().take(others).map(|d| &d.part);
+        let all = p.parts.values().chain(parts_panel::builtin()).chain(drafts);
         all.map(|x| x.name.clone()).collect()
     }
     fn part(&self) -> Part {
@@ -88,6 +159,9 @@ impl Library {
             .unwrap_or_default()
     }
     fn edit(&mut self, p: &Project, new: Part) {
+        if self.drafts.last().is_none_or(|d| d.part == new) {
+            return;
+        }
         let names = self.names(p);
         if let Some(d) = self.drafts.last_mut() {
             d.edit(new, &names);
@@ -106,7 +180,7 @@ impl Library {
             .collect();
         // A project part may keep the name of the built-in part it was placed from.
         if id.is_none() || d.part.name != d.base.name {
-            others.extend(self.builtin.iter().map(|x| x.name.as_str()));
+            others.extend(parts_panel::builtin().iter().map(|x| x.name.as_str()));
         }
         let mut out = draft::check(&d.part, &others);
         if id.is_some_and(|id| p.parts.get(&id) != Some(&d.base)) {
@@ -136,7 +210,9 @@ fn save(s: &mut AppState) {
         return;
     };
     if d.builtin && !d.dirty() {
-        s.notice = Some("Built-in parts are read-only. Duplicate the part to change it.".into());
+        s.notice = Some(
+            "Library parts are read-only. Change the part or add it to the project first.".into(),
+        );
         return;
     }
     if d.id.is_some() && !d.dirty() {
@@ -177,11 +253,85 @@ fn import(s: &mut AppState, path: &str) {
     };
     let parts = v["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
     s.notice = Some(format!("Imported parts: {}", parts.len()));
-    s.library.import = None;
+    s.library.panel = Panel::Properties;
     let first = parts.first().and_then(|x| x["id"].as_str());
     if let Some(id) = first.and_then(|x| PartId::try_from(x.to_string()).ok()) {
         let p = s.session.project().clone();
         s.library.pick_id(&p, id);
+    }
+}
+
+/// Puts an unchanged library part into the project, or opens the project's copy of it.
+fn add(s: &mut AppState) {
+    let p = s.session.project().clone();
+    let Some(d) = s.library.drafts.last().filter(|d| d.builtin && !d.dirty()) else {
+        save(s);
+        return;
+    };
+    let name = d.part.name.clone();
+    let known = p
+        .parts
+        .iter()
+        .find(|(_, x)| x.name == name)
+        .map(|(id, _)| *id);
+    let id = known.or_else(|| {
+        let v = s.run("library.part_save", json!({"part": s.library.part()}))?;
+        PartId::try_from(v["id"].as_str()?.to_string()).ok()
+    });
+    let Some(id) = id else { return };
+    let p = s.session.project().clone();
+    s.library.pick_id(&p, id);
+    s.library.installed = false;
+    s.notice = Some(match known {
+        Some(_) => format!("{name} is already in the project."),
+        None => format!("Added to the project: {name}"),
+    });
+}
+/// Reads the models of a SPICE file.
+fn read_models(s: &mut AppState, path: &str) {
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        s.notice = Some("Type the path of a SPICE file, such as .lib, .mod or .cir.".into());
+        return;
+    }
+    let Some(v) = s.run("library.spice_models", json!({"path": path})) else {
+        return;
+    };
+    let text = |x: &Value| x.as_str().unwrap_or_default().to_string();
+    let models: Vec<_> = v["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| (text(&m["name"]), text(&m["kind"])))
+        .collect();
+    if models.is_empty() {
+        s.notice = Some("The file has no .model and no .subckt.".into());
+    }
+    s.library.panel = Panel::Models(path, models);
+}
+/// Copies one model of the file into the draft.
+fn attach(s: &mut AppState, path: &str, name: &str) {
+    let size = std::fs::metadata(path).map(|m| m.len());
+    let text = match size {
+        Ok(n) if n > spice::MAX_FILE => Err("The file is too large for a model file.".into()),
+        Ok(_) => std::fs::read(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let mut part = s.library.part();
+    match text.and_then(|t| spice::model(&t, name, &part)) {
+        Ok(m) => {
+            part.spice = Some(m);
+            let p = s.session.project().clone();
+            s.library.edit(&p, part);
+            s.library.panel = Panel::Properties;
+            s.library.sel = None;
+            s.notice = Some(format!(
+                "Attached {name}. Check that the nodes name the right pins."
+            ));
+        }
+        Err(e) => s.notice = Some(e),
     }
 }
 
@@ -202,7 +352,11 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
     let tool = |id, label, icon, t| button(id, label, icon, true, l.tool == t);
     let undo = d.is_some_and(|d| !d.undo.is_empty());
     let redo = d.is_some_and(|d| !d.redo.is_empty());
-    let import = l.import.is_some();
+    let form = |id, label, icon, on| button(id, label, icon, true, on);
+    let array = |pads| matches!(&l.panel, Panel::Array(a) if a.pads == pads);
+    let import = matches!(l.panel, Panel::Import(_));
+    let wizard = matches!(l.panel, Panel::Wizard(_));
+    let turns = matches!(l.sel, Some(Sel::Pin(_) | Sel::Pad(_)));
     vec![Tab {
         title: "Part".into(),
         sections: vec![
@@ -211,18 +365,36 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                 vec![
                     button("part.new", "New part", "new", true, false),
                     button("part.duplicate", "Duplicate", "layer", true, false),
-                    button("part.import", "Import KiCad", "folder", true, import),
+                    form("part.import", "Import KiCad", "folder", import),
                     button("part.save", "Save", "save", true, false),
+                ],
+            ),
+            section(
+                "Pins and pads",
+                vec![
+                    button("part.pin", "Add pin", "pin", true, false),
+                    form("part.pins", "Add several pins", "port", array(false)),
+                    button("part.pad", "Add pad", "pad", true, false),
+                    form("part.pads", "Add several pads", "grid", array(true)),
+                    form("part.wizard", "Footprint wizard", "footprint", wizard),
                 ],
             ),
             section(
                 "Draw",
                 vec![
                     tool("tool.select", "Select", "select", Tool::Select),
-                    button("part.pin", "Add pin", "part", true, false),
-                    button("part.pad", "Add pad", "footprint", true, false),
-                    tool("tool.rect", "Rectangle", "outline", Tool::Rect),
-                    tool("tool.line", "Line", "track", Tool::Line),
+                    tool("tool.line", "Line", "line", Tool::Line),
+                    tool("tool.rect", "Rectangle", "rectangle", Tool::Rect),
+                    tool("tool.circle", "Circle", "circle", Tool::Circle),
+                    tool("tool.arc", "Arc", "arc", Tool::Arc),
+                    tool("tool.text", "Text", "text", Tool::Text),
+                    button(
+                        "part.courtyard",
+                        "Courtyard around the pads",
+                        "outline",
+                        true,
+                        false,
+                    ),
                 ],
             ),
             section(
@@ -230,6 +402,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                 vec![
                     button("edit.undo", "Undo", "undo", undo, false),
                     button("edit.redo", "Redo", "redo", redo, false),
+                    button("part.rotate", "Rotate", "rotate", turns, false),
                     button("part.delete", "Delete", "delete", l.sel.is_some(), false),
                 ],
             ),
@@ -272,7 +445,7 @@ fn apply(s: &mut AppState, id: &str) {
             let mut d = Draft::blank();
             d.part.name = draft::free_name(&d.part.name, &l.names(&p));
             d.base = d.part.clone();
-            l.pick(d);
+            l.open(d);
         }
         "part.duplicate" => {
             let mut d = Draft {
@@ -280,18 +453,80 @@ fn apply(s: &mut AppState, id: &str) {
                 ..Default::default()
             };
             d.part.name = draft::free_name(&format!("{} copy", d.part.name), &l.names(&p));
-            l.pick(d);
+            l.open(d);
         }
         "part.import" => {
-            l.import = match l.import {
-                Some(_) => None,
-                None => Some(String::new()),
+            l.panel = match l.panel {
+                Panel::Import(_) => Panel::Properties,
+                _ => Panel::Import(String::new()),
             }
         }
+        "part.wizard" => {
+            l.panel = match l.panel {
+                Panel::Wizard(_) => Panel::Properties,
+                _ => Panel::Wizard(Default::default()),
+            };
+            if matches!(l.pane, Pane::Symbol | Pane::Pins) {
+                l.pane = Pane::Footprint;
+            }
+        }
+        "part.pins" | "part.pads" => {
+            let pads = id == "part.pads";
+            l.panel = match &l.panel {
+                Panel::Array(a) if a.pads == pads => Panel::Properties,
+                _ => Panel::Array(Array {
+                    pads,
+                    columns: if pads { 2 } else { 1 },
+                    rows: 4,
+                    pitch: if pads {
+                        Pt::mm(5.0, 1.27)
+                    } else {
+                        Pt::new(8 * draft::GRID, 2 * draft::GRID)
+                    },
+                    center: if pads {
+                        Pt::default()
+                    } else {
+                        Pt::new(-4 * draft::GRID, 0)
+                    },
+                    first: draft::next_number(&l.part(), pads),
+                    order: if pads { Order::Around } else { Order::Columns },
+                }),
+            };
+        }
+        "part.courtyard" => {
+            let mut part = l.part();
+            let f = part.footprint.as_mut();
+            if f.is_some_and(|f| draft::courtyard(f, Nm::mm(0.25))) {
+                l.edit(&p, part);
+                l.sel = None;
+            } else {
+                s.notice = Some("The footprint has no pads yet.".into());
+            }
+        }
+        "part.rotate" => {
+            let mut part = l.part();
+            if let Some(sel) = l.sel {
+                draft::rotate(&mut part, sel);
+                l.edit(&p, part);
+            }
+        }
+        "part.add" => add(s),
         "part.save" => save(s),
-        "tool.select" => l.tool = Tool::Select,
-        "tool.rect" => l.tool = Tool::Rect,
-        "tool.line" => l.tool = Tool::Line,
+        _ if id.starts_with("tool.") => {
+            l.corner = None;
+            l.tool = match id {
+                "tool.line" => Tool::Line,
+                "tool.rect" => Tool::Rect,
+                "tool.circle" => Tool::Circle,
+                "tool.arc" => Tool::Arc,
+                "tool.text" => Tool::Text,
+                _ => Tool::Select,
+            };
+            if l.tool != Tool::Select {
+                l.sel = None;
+                l.panel = Panel::Properties;
+            }
+        }
         "part.pin" | "part.pad" => {
             let mut part = l.part();
             let sel = if id == "part.pin" {
@@ -311,6 +546,7 @@ fn apply(s: &mut AppState, id: &str) {
         }
         "edit.undo" | "edit.redo" => {
             l.sel = None;
+            l.corner = None;
             if let Some(d) = l.drafts.last_mut() {
                 d.step(id == "edit.undo");
             }
@@ -329,9 +565,12 @@ mod tests {
     fn builtin(s: &mut AppState, name: &str) {
         let p = s.session.project().clone();
         s.library.sync(&p);
-        let part = s.library.builtin.iter().find(|x| x.name == name).unwrap();
+        let part = parts_panel::builtin()
+            .iter()
+            .find(|x| x.name == name)
+            .unwrap();
         let d = Draft::builtin(part);
-        s.library.pick(d);
+        s.library.open(d);
     }
     fn open(s: &AppState) -> &Draft {
         s.library.drafts.last().unwrap()
@@ -372,6 +611,57 @@ mod tests {
             serde_json::from_value::<Part>(v["part"].clone()).unwrap(),
             open(&s).part
         );
+    }
+    #[test]
+    fn library_parts_are_added_once() {
+        let mut s = state();
+        builtin(&mut s, "OPAMP");
+        apply(&mut s, "part.add");
+        let id = open(&s).id.expect("a project part is open");
+        assert_eq!(s.session.project().parts[&id].name, "OPAMP");
+        let parts = s.session.project().parts.len();
+        builtin(&mut s, "OPAMP");
+        apply(&mut s, "part.add");
+        assert_eq!(
+            (open(&s).id, s.session.project().parts.len()),
+            (Some(id), parts)
+        );
+    }
+    #[test]
+    fn a_changed_installed_part_keeps_its_free_name() {
+        let mut s = state();
+        let p = s.session.project().clone();
+        let part = Part {
+            name: "LM358".into(),
+            prefix: "U".into(),
+            ..Default::default()
+        };
+        s.library.open(Draft::builtin(&part));
+        apply(&mut s, "part.pin");
+        assert_eq!(open(&s).part.name, "LM358");
+        assert!(open(&s).dirty() && s.library.problems(&p).is_empty());
+        apply(&mut s, "part.save");
+        assert!(
+            s.session
+                .project()
+                .parts
+                .values()
+                .any(|x| x.name == "LM358")
+        );
+    }
+    #[test]
+    fn a_model_from_a_file_goes_into_the_draft() {
+        let mut s = state();
+        builtin(&mut s, "2N3904");
+        let path = std::env::temp_dir().join(format!("cc-model-{}.lib", std::process::id()));
+        std::fs::write(&path, ".model BC547 NPN(IS=1f\n+ BF=300)\n").unwrap();
+        attach(&mut s, &path.to_string_lossy(), "BC547");
+        std::fs::remove_file(&path).unwrap();
+        let m = open(&s).part.spice.clone().unwrap();
+        assert_eq!(m.card.as_deref(), Some(".model BC547 NPN(IS=1f\n+ BF=300)"));
+        assert_eq!((m.element, m.nodes.len()), ('Q', 3));
+        attach(&mut s, &path.to_string_lossy(), "BC547");
+        assert!(s.notice.is_some());
     }
     #[test]
     fn save_refuses_errors_and_sends_the_project_id() {
@@ -431,6 +721,6 @@ mod tests {
         import(&mut s, &path.to_string_lossy());
         std::fs::remove_file(&path).unwrap();
         assert_eq!(open(&s).part.name, "TP1", "{:?}", s.notice);
-        assert!(s.library.import.is_none());
+        assert_eq!(s.library.panel, Panel::Properties);
     }
 }

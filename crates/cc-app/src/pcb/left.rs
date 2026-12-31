@@ -1,0 +1,387 @@
+//! The left dock: layers, components, nets and check results.
+use super::{color, local, reveal, select_item};
+use crate::state::AppState;
+use cc_canvas::board;
+use cc_look::{Tokens, fonts, icons};
+use cc_model::*;
+use cc_ui::{dock, forms, shell::Tone};
+use egui::{Align2, Color32, Rect, Response, ScrollArea, Sense, Ui, WidgetInfo, pos2, vec2};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Shown {
+    #[default]
+    Layers,
+    Components,
+    Nets,
+    Checks,
+}
+const TABS: [(Shown, &str); 4] = [
+    (Shown::Layers, "Layers"),
+    (Shown::Components, "Parts"),
+    (Shown::Nets, "Nets"),
+    (Shown::Checks, "Checks"),
+];
+#[derive(Default)]
+pub struct Left {
+    pub tab: Shown,
+    parts: String,
+    nets: String,
+    checks: String,
+    /// The findings that match the filter, worst first; and what they were worked out for.
+    found: Option<(Arc<Project>, String, Vec<usize>)>,
+}
+
+#[derive(Default)]
+struct Row<'a> {
+    label: &'a str,
+    end: &'a str,
+    /// A square in the layer's color.
+    swatch: Option<Color32>,
+    icon: Option<(&'static str, Color32)>,
+    visible: Option<bool>,
+    selected: bool,
+    dim: bool,
+}
+/// One 24 pt line. The second value: the eye was clicked.
+fn row(ui: &mut Ui, r: &Row) -> (Response, bool) {
+    let t = Tokens::get(ui.ctx());
+    let size = vec2(ui.available_width(), Tokens::ROW);
+    let (rect, hit) = ui.allocate_exact_size(size, Sense::click());
+    hit.widget_info(|| WidgetInfo::selected(egui::Role::ListItem, true, r.selected, r.label));
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let ground = rect.shrink2(vec2(4.0, 0.0));
+    if r.selected {
+        p.rect_filled(ground, Tokens::RADIUS, t.accent_soft);
+    } else if hit.hovered() || hit.has_focus() {
+        p.rect_filled(ground, Tokens::RADIUS, t.hover);
+    }
+    let y = rect.center().y;
+    let mut x = rect.left() + Tokens::PAD;
+    let mark = Rect::from_center_size(pos2(x + 6.0, y), vec2(11.0, 11.0));
+    if let Some(c) = r.swatch {
+        let edge = egui::Stroke::new(1.0, t.control_border);
+        p.rect(mark, 2, c, edge, egui::StrokeKind::Outside);
+        x += 20.0;
+    } else if let Some((icon, c)) = r.icon {
+        icons::paint(ui, mark.expand(1.5), icon, c);
+        x += 20.0;
+    }
+    let mut right = rect.right() - Tokens::PAD;
+    let mut eye = false;
+    if let Some(on) = r.visible {
+        let at = Rect::from_center_size(pos2(right - 8.0, y), vec2(16.0, 16.0));
+        let e = ui.interact(at.expand(4.0), hit.id.with("eye"), Sense::click());
+        e.widget_info(|| {
+            let name = format!("Show {}", r.label);
+            WidgetInfo::selected(egui::Role::CheckBox, true, on, name)
+        });
+        let ink = if e.hovered() || e.has_focus() {
+            t.text
+        } else {
+            t.text_dim
+        };
+        icons::paint(ui, at, if on { "eye" } else { "eye_off" }, ink);
+        eye = e.on_hover_text(if on { "Hide" } else { "Show" }).clicked();
+        right -= 24.0;
+    }
+    if !r.end.is_empty() {
+        let at = pos2(right, y);
+        let used = p.text(at, Align2::RIGHT_CENTER, r.end, fonts::body(), t.text_dim);
+        right = used.left() - Tokens::GAP;
+    }
+    let ink = if r.dim { t.text_dim } else { t.text };
+    let mut job = egui::text::LayoutJob::simple_singleline(r.label.into(), fonts::body(), ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(0.0));
+    let text = p.layout_job(job);
+    let cut = text.elided;
+    p.galley(pos2(x, y - text.size().y / 2.0), text, ink);
+    let hit = if cut { hit.on_hover_text(r.label) } else { hit };
+    (hit, eye)
+}
+/// Draws only the rows in view.
+fn list(ui: &mut Ui, id: &str, n: usize, mut each: impl FnMut(&mut Ui, usize)) {
+    ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, true])
+        .show_rows(ui, Tokens::ROW, n, |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            range.for_each(|i| each(ui, i));
+        });
+}
+fn matches(filter: &str, text: &str) -> bool {
+    let text = text.to_lowercase();
+    let filter = filter.to_lowercase();
+    filter.split_whitespace().all(|w| text.contains(w))
+}
+
+/// Brings a page of the dock forward.
+pub fn open(s: &mut AppState, tab: Shown) {
+    s.prefs.left_dock = true;
+    local(|l| l.left.tab = tab);
+}
+pub fn show(ui: &mut Ui, s: &mut AppState, b: Option<&Board>) {
+    let now = local(|l| l.left.tab);
+    let mut i = TABS.iter().position(|t| t.0 == now).unwrap_or(0);
+    dock::tabs(ui, &TABS.map(|t| t.1), &mut i);
+    let tab = TABS[i].0;
+    local(|l| l.left.tab = tab);
+    let Some(b) = b else {
+        dock::empty(ui, "There is no board yet.", None);
+        return;
+    };
+    match tab {
+        Shown::Layers => layers(ui, s, b),
+        Shown::Components => parts(ui, s, b),
+        Shown::Nets => nets(ui, s),
+        Shown::Checks => checks(ui, s),
+    }
+}
+
+fn layers(ui: &mut Ui, s: &mut AppState, b: &Board) {
+    let copper = |l: &&Layer| l.kind == LayerKind::Copper;
+    let one = |ui: &mut Ui, s: &mut AppState, l: &Layer, copper: bool| {
+        let r = Row {
+            label: &l.name,
+            end: if copper && l.id == s.board.active {
+                "active"
+            } else {
+                ""
+            },
+            swatch: Some(color(l.id)),
+            visible: Some(!s.board.hidden.contains(&l.id)),
+            selected: copper && l.id == s.board.active,
+            dim: !s.board.shows(l.id),
+            ..Default::default()
+        };
+        let (hit, eye) = row(ui, &r);
+        if eye && !s.board.hidden.remove(&l.id) {
+            s.board.hidden.insert(l.id);
+        } else if hit.clicked() && copper {
+            s.board.active = l.id;
+        }
+    };
+    ScrollArea::vertical()
+        .id_salt("pcb_layers")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            dock::section(ui, "Copper", |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                b.layers
+                    .iter()
+                    .filter(copper)
+                    .for_each(|l| one(ui, s, l, true));
+            });
+            dock::section(ui, "Other layers", |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let other = |l: &&Layer| !copper(l) && l.kind != LayerKind::Dielectric;
+                b.layers
+                    .iter()
+                    .filter(other)
+                    .for_each(|l| one(ui, s, l, false));
+            });
+            dock::section(ui, "View", |ui| {
+                forms::check_row(
+                    ui,
+                    "Active copper layer only  (Shift+S)",
+                    &mut s.board.single,
+                );
+                forms::check_row(ui, "Grid", &mut s.prefs.board_grid);
+            });
+        });
+}
+
+fn parts(ui: &mut Ui, s: &mut AppState, b: &Board) {
+    let mut filter = local(|l| std::mem::take(&mut l.left.parts));
+    dock::filter(ui, "Filter parts", &mut filter);
+    let mut found: Vec<_> = b
+        .footprints
+        .iter()
+        .filter(|(_, f)| matches(&filter, &format!("{} {}", f.designator, f.footprint.name)))
+        .collect();
+    // "R2" before "R10".
+    found.sort_by_cached_key(|(_, f)| {
+        let d = f.designator.as_str();
+        let stem = d.trim_end_matches(|c: char| c.is_ascii_digit());
+        (stem.to_owned(), d[stem.len()..].parse::<u64>().unwrap_or(0))
+    });
+    if found.is_empty() {
+        let text = if b.footprints.is_empty() {
+            "No parts on the board. Give the symbols footprints and update the board from the schematic."
+        } else {
+            "No part matches the filter."
+        };
+        dock::empty(ui, text, None);
+    }
+    list(ui, "pcb_parts", found.len(), |ui, i| {
+        let (id, f) = found[i];
+        let item = Item::Footprint(*id);
+        let t = Tokens::get(ui.ctx());
+        let r = Row {
+            label: if f.designator.is_empty() {
+                &f.footprint.name
+            } else {
+                &f.designator
+            },
+            end: match (f.locked, f.back) {
+                (true, true) => "bottom, locked",
+                (true, false) => "locked",
+                (false, true) => "bottom",
+                _ => "",
+            },
+            icon: Some(("component", t.text_dim)),
+            selected: s.board.selected.contains(&item),
+            ..Default::default()
+        };
+        let hit = row(ui, &r).0;
+        if hit.clicked() {
+            select_item(ui, s, item);
+            reveal(s, f.at);
+        }
+    });
+    local(|l| l.left.parts = filter);
+}
+
+fn nets(ui: &mut Ui, s: &mut AppState) {
+    let (mut filter, nets, open) = local(|l| {
+        let filter = std::mem::take(&mut l.left.nets);
+        (filter, l.nets.clone(), l.open.clone())
+    });
+    dock::filter(ui, "Filter nets", &mut filter);
+    let mut found: Vec<_> = nets.iter().filter(|n| matches(&filter, &n.0)).collect();
+    // What is left to do comes first.
+    found.sort_by_key(|n| std::cmp::Reverse(open.get(n).copied().unwrap_or(0)));
+    if found.is_empty() {
+        let text = if nets.is_empty() {
+            "No nets on the board yet."
+        } else {
+            "No net matches the filter."
+        };
+        dock::empty(ui, text, None);
+    }
+    list(ui, "pcb_nets", found.len(), |ui, i| {
+        let t = Tokens::get(ui.ctx());
+        let n = open.get(found[i]).copied().unwrap_or(0);
+        let item = Item::Net(found[i].clone());
+        let end = if n > 0 {
+            format!("{n} unrouted")
+        } else {
+            String::new()
+        };
+        let r = Row {
+            label: &found[i].0,
+            end: &end,
+            icon: Some(if n > 0 {
+                ("net", t.warning)
+            } else {
+                ("check", t.success)
+            }),
+            selected: s.board.selected.contains(&item),
+            ..Default::default()
+        };
+        if row(ui, &r).0.clicked() {
+            select_item(ui, s, item);
+        }
+    });
+    local(|l| l.left.nets = filter);
+}
+
+/// Selects what the finding is about and shows it.
+pub fn show_finding(s: &mut AppState, i: usize) {
+    let Some(f) = s.board.findings.get(i) else {
+        return;
+    };
+    let item = f.subjects.first().cloned();
+    let b = s.session.project().board.as_ref();
+    let at = f.at.or_else(|| board::locate(b?, item.as_ref()?));
+    s.board.selected = item.into_iter().collect();
+    s.board.finding = Some(i);
+    if let Some(at) = at {
+        reveal(s, at);
+    }
+}
+fn checks(ui: &mut Ui, s: &mut AppState) {
+    let current = local(|l| l.check.is_current(s.session.project()));
+    if !current {
+        dock::note(ui, Tone::Busy, "Checking the design rules…");
+        return;
+    }
+    if let Some(e) = local(|l| l.failed.clone()) {
+        dock::note(ui, Tone::Error, &format!("The check failed: {e}"));
+        if dock::empty(ui, "", Some("Run DRC again")) {
+            super::action(s, "drc.run");
+        }
+        return;
+    }
+    let all = &s.board.findings;
+    if all.is_empty() {
+        dock::note(ui, Tone::Good, "The board follows the design rules.");
+        let open = s.board.rats.as_ref().map_or(0, |r| r.len());
+        if open > 0 {
+            let text = format!("{open} connections are not routed yet; see Nets.");
+            dock::note(ui, Tone::Warning, &text);
+        }
+        return;
+    }
+    let mut filter = local(|l| std::mem::take(&mut l.left.checks));
+    dock::filter(ui, "Filter findings", &mut filter);
+    let p = s.session.project();
+    let known = local(|l| l.left.found.take())
+        .filter(|(q, f, _)| Arc::ptr_eq(q, p) && *f == filter)
+        .map(|k| k.2);
+    let found = known.unwrap_or_else(|| {
+        let hit = |i: &usize| {
+            let f = &all[*i];
+            filter.is_empty() || matches(&filter, &format!("{} {}", f.code, f.message))
+        };
+        let mut v: Vec<usize> = (0..all.len()).filter(hit).collect();
+        v.sort_by_key(|i| std::cmp::Reverse(all[*i].severity));
+        v
+    });
+    let now = s.board.finding;
+    let mut hit = None;
+    let room = ui.available_height() - if now.is_some() { 150.0 } else { 0.0 };
+    ui.allocate_ui(vec2(ui.available_width(), room.max(80.0)), |ui| {
+        list(ui, "pcb_checks", found.len(), |ui, k| {
+            let (i, t) = (found[k], Tokens::get(ui.ctx()));
+            let f = &all[i];
+            let r = Row {
+                label: &f.message,
+                icon: Some(match f.severity {
+                    Severity::Error => ("error", t.error),
+                    Severity::Warning => ("warning", t.warning),
+                    Severity::Info => ("info", t.text_dim),
+                }),
+                selected: now == Some(i),
+                ..Default::default()
+            };
+            if row(ui, &r).0.clicked() {
+                hit = Some(i);
+            }
+        });
+    });
+    if let Some(f) = now.and_then(|i| all.get(i)) {
+        dock::section(ui, severity(f), |ui| {
+            ui.add(egui::Label::new(&f.message).wrap());
+            forms::info_row(ui, "Check", &f.code);
+            if let Some(at) = f.at {
+                let at = format!("{:.3}, {:.3} mm", at.x.to_mm(), at.y.to_mm());
+                forms::info_row(ui, "Position", &at);
+            }
+        });
+    }
+    local(|l| {
+        l.left.found = Some((p.clone(), filter.clone(), found));
+        l.left.checks = filter;
+    });
+    if let Some(i) = hit {
+        show_finding(s, i);
+    }
+}
+fn severity(f: &Finding) -> &'static str {
+    match f.severity {
+        Severity::Info => "Note",
+        Severity::Warning => "Warning",
+        Severity::Error => "Error",
+    }
+}

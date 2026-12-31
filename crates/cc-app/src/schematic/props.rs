@@ -1,0 +1,836 @@
+//! Right dock: the properties of the selection, of the sheet, or what the active tool needs.
+use super::project::{is_component, select_symbol};
+use super::{Derived, Local, go_to, movable, number, set_tool};
+use crate::parts_panel::{Chooser, chooser, web};
+use crate::state::AppState;
+use cc_look::Tokens;
+use cc_model::*;
+use cc_ui::shell::Tone;
+use cc_ui::tree::{self, Entry};
+use cc_ui::{dock, forms};
+use egui::{ScrollArea, Ui};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Paper as the command knows it, and as people call it.
+const PAPERS: [(&str, &str); 8] = [
+    ("", "No frame"),
+    ("A4", "A4"),
+    ("A3", "A3"),
+    ("A2", "A2"),
+    ("A1", "A1"),
+    ("A0", "A0"),
+    ("letter", "Letter"),
+    ("ansi_b", "ANSI B"),
+];
+const INFO: [(&str, &str); 5] = [
+    ("title", "Title"),
+    ("company", "Company"),
+    ("author", "Author"),
+    ("revision", "Revision"),
+    ("date", "Date"),
+];
+/// Pins listed for a net.
+const PINS: usize = 100;
+
+#[derive(Default)]
+struct Models {
+    path: String,
+    found: Vec<Value>,
+    /// A model whose pins do not match by name: its name, its pins, and the part's pin for each.
+    pins: Option<(String, Vec<String>, Vec<usize>)>,
+}
+#[derive(Default)]
+pub(super) struct Props {
+    chooser: Chooser,
+    /// Footprints that fit the selected part.
+    fits: Option<(PartId, Vec<String>)>,
+    /// Name and value of the field about to be added.
+    field: (String, String),
+    /// The SPICE file and the models in it, while one is being chosen.
+    models: Option<Models>,
+    /// Find, replace with, and in which field (0 is everywhere).
+    replace: (String, String, usize),
+    /// Renumber everything, not only what has no number; and row by row instead of column by column.
+    annotate: (bool, bool),
+    /// What the entries above belong to.
+    owner: Vec<Item>,
+}
+
+pub(super) fn show(ui: &mut Ui, s: &mut AppState, l: &mut Local, d: &Derived) {
+    let mil = l.mil;
+    let c = &mut l.props;
+    if c.owner != s.schematic.selected {
+        c.owner.clone_from(&s.schematic.selected);
+        (c.field, c.models, c.chooser) = Default::default();
+    }
+    ScrollArea::vertical()
+        .id_salt("properties")
+        .auto_shrink([false, false])
+        .show(ui, |ui| match s.schematic.tool.clone().as_str() {
+            "annotate" => annotate(ui, s, c),
+            "replace" => replace(ui, s, c),
+            tool @ ("sheet" | "port" | "text" | "place" | "paste") => pending(ui, s, tool),
+            _ => {
+                // Another selection has other fields, so typed text never moves to the next item.
+                let key = s.schematic.selected.first().cloned();
+                let many = s.schematic.selected.len();
+                ui.push_id((key, many), |ui| selection(ui, s, c, d, mil));
+            }
+        });
+}
+/// A padded group of rows without a title.
+fn body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let margin = egui::Margin {
+        left: Tokens::PAD as i8,
+        right: Tokens::PAD as i8,
+        top: 0,
+        bottom: 10,
+    };
+    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        add(ui);
+    });
+}
+
+// --- Tools ---
+fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
+    let (title, label, how) = match tool {
+        "sheet" => ("New sheet", "Name", "Click two corners on the sheet."),
+        "port" => ("New port", "Name", "Then click the edge of a child sheet."),
+        "text" => ("New text", "Text", "Then click where it goes."),
+        "paste" => (
+            "Paste",
+            "",
+            "Click where the top left corner goes. Esc cancels.",
+        ),
+        _ => (
+            "Place part",
+            "",
+            "Click to place it, as often as you like. R turns it, Esc ends.",
+        ),
+    };
+    dock::title(ui, title, None);
+    if let Some(part) = s.schematic.ghost_part.clone().filter(|_| tool == "place") {
+        body(ui, |ui| about_part(ui, &part));
+    }
+    if !label.is_empty() {
+        body(ui, |ui| {
+            let id = ui.scope_id().with("pending");
+            // The canvas needs the text on every keystroke, for the picture at the pointer.
+            let field = egui::TextEdit::singleline(&mut s.schematic.name)
+                .id(id)
+                .hint_text(label);
+            let r = ui.add_sized([ui.available_width(), Tokens::CONTROL], field);
+            let started = ui.data(|d| d.get_temp::<String>(id));
+            if started.as_deref() != Some(tool) {
+                ui.data_mut(|d| d.insert_temp(id, tool.to_string()));
+                r.request_focus();
+            }
+        });
+    }
+    dock::empty(ui, how, None);
+    body(ui, |ui| {
+        if forms::push_button(ui, "Cancel", false) {
+            set_tool(s, "select");
+        }
+    });
+}
+fn annotate(ui: &mut Ui, s: &mut AppState, c: &mut Props) {
+    dock::title(ui, "Annotate", None);
+    let (all, across) = &mut c.annotate;
+    let (mut scope, mut order) = (usize::from(*all), usize::from(*across));
+    let mut act = None;
+    body(ui, |ui| {
+        if forms::segmented_row(ui, "Number", &["Missing", "All"], &mut scope) {
+            *all = scope == 1;
+        }
+        if forms::segmented_row(ui, "Order", &["Down", "Across"], &mut order) {
+            *across = order == 1;
+        }
+    });
+    if *all {
+        let text =
+            "Every designator with a number changes. The board follows with the next Update PCB.";
+        dock::note(ui, Tone::Warning, text);
+    }
+    body(ui, |ui| {
+        ui.horizontal(|ui| {
+            for (text, main) in [("Annotate", true), ("Cancel", false)] {
+                if forms::push_button(ui, text, main) {
+                    act = Some(main);
+                }
+            }
+        });
+    });
+    if act == Some(true) {
+        let q = json!({
+            "scope": if *all { "all" } else { "missing" },
+            "order": if *across { "across" } else { "down" },
+        });
+        let Some(v) = s.run("schematic.annotate", q) else {
+            return;
+        };
+        let n = v["changes"].as_array().map_or(0, Vec::len);
+        s.notice = Some(match n {
+            0 => "Every designator already has its number.".into(),
+            1 => "1 designator changed.".into(),
+            n => format!("{n} designators changed."),
+        });
+    }
+    if act.is_some() {
+        set_tool(s, "select");
+    }
+}
+fn replace(ui: &mut Ui, s: &mut AppState, c: &mut Props) {
+    dock::title(ui, "Find and replace", None);
+    let (find, with, place) = &mut c.replace;
+    let mut act = None;
+    body(ui, |ui| {
+        forms::text_row(ui, "Find", find);
+        forms::text_row(ui, "Replace with", with);
+        forms::choice_row(
+            ui,
+            "In",
+            &["Fields and net names", "Values", "Net names"],
+            place,
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for (text, main) in [("Replace all", true), ("Close", false)] {
+                if forms::push_button(ui, text, main) {
+                    act = Some(main);
+                }
+            }
+        });
+    });
+    match act {
+        Some(true) => {
+            let mut q = json!({"find": find, "with": with});
+            if let Some(key) = [None, Some("value"), Some("net_name")]
+                .get(*place)
+                .copied()
+                .flatten()
+            {
+                q["key"] = key.into();
+            }
+            if let Some(v) = s.run("schematic.replace", q) {
+                s.notice = Some(match v["count"].as_u64().unwrap_or(0) {
+                    0 => "Nothing was found.".into(),
+                    1 => "Replaced in 1 place.".into(),
+                    n => format!("Replaced in {n} places."),
+                });
+            }
+        }
+        Some(false) => set_tool(s, "select"),
+        None => {}
+    }
+}
+
+// --- Selection ---
+fn selection(ui: &mut Ui, s: &mut AppState, c: &mut Props, d: &Derived, mil: bool) {
+    let p = &d.project;
+    let items = movable(&s.schematic.selected);
+    let of = |i: &Item| match i {
+        Item::Symbol(sheet, id) => Some((*id, p.sheets.get(sheet)?.symbols.get(id)?)),
+        _ => None,
+    };
+    let parts: Vec<(SymbolId, &Symbol)> = items.iter().filter_map(of).collect();
+    if let Some(net) = net_of(s, d, &items) {
+        return wire(ui, s, d, net, &items);
+    }
+    match &items[..] {
+        [] => document(ui, s, p),
+        [Item::Sheet(sheet, id)] => child(ui, s, p, *sheet, *id),
+        [Item::Shape(sheet, id)] => shape(ui, s, p, *sheet, *id),
+        _ => {
+            if parts.len() != items.len() {
+                several(ui, &items);
+            }
+            if !parts.is_empty() {
+                components(ui, s, c, p, &parts, mil);
+            }
+        }
+    }
+}
+/// The net if the selection is one wire, or a net with its wires.
+fn net_of<'a>(s: &AppState, d: &'a Derived, items: &[Item]) -> Option<&'a cc_net::Net> {
+    let named = s.schematic.selected.iter().find_map(|i| match i {
+        Item::Net(n) => Some(n),
+        _ => None,
+    });
+    if let Some(name) = named {
+        return d.nets.iter().find(|n| n.name == *name);
+    }
+    let wire = |i: &Item| match i {
+        Item::Wire(sheet, id) => Some((*sheet, *id)),
+        _ => None,
+    };
+    let first = items.first().and_then(wire)?;
+    let net = d.nets.iter().find(|n| n.wires.contains(&first))?;
+    let own = |i: &Item| wire(i).is_some_and(|w| net.wires.contains(&w));
+    items.iter().all(own).then_some(net)
+}
+fn several(ui: &mut Ui, items: &[Item]) {
+    dock::title(ui, "Selection", Some(items.len()));
+    let count = |f: fn(&Item) -> bool| items.iter().filter(|i| f(i)).count();
+    let rows = [
+        ("Components", count(|i| matches!(i, Item::Symbol(..)))),
+        ("Wires", count(|i| matches!(i, Item::Wire(..)))),
+        ("Sheets", count(|i| matches!(i, Item::Sheet(..)))),
+        ("Texts and shapes", count(|i| matches!(i, Item::Shape(..)))),
+    ];
+    body(ui, |ui| {
+        for (what, n) in rows.into_iter().filter(|x| x.1 > 0) {
+            forms::info_row(ui, what, &n.to_string());
+        }
+    });
+}
+/// The value all have in common; `None` if they differ.
+fn shared<T: PartialEq>(mut all: impl Iterator<Item = T>) -> Option<T> {
+    let first = all.next()?;
+    all.all(|x| x == first).then_some(first)
+}
+pub(super) fn fitted(y: &Symbol) -> bool {
+    let no = |v: &String| v.trim().eq_ignore_ascii_case("yes");
+    !y.fields.get("dnp").is_some_and(no)
+}
+pub(super) fn set_fitted(s: &mut AppState, ids: &[SymbolId], fit: bool) {
+    let dnp = if fit { "" } else { "yes" };
+    s.run(
+        "schematic.set_fields",
+        json!({"ids": ids, "fields": {"dnp": dnp}}),
+    );
+}
+fn about_part(ui: &mut Ui, part: &Part) {
+    forms::info_row(ui, "Part", &part.name);
+    if let Some(id) = part.fields.get("library").filter(|x| **x != part.name) {
+        forms::info_row(ui, "Library", id);
+    }
+    let about = part
+        .fields
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("description"));
+    if let Some((_, text)) = about.filter(|x| !x.1.is_empty()) {
+        forms::info_row(ui, "Description", text);
+    }
+}
+/// Power symbols have a net and nothing else.
+fn power(ui: &mut Ui, p: &Project, all: &[(SymbolId, &Symbol)]) {
+    let count = if all.len() > 1 { Some(all.len()) } else { None };
+    dock::title(ui, "Power port", count);
+    let net = |y: &Symbol| p.parts.get(&y.part).map_or("", |x| &x.name);
+    let net = shared(all.iter().map(|x| net(x.1))).unwrap_or("Mixed");
+    body(ui, |ui| forms::info_row(ui, "Net", net));
+    dock::empty(
+        ui,
+        "Every power port with this name is the same net, on all sheets.",
+        None,
+    );
+}
+fn components(
+    ui: &mut Ui,
+    s: &mut AppState,
+    c: &mut Props,
+    p: &Project,
+    all: &[(SymbolId, &Symbol)],
+    mil: bool,
+) {
+    if !all.iter().any(|x| is_component(p, x.1)) {
+        return power(ui, p, all);
+    }
+    let ids: Vec<SymbolId> = all.iter().map(|x| x.0).collect();
+    let mut set: BTreeMap<String, String> = BTreeMap::new();
+    let one = if let [(_, y)] = all { Some(*y) } else { None };
+    match one {
+        Some(y) => dock::title(ui, &y.designator, None),
+        None => dock::title(ui, "Components", Some(all.len())),
+    }
+    let part = shared(all.iter().map(|x| x.1.part)).and_then(|id| Some((id, p.parts.get(&id)?)));
+    body(ui, |ui| {
+        if let Some(y) = one {
+            let mut name = y.designator.clone();
+            if forms::text_row(ui, "Designator", &mut name) && name != y.designator {
+                set.insert("designator".into(), name);
+            }
+        }
+        let value = |y: &Symbol| y.fields.get("value").cloned().unwrap_or_default();
+        let mut now = shared(all.iter().map(|x| value(x.1)));
+        if forms::mixed_row(ui, "Value", &mut now) {
+            set.insert("value".into(), now.unwrap_or_default());
+        }
+        match part {
+            Some((_, part)) => about_part(ui, part),
+            None => forms::info_row(ui, "Part", "Mixed"),
+        }
+        let fit = shared(all.iter().map(|x| fitted(x.1)));
+        let mut on = fit.unwrap_or(false);
+        let label = if fit.is_some() {
+            "Fitted"
+        } else {
+            "Fitted (mixed)"
+        };
+        if forms::check_row(ui, label, &mut on) {
+            set.insert("dnp".into(), if on { "" } else { "yes" }.into());
+        }
+        if let Some(y) = one {
+            let (x, z) = (number(y.at.x, mil), number(y.at.y, mil));
+            let unit = if mil { "mil" } else { "mm" };
+            forms::info_row(ui, "Position", &format!("{x}, {z} {unit}"));
+        }
+    });
+    dock::section(ui, "Footprint", |ui| footprint(ui, s, c, p, all, &ids));
+    let sheet_key = |k: &str| k.eq_ignore_ascii_case("datasheet");
+    dock::section(ui, "Datasheet", |ui| {
+        let sheet = |y: &Symbol| {
+            y.fields
+                .iter()
+                .find(|x| sheet_key(x.0))
+                .map(|x| x.1.clone())
+        };
+        let key = all
+            .iter()
+            .find_map(|x| x.1.fields.keys().find(|k| sheet_key(k)));
+        let mut now = shared(all.iter().map(|x| sheet(x.1).unwrap_or_default()));
+        if forms::mixed_row(ui, "Link", &mut now) {
+            let key = key.cloned().unwrap_or_else(|| "datasheet".into());
+            set.insert(key, now.clone().unwrap_or_default().trim().into());
+        }
+        let link = now.filter(|x| web(x));
+        if let Some(link) = link
+            && forms::push_button(ui, "Copy link", false)
+        {
+            ui.ctx().copy_text(link);
+            s.notice = Some("Link copied.".into());
+        }
+    });
+    dock::section(ui, "Fields", |ui| fields(ui, c, all, &mut set));
+    if let (Some(_), Some((_, part))) = (one, part) {
+        dock::section(ui, "Simulation", |ui| simulation(ui, s, c, ids[0], part));
+    }
+    if !set.is_empty() {
+        s.run("schematic.set_fields", json!({"ids": ids, "fields": set}));
+    }
+}
+fn footprint(
+    ui: &mut Ui,
+    s: &mut AppState,
+    c: &mut Props,
+    p: &Project,
+    all: &[(SymbolId, &Symbol)],
+    ids: &[SymbolId],
+) {
+    let of = |y: &Symbol| {
+        // The full id, if the footprint came from a library.
+        if let Some(id) = y.fields.get("footprint").filter(|f| !f.is_empty()) {
+            return id.clone();
+        }
+        let part = p.parts.get(&y.part);
+        let own = part.and_then(|x| x.footprint.as_ref());
+        own.map(|f| f.name.clone()).unwrap_or_default()
+    };
+    let now = shared(all.iter().map(|x| of(x.1)));
+    let Some(first) = all.first().map(|x| x.1.part) else {
+        return;
+    };
+    // The command reads the installed libraries if nobody did yet, which takes seconds.
+    let ready = cc_library::shared().is_some();
+    if ready && c.fits.as_ref().is_none_or(|x| x.0 != first) {
+        let q = json!({"part": first, "limit": 200});
+        let found = s.run("library.footprints", q);
+        let found = found.and_then(|mut v| serde_json::from_value(v["footprints"].take()).ok());
+        c.fits = Some((first, found.unwrap_or_default()));
+    }
+    let fits = c.fits.as_ref().map_or(&[][..], |x| &x.1);
+    let shown = now.as_deref().unwrap_or("Mixed");
+    if let Some(id) = chooser(ui, &mut c.chooser, &String::from(first), shown, fits) {
+        s.run(
+            "schematic.set_footprint",
+            json!({"ids": ids, "footprint": id}),
+        );
+        c.fits = None;
+    }
+    if !shown.is_empty() && forms::push_button(ui, "Remove footprint", false) {
+        s.run(
+            "schematic.set_footprint",
+            json!({"ids": ids, "footprint": ""}),
+        );
+    }
+}
+/// Every other field, and a row to add one.
+fn fields(
+    ui: &mut Ui,
+    c: &mut Props,
+    all: &[(SymbolId, &Symbol)],
+    set: &mut BTreeMap<String, String>,
+) {
+    let shown = |k: &&String| {
+        let own = [
+            "value",
+            "dnp",
+            "datasheet",
+            "description",
+            "footprint",
+            "library",
+        ];
+        !k.starts_with("ki_") && !own.iter().any(|x| k.eq_ignore_ascii_case(x))
+    };
+    let keys: BTreeSet<&String> = all
+        .iter()
+        .flat_map(|x| x.1.fields.keys())
+        .filter(shown)
+        .collect();
+    for key in keys {
+        let mut now = shared(
+            all.iter()
+                .map(|x| x.1.fields.get(key).cloned().unwrap_or_default()),
+        );
+        if forms::mixed_row(ui, key, &mut now) {
+            set.insert(key.clone(), now.unwrap_or_default());
+        }
+    }
+    ui.push_id("new field", |ui| {
+        let (key, value) = &mut c.field;
+        forms::text_row(ui, "New field", key);
+        let entered = forms::text_row(ui, "Its value", value)
+            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let ready = !key.trim().is_empty() && !value.trim().is_empty();
+        let add = ui.add_enabled_ui(ready, |ui| forms::push_button(ui, "Add field", false));
+        if ready && (add.inner || entered) {
+            set.insert(key.trim().into(), value.trim().into());
+            c.field = Default::default();
+        }
+    });
+}
+fn simulation(ui: &mut Ui, s: &mut AppState, c: &mut Props, id: SymbolId, part: &Part) {
+    match &part.spice {
+        None => {
+            dock::empty(
+                ui,
+                "No SPICE model: this part is left out of the simulation.",
+                None,
+            );
+        }
+        Some(m) => {
+            let kind = match m.element {
+                'R' => "Resistor",
+                'C' => "Capacitor",
+                'L' => "Inductor",
+                'D' => "Diode",
+                'Q' => "Bipolar transistor",
+                'M' => "MOSFET",
+                'J' => "JFET",
+                'V' => "Voltage source",
+                'I' => "Current source",
+                'X' => "Subcircuit",
+                _ => "Other",
+            };
+            forms::info_row(ui, "Kind", kind);
+            let card = m.card.as_deref().unwrap_or_default();
+            // ".model NAME …" or ".subckt NAME …"
+            if let Some(name) = card.split_whitespace().nth(1) {
+                forms::info_row(ui, "Model", name);
+            }
+        }
+    }
+    let Some(m) = &mut c.models else {
+        if forms::push_button(ui, "Attach a model…", false) {
+            c.models = Some(Models::default());
+        }
+        return;
+    };
+    let done = match &mut m.pins {
+        Some(_) => assign(ui, s, m, id, part),
+        None => choose(ui, s, m, id),
+    };
+    if done || forms::push_button(ui, "Cancel", false) {
+        c.models = None;
+    }
+}
+/// The file and the models in it. `true` once one is attached.
+fn choose(ui: &mut Ui, s: &mut AppState, m: &mut Models, id: SymbolId) -> bool {
+    if forms::text_row(ui, "SPICE file", &mut m.path) && !m.path.trim().is_empty() {
+        let v = s.run("library.spice_models", json!({"path": m.path.trim()}));
+        let empty = v.as_ref().is_some_and(|v| v["models"] == json!([]));
+        m.found = v
+            .and_then(|v| v["models"].as_array().cloned())
+            .unwrap_or_default();
+        if empty {
+            s.notice = Some("This file holds no .model and no .subckt.".into());
+        }
+    }
+    if m.found.is_empty() {
+        dock::empty(
+            ui,
+            "Type the path of a .lib, .mod or .cir file and press Enter.",
+            None,
+        );
+    }
+    let mut chosen = None;
+    for x in m.found.iter().take(PINS) {
+        let entry = Entry {
+            icon: "simulate",
+            title: x["name"].as_str().unwrap_or_default(),
+            detail: x["kind"].as_str().unwrap_or_default(),
+            ..Default::default()
+        };
+        if tree::entry(ui, &entry).clicked() {
+            chosen = Some((entry.title.to_string(), x["pins"].clone()));
+        }
+    }
+    let Some((name, pins)) = chosen else {
+        return false;
+    };
+    let q = json!({"id": id, "path": m.path.trim(), "name": name});
+    if s.run("schematic.set_model", q).is_some() {
+        return true;
+    }
+    // Most often the pin names differ, so the user says which is which.
+    let pins: Vec<String> = serde_json::from_value(pins).unwrap_or_default();
+    if !pins.is_empty() {
+        let first = (0..pins.len()).collect();
+        m.pins = Some((name, pins, first));
+    }
+    false
+}
+/// Which pin of the part each pin of the model is. `true` once the model is attached.
+fn assign(ui: &mut Ui, s: &mut AppState, m: &mut Models, id: SymbolId, part: &Part) -> bool {
+    let Some((name, pins, to)) = &mut m.pins else {
+        return false;
+    };
+    let label = |n: &Pin| {
+        if n.name == n.number || n.name == "~" {
+            n.number.clone()
+        } else {
+            format!("{} {}", n.number, n.name)
+        }
+    };
+    let own: Vec<String> = part.pins.iter().map(label).collect();
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    dock::empty(
+        ui,
+        &format!("Which pin of the part is each pin of {name}?"),
+        None,
+    );
+    for (pin, to) in pins.iter().zip(to.iter_mut()) {
+        forms::choice_row(ui, pin, &own, to);
+    }
+    if !forms::push_button(ui, "Attach", true) {
+        return false;
+    }
+    let number = |i: &usize| part.pins.get(*i).map(|n| n.number.clone());
+    let nodes: Option<Vec<String>> = to.iter().map(number).collect();
+    let Some(nodes) = nodes else {
+        s.notice = Some("Choose a pin for every row.".into());
+        return false;
+    };
+    let q = json!({"id": id, "path": m.path.trim(), "name": name, "nodes": nodes});
+    s.run("schematic.set_model", q).is_some()
+}
+fn wire(ui: &mut Ui, s: &mut AppState, d: &Derived, net: &cc_net::Net, items: &[Item]) {
+    dock::title(ui, "Net", None);
+    let sheet = s.schematic.sheet;
+    // The label may sit on another wire of the same net; the selected one goes first.
+    let own = items.iter().filter_map(|i| match i {
+        Item::Wire(sh, id) => Some((*sh, *id)),
+        _ => None,
+    });
+    let here = own
+        .chain(net.wires.iter().copied())
+        .filter(|w| w.0 == sheet);
+    let here: Vec<WireId> = here.map(|w| w.1).collect();
+    let wires = d.project.sheets.get(&sheet).map(|x| &x.wires);
+    let name = |w: &WireId| Some((*w, wires?.get(w)?.net_name.clone()?));
+    let label = here.iter().find_map(name);
+    let at = label.or_else(|| Some((*here.first()?, String::new())));
+    body(ui, |ui| {
+        match at {
+            Some((wire, old)) => {
+                let mut now = old.clone();
+                if forms::text_row(ui, "Name", &mut now) && now.trim() != old {
+                    let q = json!({"sheet": sheet, "wire": wire, "name": now.trim()});
+                    s.run("net.rename", q);
+                }
+                if old.is_empty() {
+                    forms::info_row(ui, "Known as", &net.name.0);
+                }
+            }
+            None => forms::info_row(ui, "Name", &net.name.0),
+        }
+        forms::info_row(ui, "Wires", &net.wires.len().to_string());
+    });
+    let title = format!("Pins ({})", net.pins.len());
+    let mut go = None;
+    dock::section(ui, &title, |ui| {
+        if net.pins.is_empty() {
+            dock::empty(ui, "No pin is connected to this net yet.", None);
+        }
+        for (sh, r) in net.pins.iter().take(PINS) {
+            let on = d.project.sheets.get(sh);
+            let Some(y) = on.and_then(|x| x.symbols.get(&r.symbol)) else {
+                continue;
+            };
+            let part = d.project.parts.get(&y.part);
+            let pin = part.and_then(|x| x.pins.iter().find(|n| n.number == r.pin));
+            let title = format!("{}.{}", y.designator, r.pin);
+            let entry = Entry {
+                icon: "pin",
+                title: &title,
+                detail: pin.map_or("", |n| &n.name),
+                ..Default::default()
+            };
+            if tree::entry(ui, &entry).clicked() {
+                go = Some((*sh, r.symbol));
+            }
+        }
+        let more = net.pins.len().saturating_sub(PINS);
+        if more > 0 {
+            dock::empty(ui, &format!("and {more} more"), None);
+        }
+    });
+    if let Some((sheet, id)) = go {
+        select_symbol(s, &d.project, sheet, id);
+    }
+}
+fn child(ui: &mut Ui, s: &mut AppState, p: &Project, on: SheetId, id: SheetId) {
+    let parent = p.sheets.get(&on);
+    let found = parent.and_then(|x| x.children.iter().find(|c| c.sheet == id));
+    let (Some(c), Some(sheet)) = (found, p.sheets.get(&id)) else {
+        return;
+    };
+    dock::title(ui, "Child sheet", None);
+    body(ui, |ui| {
+        let mut name = sheet.name.clone();
+        if forms::text_row(ui, "Name", &mut name) && name.trim() != sheet.name {
+            s.run(
+                "schematic.sheet_set",
+                json!({"sheet": id, "name": name.trim()}),
+            );
+        }
+        forms::info_row(ui, "Components", &count(p, sheet));
+        if forms::push_button(ui, "Open sheet", false) {
+            go_to(s, id);
+        }
+    });
+    dock::section(ui, &format!("Ports ({})", c.ports.len()), |ui| {
+        if c.ports.is_empty()
+            && dock::empty(
+                ui,
+                "A port joins a wire here with a net on the child sheet.",
+                Some("Add a port"),
+            )
+        {
+            super::action(s, "tool.port");
+        }
+        for (name, _) in &c.ports {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .push_id(name, |ui| forms::push_button(ui, "Remove", false))
+                        .inner
+                    {
+                        s.run("schematic.port_delete", json!({"sheet": id, "name": name}));
+                    }
+                });
+            });
+        }
+    });
+}
+fn shape(ui: &mut Ui, s: &mut AppState, p: &Project, sheet: SheetId, id: ShapeId) {
+    let Some(d) = p.sheets.get(&sheet).and_then(|x| x.shapes.get(&id)) else {
+        return;
+    };
+    let mut new = d.clone();
+    let mut changed = false;
+    let title = match &d.kind {
+        DrawingKind::Text { .. } => "Text",
+        DrawingKind::Seg(Seg::Line { .. }) => "Line",
+        DrawingKind::Seg(Seg::Arc { .. }) => "Arc",
+        DrawingKind::Circle { .. } => "Circle",
+        DrawingKind::Poly(q) if q.outer.len() == 4 => "Rectangle",
+        DrawingKind::Poly(_) => "Polygon",
+    };
+    dock::title(ui, title, None);
+    body(ui, |ui| {
+        if let DrawingKind::Text {
+            text, height, rot, ..
+        } = &mut new.kind
+        {
+            changed |= forms::text_row(ui, "Text", text);
+            changed |= millimetres(ui, "Height", height);
+            let mut turned = usize::from(rot.0.rem_euclid(180_000) == 90_000);
+            if forms::segmented_row(ui, "Direction", &["Across", "Up"], &mut turned) {
+                *rot = Angle(90_000 * turned as i32);
+                changed = true;
+            }
+        } else {
+            changed |= millimetres(ui, "Line width", &mut new.width);
+        }
+    });
+    if changed && new != *d {
+        let q = json!({"id": id, "sheet": sheet, "kind": new.kind, "width": new.width});
+        s.run("schematic.shape", q);
+    }
+}
+fn millimetres(ui: &mut Ui, label: &str, v: &mut Nm) -> bool {
+    let mut now = Some(v.to_mm());
+    let changed = forms::number_row(ui, label, &mut now, "mm");
+    if let Some(x) = now.filter(|_| changed) {
+        *v = Nm::mm(x);
+    }
+    changed
+}
+fn count(p: &Project, sheet: &Sheet) -> String {
+    let all = sheet.symbols.values().filter(|y| is_component(p, y));
+    all.count().to_string()
+}
+/// Nothing is selected: the sheet and the title block.
+fn document(ui: &mut Ui, s: &mut AppState, p: &Project) {
+    let id = s.schematic.sheet;
+    let Some(sheet) = p.sheets.get(&id) else {
+        return;
+    };
+    dock::title(ui, "Sheet", None);
+    body(ui, |ui| {
+        let mut name = sheet.name.clone();
+        if forms::text_row(ui, "Name", &mut name) && name.trim() != sheet.name {
+            s.run(
+                "schematic.sheet_set",
+                json!({"sheet": id, "name": name.trim()}),
+            );
+        }
+        let old = PAPERS
+            .iter()
+            .position(|x| x.0 == sheet.paper)
+            .unwrap_or(PAPERS.len());
+        let mut now = old;
+        if forms::choice_row(ui, "Paper", &PAPERS.map(|x| x.1), &mut now)
+            && let Some((paper, _)) = PAPERS.get(now)
+            && s.run("schematic.set_paper", json!({"sheet": id, "paper": paper}))
+                .is_some()
+        {
+            s.schematic.fitted = false;
+        }
+        forms::info_row(ui, "Components", &count(p, sheet));
+    });
+    dock::section(ui, "Title block", |ui| {
+        let own = INFO.map(|x| (x.0.to_string(), x.1.to_string()));
+        let known = |k: &&String| !INFO.iter().any(|x| x.0 == *k);
+        let more = p.info.keys().filter(known).map(|k| (k.clone(), k.clone()));
+        for (key, label) in own.into_iter().chain(more) {
+            let old = p.info.get(&key).cloned().unwrap_or_default();
+            let mut now = old.clone();
+            if forms::text_row(ui, &label, &mut now) && now != old {
+                s.run("project.set_info", json!({"fields": {key: now.trim()}}));
+            }
+        }
+        if sheet.paper.is_empty() {
+            dock::empty(
+                ui,
+                "Choose a paper size to see the title block on the sheet.",
+                None,
+            );
+        }
+    });
+}

@@ -2,6 +2,7 @@
 pub mod board3d;
 pub mod chat;
 pub mod library;
+pub mod parts_panel;
 pub mod pcb;
 pub mod prefs;
 pub mod schematic;

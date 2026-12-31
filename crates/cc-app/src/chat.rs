@@ -218,10 +218,10 @@ fn ask(ui: &mut egui::Ui, s: &mut AppState) {
                 }
             });
         ui.horizontal(|ui| {
-            if ui.button("Allow").clicked() {
+            if cc_ui::forms::push_button(ui, "Allow", true) {
                 answer = Some(true);
             }
-            if ui.button("Deny").clicked() {
+            if cc_ui::forms::push_button(ui, "Deny", false) {
                 answer = Some(false);
             }
         });
@@ -242,11 +242,11 @@ fn permission(ui: &mut egui::Ui, chat: &mut Chat) {
         ui.label(format!("Permission request: {}", p.title));
         ui.horizontal_wrapped(|ui| {
             for o in &p.options {
-                if ui.button(&o.name).clicked() {
+                if cc_ui::forms::push_button(ui, &o.name, false) {
                     answer = Some(Some(o.id.clone()));
                 }
             }
-            if ui.button("Cancel").clicked() {
+            if cc_ui::forms::push_button(ui, "Cancel", false) {
                 answer = Some(None);
             }
         });
@@ -262,7 +262,12 @@ fn permission(ui: &mut egui::Ui, chat: &mut Chat) {
 }
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let names = MODES.map(|m| m.0);
-    cc_ui::forms::choice_row(ui, "Permissions", &names, &mut s.prefs.permission);
+    cc_ui::dock::title(ui, "Assistant", None);
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(12, 0))
+        .show(ui, |ui| {
+            cc_ui::forms::choice_row(ui, "Permission", &names, &mut s.prefs.permission);
+        });
     if s.work.is_none() {
         ask(ui, s);
     }

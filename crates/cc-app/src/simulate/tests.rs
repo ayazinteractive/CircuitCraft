@@ -1,0 +1,252 @@
+use super::*;
+use cc_model::samples;
+use egui::{Event, PointerButton, Pos2};
+use serde_json::json;
+
+fn state() -> AppState {
+    AppState::new(cc_engine::Session::new(samples::divider()))
+}
+fn frame(ctx: &egui::Context, s: &mut AppState, events: Vec<Event>) -> String {
+    fn walk(shape: &egui::Shape, out: &mut String) {
+        match shape {
+            egui::Shape::Vec(list) => list.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 640.0))),
+        events,
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| show(ui, s));
+    out.textures_delta.clear();
+    let mut text = String::new();
+    out.shapes.iter().for_each(|s| walk(&s.shape, &mut text));
+    text
+}
+fn click(ctx: &egui::Context, s: &mut AppState, pos: Pos2) {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    frame(ctx, s, vec![Event::PointerMoved(pos)]);
+    frame(ctx, s, vec![button(true)]);
+    frame(ctx, s, vec![button(false)]);
+}
+fn transient() -> Value {
+    json!({"axis": "time", "x": [0.0, 1e-3, 2e-3],
+        "vectors": {"v(in)": [0.0, 5.0, 5.0], "v(out)": [0.0, 2.0, 4.0],
+            "i(r1.1)": [0.0, 0.003, 0.001], "i(r1.2)": [0.0, -0.003, -0.001]}, "phase": {}})
+}
+fn finish_now(s: &mut AppState, v: &Value) {
+    let revision = s.session.revision();
+    finish(s, v, revision);
+}
+
+#[test]
+fn numbers_and_form() {
+    assert_eq!(number("1meg"), Some(1e6));
+    assert_eq!(number("5m"), Some(0.005));
+    assert_eq!(number("abc"), None);
+    let form = |kind| Form {
+        kind,
+        ..Default::default()
+    };
+    assert!((0..4).all(|kind| form(kind).analysis().is_ok()));
+    let bad = Form {
+        tran: ["0", "1", "0"].map(Into::into),
+        ..Default::default()
+    };
+    assert!(bad.analysis().is_err());
+}
+#[test]
+fn every_state_draws() {
+    let mut s = state();
+    let ctx = egui::Context::default();
+    assert!(frame(&ctx, &mut s, vec![]).contains("No results yet"));
+    let results = [
+        json!({"axis": "op", "x": [0.0], "vectors": {"v(a)": [1.0]}, "phase": {}}),
+        json!({"axis": "time", "x": [0.0, 1.0], "vectors": {"v(a)": [0.0, null]}, "phase": {}}),
+        json!({"axis": "frequency", "x": [1.0, 1000.0], "vectors": {"v(a)": [1.0, 0.1]}, "phase": {"v(a)": [0.0, -90.0]}}),
+        json!({"axis": "v-sweep", "x": [5.0, 0.0], "vectors": {"v(a)": [1.0, 0.0]}, "phase": {}}),
+        json!({"axis": "time", "x": [], "vectors": {}, "phase": {}}),
+    ];
+    for r in results {
+        finish_now(&mut s, &r);
+        assert!(!frame(&ctx, &mut s, vec![]).contains("Out of date"));
+        for id in ["sim.fit", "sim.decibel", "sim.reference", "sim.schematic"] {
+            assert!(action(&mut s, id), "{id}");
+            frame(&ctx, &mut s, vec![]);
+        }
+        s.sim.revision = 99;
+        assert!(frame(&ctx, &mut s, vec![]).contains("Out of date"));
+    }
+    for b in tabs(&s)
+        .iter()
+        .flat_map(|t| &t.sections)
+        .flat_map(|x| &x.buttons)
+    {
+        assert!(
+            cc_look::icons::names().contains(&b.icon.as_str()),
+            "{}",
+            b.icon
+        );
+    }
+    assert!(!action(&mut s, "edit.undo"));
+}
+#[test]
+fn falling_sweep_is_turned_around() {
+    let d = parse(&json!({"axis": "v", "x": [5.0, 0.0], "vectors": {"v(a)": [1.0, 0.0]}}));
+    assert_eq!(
+        (d.x, d.vectors["v(a)"].clone()),
+        (vec![0.0, 5.0], vec![0.0, 1.0])
+    );
+}
+#[test]
+fn signals_go_to_plots_by_unit_and_keep_their_color() {
+    let mut s = state();
+    finish_now(&mut s, &transient());
+    assert_eq!(s.sim.panes.len(), 1);
+    let color = s.sim.colors.0["v(out)"];
+    s.sim.toggle("i(r1.1)");
+    assert_eq!(s.sim.panes[1].names, ["i(r1.1)"]);
+    s.sim.toggle("v(in)");
+    assert_eq!(s.sim.panes[0].names, ["v(out)"]);
+    s.sim.new_plot("v(in)");
+    assert_eq!((s.sim.panes.len(), s.sim.colors.0["v(out)"]), (3, color));
+    let used: std::collections::BTreeSet<_> = s.sim.colors.0.values().collect();
+    assert_eq!(used.len(), 3);
+    // The next run of the same kind keeps the plots; a signal that is gone disappears.
+    let mut next = transient();
+    next["vectors"].as_object_mut().unwrap().remove("i(r1.1)");
+    finish_now(&mut s, &next);
+    assert_eq!(s.sim.panes.len(), 2);
+    // Another kind starts with the same signals.
+    let ac = json!({"axis": "frequency", "x": [1.0, 10.0], "vectors": {"v(in)": [1.0, 1.0],
+        "v(out)": [1.0, 0.5], "v(x)": [1.0, 1.0]}, "phase": {"v(in)": [0.0, 0.0], "v(out)": [0.0, -45.0], "v(x)": [0.0, 0.0]}});
+    finish_now(&mut s, &ac);
+    let mut names: Vec<_> = s.sim.panes.iter().flat_map(|p| p.names.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["ph(v(in))", "ph(v(out))", "v(in)", "v(out)"]);
+}
+#[test]
+fn expressions_become_traces_or_explain_themselves() {
+    let mut s = state();
+    finish_now(&mut s, &transient());
+    s.sim.draft = "v(in)-v(out)".into();
+    s.sim.add_expression();
+    assert!(s.sim.problem.is_none() && s.sim.draft.is_empty());
+    let q = s.sim.signal("v(in)-v(out)").unwrap();
+    assert_eq!(q.y(s.sim.data.as_ref().unwrap()), [0.0, 3.0, 1.0]);
+    assert!(s.sim.shown("v(in)-v(out)") && s.sim.panes.len() == 1);
+    for bad in ["v(nowhere)", "v(in", "v(in)-v(out)"] {
+        s.sim.draft = bad.into();
+        s.sim.add_expression();
+        assert!(s.sim.problem.is_some(), "{bad}");
+        assert_eq!(s.sim.exprs.len(), 1);
+    }
+    s.sim.remove_expression("v(in)-v(out)");
+    assert!(!s.sim.shown("v(in)-v(out)") && s.sim.signal("v(in)-v(out)").is_none());
+}
+#[test]
+fn clicks_on_the_schematic_probe_voltages_and_currents() {
+    let ctx = egui::Context::default();
+    let mut s = state();
+    finish_now(&mut s, &transient());
+    s.sim.toggle("v(out)");
+    frame(&ctx, &mut s, vec![]);
+    let before = s.session.revision();
+    let at = |s: &AppState, x: i64, y: i64| {
+        const G: f64 = 1_270_000.0;
+        let (view, rect) = s.sim.strip.place();
+        view.to_screen(
+            rect,
+            cc_model::Pt::new((x as f64 * G) as i64, (y as f64 * G) as i64),
+        )
+    };
+    // The middle of the wire to the right of the junction, then the pin of R1.
+    let wire = at(&s, 12, -4);
+    click(&ctx, &mut s, wire);
+    assert!(s.sim.shown("v(out)"));
+    let pin = at(&s, 2, -4);
+    click(&ctx, &mut s, pin);
+    assert!(s.sim.shown("i(r1.1)"));
+    click(&ctx, &mut s, wire);
+    assert!(!s.sim.shown("v(out)"));
+    // Dragging a part does nothing here.
+    assert_eq!(s.session.revision(), before);
+}
+#[test]
+fn playback_runs_and_stops_when_the_project_changes() {
+    let ctx = egui::Context::default();
+    let mut s = state();
+    finish_now(&mut s, &transient());
+    frame(&ctx, &mut s, vec![]);
+    s.sim.strip.playing = true;
+    s.sim.strip.at = Some(0.0);
+    for _ in 0..3 {
+        frame(&ctx, &mut s, vec![]);
+    }
+    let at = s.sim.strip.at.unwrap();
+    assert!(at > 0.0 && at < 2e-3, "{at}");
+    s.run(
+        "board.outline",
+        json!({"width": 60_000_000, "height": 50_000_000}),
+    );
+    frame(&ctx, &mut s, vec![]);
+    assert!(!s.sim.strip.playing);
+}
+#[test]
+fn a_failed_run_is_explained_in_the_log() {
+    let ctx = egui::Context::default();
+    let mut s = state();
+    s.sim.waiting = true;
+    s.notice =
+        Some("ngspice failed (exit status: 1)\nWarning: singular matrix:  check node x".into());
+    let text = frame(&ctx, &mut s, vec![]);
+    assert!(text.contains("DC path to ground"), "{text}");
+    assert!(s.sim.failure && s.notice.as_ref().unwrap().contains("log"));
+    // A part without a model and an AC run without a source are said, too.
+    let ac = json!({"axis": "frequency", "x": [1.0, 10.0], "vectors": {"v(in)": [0.0, 0.0]}, "phase": {"v(in)": [0.0, 0.0]}});
+    finish_now(&mut s, &ac);
+    assert!(!s.sim.failure && s.sim.log.iter().any(|e| e.text.contains("AC 1")));
+}
+#[test]
+fn csv_is_not_overwritten_by_one_click() {
+    let dir = std::env::temp_dir().join(format!("cc-sim-{}", std::process::id()));
+    let file = dir.join("a/run.csv");
+    let mut s = state();
+    finish_now(&mut s, &transient());
+    s.sim.csv = Some(file.to_string_lossy().into_owned());
+    s.sim.axis.view = Some((0.5e-3, 2e-3));
+    assert!(write_csv(&mut s.sim).unwrap().contains("2 rows"));
+    let first = std::fs::read_to_string(&file).unwrap();
+    assert!(first.starts_with("time (s),v(in) (V),v(out) (V)\n"));
+    s.sim.axis.view = None;
+    assert!(write_csv(&mut s.sim).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+    assert!(write_csv(&mut s.sim).unwrap().contains("3 rows"));
+    s.sim.csv = Some("run.csv".into());
+    assert!(write_csv(&mut s.sim).unwrap_err().contains("full path"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+/// Never silent, even without ngspice: either a result or a notice.
+#[test]
+fn run_gives_data_or_notice() {
+    let ctx = egui::Context::default();
+    let mut s = state();
+    assert!(action(&mut s, "sim.run"));
+    while s.work.is_some() {
+        s.poll_work();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    frame(&ctx, &mut s, vec![]);
+    println!("{:?} {}", s.notice, s.sim.signals.len());
+    assert!(s.sim.data.is_some() != s.sim.failure && !s.sim.waiting);
+}

@@ -1,6 +1,11 @@
 use crate::{pcb, state::AppState};
+use cc_canvas::board3d::{MaskColor, STALE};
 use cc_look::tokens::Tokens;
-use cc_ui::shell::{Button, Section, Tab, status_pills};
+use cc_model::{Board, LayerKind};
+use cc_ui::{
+    dock, forms,
+    shell::{self, Button, Section, Status, Tab, Tone},
+};
 use std::f32::consts::PI;
 
 const EXPORT: &str = "export.kicad_pcb";
@@ -18,7 +23,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
         title: title.into(),
         buttons,
     };
-    let mut sections = vec![
+    let sections = vec![
         sec(
             "Camera",
             vec![
@@ -30,13 +35,17 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
         ),
         sec(
             "Show",
-            vec![b("view.parts", "Parts", "component", s.board3d.show_parts)],
+            vec![
+                b("view.parts", "Parts", "component", s.board3d.show_parts),
+                b(
+                    "view.transparent",
+                    "Transparent board",
+                    "eye",
+                    s.prefs.transparent,
+                ),
+            ],
         ),
     ];
-    if cfg!(target_os = "macos") {
-        let open = b("open.solidcraft", "Open in SolidCraft", "open", false);
-        sections.push(sec("Output", vec![open]));
-    }
     vec![Tab {
         title: "View".into(),
         sections,
@@ -51,6 +60,7 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
         "view.isometric" => v.look(PI / 4.0, 0.955),
         "view.fit" => v.fit = true,
         "view.parts" => v.show_parts = !v.show_parts,
+        "view.transparent" => s.prefs.transparent = !s.prefs.transparent,
         "open.solidcraft" => {
             // The PCB workspace owns the fab folder and the second click before an overwrite.
             pcb::action(s, EXPORT);
@@ -85,15 +95,109 @@ fn open(path: &str) -> Result<(), String> {
 
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let p = s.session.project().clone();
-    let canvas = ui.available_rect_before_wrap();
-    cc_canvas::board3d::show(ui, &p, &mut s.board3d);
-    let mut notes = s.board3d.notes.clone();
+    let mask = MaskColor::ALL.get(s.prefs.mask);
+    s.board3d.mask = mask.unwrap_or(&MaskColor::ALL[0]).0;
+    s.board3d.transparent = s.prefs.transparent;
+    status(ui, s, p.board.as_ref());
+    dock::right(ui, "view3d_right", |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| settings(ui, s, p.board.as_ref()));
+    });
     if p.board.is_none() {
-        notes.push("No board yet");
+        let t = Tokens::get(ui.ctx());
+        let text = "No board yet. Create one in the PCB workspace, then it is shown here.";
+        let font = egui::FontId::proportional(Tokens::BODY);
+        let at = ui.available_rect_before_wrap().center();
+        ui.painter()
+            .text(at, egui::Align2::CENTER_CENTER, text, font, t.text_dim);
+        return;
     }
-    let warning = Tokens::get(ui.ctx()).warning;
-    let pills: Vec<_> = notes.iter().map(|n| (n.to_string(), warning)).collect();
-    status_pills(ui, canvas, &pills);
+    cc_canvas::board3d::show(ui, &p, &mut s.board3d);
+}
+fn copper(b: &Board) -> usize {
+    let copper = b.layers.iter().filter(|l| l.kind == LayerKind::Copper);
+    copper.count()
+}
+/// "1 layer", "2 layers"
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+fn mm(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
+    let item = |text: String, tone| Status {
+        id: String::new(),
+        text,
+        tone,
+    };
+    let v = &s.board3d;
+    let mut items: Vec<_> = v
+        .notes
+        .iter()
+        .map(|n| match *n {
+            STALE => Status {
+                id: "pour.fill".into(),
+                text: format!("{STALE}, click to fill"),
+                tone: Tone::Warning,
+            },
+            n => item(n.into(), Tone::Warning),
+        })
+        .collect();
+    if let Some(b) = b {
+        let [w, h, thick] = v.size;
+        if w > 0.0 {
+            items.push(item(format!("{} × {} mm", mm(w), mm(h)), Tone::Plain));
+            items.push(item(format!("{} mm thick", mm(thick)), Tone::Plain));
+        }
+        items.push(item(count(copper(b), "copper layer"), Tone::Plain));
+    }
+    if let Some(id) = shell::status_bar(ui, &[], &mut 0, &items) {
+        s.run(&id, serde_json::json!({}));
+    }
+}
+/// Everything here only changes the picture, never the project.
+fn settings(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
+    dock::title(ui, "3D view", None);
+    let mut open = false;
+    let pad = egui::Margin {
+        left: Tokens::PAD as i8,
+        right: Tokens::PAD as i8,
+        top: 0,
+        bottom: 12,
+    };
+    egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let names = MaskColor::ALL.map(|m| m.1);
+        forms::choice_row(ui, "Solder mask", &names, &mut s.prefs.mask);
+        forms::check_row(ui, "Show parts", &mut s.board3d.show_parts);
+        forms::check_row(ui, "Transparent board", &mut s.prefs.transparent);
+        if cfg!(target_os = "macos") && b.is_some() {
+            ui.add_space(8.0);
+            open = forms::push_button(ui, "Open in SolidCraft", true);
+        }
+    });
+    if open {
+        action(s, "open.solidcraft");
+    }
+    let Some(b) = b else { return };
+    dock::section(ui, "Board", |ui| {
+        let [w, h, thick] = s.board3d.size;
+        if w > 0.0 {
+            forms::info_row(ui, "Size", &format!("{} × {} mm", mm(w), mm(h)));
+            forms::info_row(ui, "Thickness", &format!("{} mm", mm(thick)));
+        }
+        forms::info_row(ui, "Copper layers", &copper(b).to_string());
+        forms::info_row(ui, "Footprints", &b.footprints.len().to_string());
+        for n in &s.board3d.notes {
+            dock::note(ui, Tone::Warning, n);
+        }
+    });
+    dock::section(ui, "Mouse", |ui| {
+        forms::info_row(ui, "Turn", "Drag");
+        forms::info_row(ui, "Move", "Shift+drag or middle button");
+        forms::info_row(ui, "Zoom", "Wheel");
+    });
 }
 
 #[cfg(test)]
@@ -114,14 +218,14 @@ mod tests {
                 "{}",
                 b.icon
             );
-            // This one writes to the home folder and starts another app.
-            if b.id != "open.solidcraft" {
-                assert!(action(&mut s, &b.id), "{}", b.id);
+            assert!(action(&mut s, &b.id), "{}", b.id);
+            for _ in 0..2 {
                 let mut out = ctx.run_ui(Default::default(), |ui| show(ui, &mut s));
                 out.textures_delta.clear();
             }
         }
-        assert!(!s.board3d.show_parts && s.board3d.notes.is_empty());
+        assert!(!s.board3d.show_parts && s.board3d.transparent && s.board3d.notes.is_empty());
+        assert_eq!(s.board3d.size[..2], [40.0, 30.0]);
         assert!(!action(&mut s, "drc.run"));
     }
     #[test]
@@ -131,7 +235,7 @@ mod tests {
             Some("/a b/c.kicad_pcb")
         );
         assert_eq!(exported("Export failed: the file already exists."), None);
-        // The wording belongs to pcb.rs.
-        assert!(include_str!("pcb.rs").contains("\"Exported: {}\""));
+        // The wording belongs to the PCB workspace.
+        assert!(include_str!("pcb/output.rs").contains("\"Exported: {}\""));
     }
 }

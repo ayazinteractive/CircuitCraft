@@ -108,7 +108,7 @@ fn compute(mut s: Session, cancel: Cancel) -> Report {
                 .map_err(|e| format!("Could not read the DRC result: {e}"))
         });
     if !cancel.is_cancelled() {
-        r.rats = Arc::new(cc_net::ratsnest(b));
+        r.rats = Arc::new(cc_canvas::board::ratsnest(b));
     }
     r
 }
@@ -146,7 +146,7 @@ mod tests {
         assert_eq!(json!(r.findings.unwrap()), direct["findings"]);
         assert_eq!(
             *r.rats,
-            cc_net::ratsnest(s.project().board.as_ref().unwrap())
+            cc_canvas::board::ratsnest(s.project().board.as_ref().unwrap())
         );
         assert!(!r.nets.is_empty() && r.ground.is_some());
         assert!(c.poll(&s).is_none() && c.job.is_none());

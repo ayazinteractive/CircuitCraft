@@ -7,9 +7,14 @@ use std::path::{Path, PathBuf};
 const VERSION: u32 = 1;
 const RECENT: usize = 8;
 /// Shell actions that are not project commands: id, label, default key.
-pub const APP_ACTIONS: [(&str, &str, &str); 2] = [
-    ("app.search", "Search commands", "S"),
+pub const APP_ACTIONS: [(&str, &str, &str); 7] = [
+    ("app.search", "Search", "Cmd+K"),
     ("app.preferences", "Preferences", "Cmd+,"),
+    ("app.left_dock", "Show or hide the left panel", "Cmd+1"),
+    ("app.right_dock", "Show or hide the right panel", "Cmd+2"),
+    ("app.assistant", "Show or hide the assistant", "Cmd+J"),
+    ("app.home", "Start page", ""),
+    ("app.theme", "Switch between light and dark", ""),
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,6 +30,13 @@ pub struct Prefs {
     pub push: bool,
     /// Command id to key, for shortcuts the user changed.
     pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// The 3D view: index into `MaskColor::ALL`, and seeing through the laminate.
+    pub mask: usize,
+    pub transparent: bool,
+    pub left_dock: bool,
+    pub right_dock: bool,
+    /// Library folders the user added to the ones that are found.
+    pub folders: cc_library::Folders,
     /// Folders of recently opened or saved projects, newest first.
     pub recent: Vec<String>,
 }
@@ -38,6 +50,11 @@ impl Default for Prefs {
             board_grid: true,
             push: false,
             shortcuts: Default::default(),
+            mask: 0,
+            transparent: false,
+            left_dock: true,
+            right_dock: true,
+            folders: Default::default(),
             recent: Vec::new(),
         }
     }
@@ -298,6 +315,8 @@ mod tests {
         assert!(!path.exists());
         let mut p = store.prefs();
         p.light = true;
+        p.left_dock = false;
+        p.folders.symbols.push("/parts".into());
         p.permission = 2;
         p.set_key("schematic.wire", parse_key("Alt+Q")).unwrap();
         p.remember(Path::new("/x"));
@@ -335,6 +354,13 @@ mod tests {
     #[test]
     fn default_keys_parse_and_do_not_conflict() {
         let p = Prefs::default();
+        for (id, key) in [
+            ("edit.copy", "Cmd+C"),
+            ("edit.paste", "Cmd+V"),
+            ("edit.duplicate", "Cmd+D"),
+        ] {
+            assert_eq!(p.key_text(id), key);
+        }
         for c in cc_engine::commands() {
             let Some(text) = c.shortcut else { continue };
             let key = p
@@ -342,7 +368,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{}: bad key {text}", c.id));
             assert_eq!(p.conflict(c.id, key), None, "{} {text}", c.id);
         }
-        for (id, _, text) in APP_ACTIONS {
+        for (id, _, text) in APP_ACTIONS.into_iter().filter(|a| !a.2.is_empty()) {
             assert_eq!(p.conflict(id, parse_key(text).unwrap()), None);
         }
     }

@@ -1,30 +1,244 @@
+//! The Simulate workspace: runs an analysis and reads its plots.
+mod data;
+mod expr;
+mod flow;
+mod log;
+mod measure;
+mod strip;
 use crate::state::{AppState, Done};
-use cc_look::tokens::Tokens;
-use cc_model::Analysis;
+use cc_canvas::plot::{self, si};
+use cc_look::tokens::{EdaTokens, Tokens};
+use cc_model::{Analysis, Project};
 use cc_ui::{
-    forms::{self, Action},
-    shell::{Button, Section, Tab},
-    tree,
+    dock, forms,
+    shell::{self, Button, Section, Status, Tab, Tone},
 };
-use egui::{Rect, Ui, UiBuilder, pos2};
+use data::{Group, Kind, Pane, Signal};
+use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
-#[derive(Default)]
+/// The space between two plots, which is also the handle that resizes them.
+const SPLIT: f32 = 7.0;
+const PLOT_MIN: f32 = 90.0;
+/// More voltages than this start hidden; the filter finds them.
+const SHOWN: usize = 8;
+
+/// Colors by signal name; the lowest free one, so signals shown together differ.
+#[derive(Clone, Debug, Default)]
+pub struct Palette(BTreeMap<String, usize>);
+impl Palette {
+    fn get(&self, base: &str, eda: &EdaTokens) -> Color32 {
+        let i = self.0.get(base).copied().unwrap_or_default();
+        eda.plot[i % eda.plot.len()]
+    }
+    /// Keeps the colors of these names, frees the others and gives new ones to the rest.
+    fn assign(&mut self, bases: &[String]) {
+        self.0.retain(|n, _| bases.contains(n));
+        for b in bases {
+            if !self.0.contains_key(b) {
+                let free = (0..).find(|i| !self.0.values().any(|v| v == i));
+                self.0.insert(b.clone(), free.unwrap_or_default());
+            }
+        }
+    }
+}
+
+/// Measurements are redone only when what they describe changes.
+#[derive(Clone, Debug, PartialEq)]
+struct Measured {
+    key: (String, (f64, f64), u64),
+    rows: Vec<(&'static str, String, &'static str)>,
+}
+
 pub struct Sim {
     pub data: Option<cc_spice::RunData>,
     pub revision: u64,
     pub cursor: Option<f64>,
     form: Form,
-    hidden: BTreeSet<String>,
+    signals: Vec<Signal>,
+    /// Expressions without a result, and why.
+    failed: Vec<(String, String)>,
+    exprs: Vec<String>,
+    draft: String,
+    problem: Option<String>,
+    panes: Vec<Pane>,
+    colors: Palette,
     selected: Option<String>,
-    view: cc_canvas::schematic::State,
+    filter: String,
+    axis: plot::Axis,
+    linear: bool,
+    /// An earlier run, drawn faded behind the current one.
+    reference: Option<(cc_spice::RunData, Vec<Signal>)>,
+    /// Counts results, so cached measurements are not kept too long.
+    runs: u64,
+    measured: Option<Measured>,
+    strip: strip::Strip,
+    strip_open: bool,
+    /// The largest voltage and current of the run.
+    strongest: (f64, f64),
+    log: Vec<log::Entry>,
+    raw: String,
+    failure: bool,
+    waiting: bool,
+    csv: Option<String>,
+    /// This file exists and a second click overwrites it.
+    confirm: Option<PathBuf>,
+}
+impl Default for Sim {
+    fn default() -> Self {
+        Sim {
+            data: None,
+            revision: 0,
+            cursor: None,
+            form: Form::default(),
+            signals: Vec::new(),
+            failed: Vec::new(),
+            exprs: Vec::new(),
+            draft: String::new(),
+            problem: None,
+            panes: Vec::new(),
+            colors: Palette::default(),
+            selected: None,
+            filter: String::new(),
+            axis: Default::default(),
+            linear: false,
+            reference: None,
+            runs: 0,
+            measured: None,
+            strip: Default::default(),
+            strip_open: true,
+            strongest: (1.0, 1.0),
+            log: Vec::new(),
+            raw: String::new(),
+            failure: false,
+            waiting: false,
+            csv: None,
+            confirm: None,
+        }
+    }
+}
+impl Sim {
+    fn kind(&self) -> Option<Kind> {
+        self.data.as_ref().map(Kind::of)
+    }
+    fn signal(&self, name: &str) -> Option<&Signal> {
+        self.signals.iter().find(|s| s.name == name)
+    }
+    fn shown(&self, name: &str) -> bool {
+        self.panes.iter().any(|p| p.names.iter().any(|n| n == name))
+    }
+    /// The visible part of the x axis.
+    fn range(&self) -> Option<(f64, f64)> {
+        let x = &self.data.as_ref()?.x;
+        self.axis.view.or(Some((*x.first()?, *x.last()?)))
+    }
+    fn recolor(&mut self) {
+        let names = self.panes.iter().flat_map(|p| &p.names);
+        let mut bases: Vec<String> = Vec::new();
+        for s in names.filter_map(|n| self.signal(n)) {
+            if !bases.contains(&s.base) {
+                bases.push(s.base.clone());
+            }
+        }
+        self.colors.assign(&bases);
+        if !self.selected.as_ref().is_some_and(|n| self.shown(n)) {
+            let first = self.panes.iter().find_map(|p| p.names.first());
+            self.selected = first.cloned();
+        }
+    }
+    /// Shows a signal in the first plot with its unit, or hides it everywhere.
+    fn toggle(&mut self, name: &str) {
+        if self.shown(name) {
+            for p in &mut self.panes {
+                p.names.retain(|n| n != name);
+            }
+            self.panes.retain(|p| !p.names.is_empty());
+        } else if let Some(unit) = self.signal(name).map(|s| s.unit.clone()) {
+            let same = |p: &Pane| {
+                let first = p.names.first().and_then(|n| self.signal(n));
+                first.is_some_and(|s| s.unit == unit)
+            };
+            match self.panes.iter().position(same) {
+                Some(i) => self.panes[i].names.push(name.into()),
+                None => self.panes.push(Pane::new(vec![name.into()])),
+            }
+            self.selected = Some(name.into());
+        }
+        self.recolor();
+    }
+    fn new_plot(&mut self, name: &str) {
+        self.panes.push(Pane::new(vec![name.into()]));
+        self.selected = Some(name.into());
+        self.recolor();
+    }
+    /// Builds the signals again after a run, a new expression or a change of the scale.
+    /// `keep`: the plots stay as they are, except for what no longer exists.
+    fn rebuild(&mut self, keep: bool) {
+        let Some(d) = &self.data else { return };
+        let bases: Vec<String> = {
+            let names = self.panes.iter().flat_map(|p| &p.names);
+            let mut all: Vec<_> = names
+                .filter_map(|n| self.signal(n))
+                .map(|s| s.base.clone())
+                .collect();
+            all.dedup();
+            all
+        };
+        (self.signals, self.failed) = data::signals(d, &self.exprs, !self.linear);
+        if let Some((d, signals)) = &mut self.reference {
+            *signals = data::signals(d, &self.exprs, !self.linear).0;
+        }
+        if keep {
+            let known = |n: &String| self.signals.iter().any(|s| s.name == *n);
+            for p in &mut self.panes {
+                p.names.retain(|n| known(n));
+            }
+            self.panes.retain(|p| !p.names.is_empty());
+        } else {
+            self.panes = data::arrange(&self.signals, &bases);
+        }
+        if self.panes.is_empty() {
+            let volts = self.signals.iter().filter(|s| s.group == Group::Voltage);
+            let volts: Vec<_> = volts.take(SHOWN).map(|s| s.base.clone()).collect();
+            self.panes = data::arrange(&self.signals, &volts);
+        }
+        self.runs += 1;
+        self.recolor();
+    }
+    /// The expression in the field becomes a signal, or the reason why not is shown below it.
+    fn add_expression(&mut self) {
+        let text = self.draft.trim().to_string();
+        self.problem = expr::parse(&text).err();
+        if self.problem.is_none() && self.signal(&text).is_some() {
+            self.problem = Some("This trace exists already".into());
+        }
+        if self.problem.is_some() {
+            return;
+        }
+        self.exprs.push(text.clone());
+        self.rebuild(true);
+        if let Some(i) = self.failed.iter().position(|f| f.0 == text) {
+            self.exprs.pop();
+            self.problem = Some(self.failed.remove(i).1);
+            return;
+        }
+        self.draft.clear();
+        if !self.shown(&text) {
+            self.toggle(&text);
+        }
+    }
+    fn remove_expression(&mut self, text: &str) {
+        self.exprs.retain(|e| e != text);
+        self.rebuild(true);
+    }
 }
 
 const KINDS: [(&str, &str); 4] = [
-    ("sim.op", "Op"),
+    ("sim.op", "Operating point"),
     ("sim.transient", "Transient"),
-    ("sim.ac", "AC"),
+    ("sim.ac", "AC sweep"),
     ("sim.dc", "DC sweep"),
 ];
 
@@ -68,12 +282,12 @@ impl Form {
                 Analysis::Transient { step, stop, start }
             }
             2 => {
-                let points = positive("Points/dec", &self.ac[0])?;
+                let points = positive("Points per decade", &self.ac[0])?;
                 let from_hz = positive("From", &self.ac[1])?;
                 let to_hz = positive("To", &self.ac[2])?;
                 if to_hz <= from_hz || points < 1.0 {
                     return Err(
-                        "To must be greater than From, and Points/dec must be at least 1".into(),
+                        "To must be greater than From, and Points per decade at least 1".into(),
                     );
                 }
                 Analysis::Ac {
@@ -135,13 +349,20 @@ fn parse(v: &Value) -> cc_spice::RunData {
             .map(|o| o.iter().map(entry).collect())
             .unwrap_or_default()
     };
-    cc_spice::RunData {
+    let lines = v["log"].as_array().into_iter().flatten();
+    let mut d = cc_spice::RunData {
         axis: v["axis"].as_str().unwrap_or_default().into(),
         x: floats(&v["x"]),
         vectors: map(&v["vectors"]),
         phase: map(&v["phase"]),
-        log: Vec::new(),
+        log: lines.filter_map(|l| l.as_str().map(String::from)).collect(),
+    };
+    // Plots and measurements expect a rising axis; a sweep may run down.
+    if d.x.first() > d.x.last() {
+        let all = d.vectors.values_mut().chain(d.phase.values_mut());
+        all.chain([&mut d.x]).for_each(|y| y.reverse());
     }
+    d
 }
 
 fn run(s: &mut AppState) {
@@ -156,283 +377,1003 @@ fn run(s: &mut AppState) {
         "sim.run".into(),
         serde_json::json!({ "analysis": analysis }),
     )];
+    let busy = s.work.is_some();
     s.start("Simulating…", cmds, false, Default::default(), Done::Sim);
+    s.sim.waiting |= !busy;
 }
 /// `revision` is the one the job started from; if the project changed later, the result shows as out of date.
 pub fn finish(s: &mut AppState, v: &Value, revision: u64) {
-    s.sim.data = Some(parse(v));
-    s.sim.revision = revision;
-    s.sim.cursor = None;
+    let d = parse(v);
+    let sim = &mut s.sim;
+    let same = sim.kind() == Some(Kind::of(&d));
+    let ends = |d: &cc_spice::RunData| (d.x.first().copied(), d.x.last().copied());
+    if !same || sim.data.as_ref().map(ends) != Some(ends(&d)) {
+        sim.axis = Default::default();
+        sim.strip.at = None;
+    }
+    sim.strip.playing = false;
+    sim.strongest = strip::strongest(&d);
+    // The engine leaves the log out of a good result, so what can be known is said here.
+    let mut lines = d.log.join("\n");
+    if d.log.is_empty() {
+        for y in s.session.project().sheets.values().flat_map(|q| &q.symbols) {
+            let part = s.session.project().parts.get(&y.1.part);
+            if part.is_some_and(|q| q.spice.is_none() && q.prefix != "#PWR") {
+                lines += &format!("{} has no simulation model, skipped\n", y.1.designator);
+            }
+        }
+    }
+    sim.log = log::explain(&lines);
+    let silent = |d: &cc_spice::RunData| d.vectors.values().flatten().all(|v| *v == 0.0);
+    if Kind::of(&d) == Kind::Ac && silent(&d) {
+        sim.log.push(log::Entry {
+            error: false,
+            text: "Every AC result is zero, because no source has an AC value. Set the value of one source to DC 0 AC 1.".into(),
+        });
+    }
+    (sim.raw, sim.failure, sim.waiting) = (lines, false, false);
+    sim.data = Some(d);
+    sim.revision = revision;
+    sim.cursor = None;
+    sim.rebuild(same);
+}
+/// A run that ended without a result left its reason in the notice; the log keeps it and says what to do.
+fn failed(s: &mut AppState) {
+    s.sim.waiting = false;
+    let Some(text) = s.notice.take() else { return };
+    let mut log = log::explain(&text);
+    let short = text.lines().next().unwrap_or_default().to_string();
+    if !log.iter().any(|e| e.error) {
+        log.insert(
+            0,
+            log::Entry {
+                error: true,
+                text: short.clone(),
+            },
+        );
+    }
+    s.notice = Some(if text.contains('\n') {
+        "The simulation failed. The log says what to do.".into()
+    } else {
+        short
+    });
+    (s.sim.log, s.sim.raw, s.sim.failure) = (log, text, true);
 }
 
 pub fn tabs(s: &AppState) -> Vec<Tab> {
-    let button = |id: &str, label: &str, icon: &str, active| Button {
+    let button = |id: &str, label: &str, icon: &str, enabled: bool, active: bool| Button {
         id: id.into(),
         label: label.into(),
         icon: icon.into(),
-        enabled: true,
+        enabled,
         active,
     };
-    let kinds = KINDS.iter().enumerate();
+    let sim = &s.sim;
+    let curves = sim.kind().is_some_and(|k| k != Kind::Op);
+    let ac = sim.kind() == Some(Kind::Ac);
+    let section = |title: &str, buttons| Section {
+        title: title.into(),
+        buttons,
+    };
     vec![Tab {
         title: "Simulate".into(),
         sections: vec![
-            Section {
-                title: "Run".into(),
-                buttons: vec![button("sim.run", "Run", "run", false)],
-            },
-            Section {
-                title: "Analysis".into(),
-                buttons: kinds
-                    .map(|(i, (id, label))| button(id, label, "simulate", s.sim.form.kind == i))
-                    .collect(),
-            },
+            section(
+                "Run",
+                vec![button("sim.run", "Run", "run", s.work.is_none(), false)],
+            ),
+            section(
+                "Plots",
+                vec![
+                    button(
+                        "sim.fit",
+                        "Fit",
+                        "fit",
+                        curves && sim.axis.view.is_some(),
+                        false,
+                    ),
+                    button("sim.decibel", "Decibels", "simulate", ac, !sim.linear),
+                    button(
+                        "sim.reference",
+                        "Keep as reference",
+                        "layer",
+                        curves,
+                        sim.reference.is_some(),
+                    ),
+                ],
+            ),
+            section(
+                "View",
+                vec![button(
+                    "sim.schematic",
+                    "Schematic",
+                    "schematic",
+                    true,
+                    sim.strip_open,
+                )],
+            ),
         ],
     }]
 }
 
 pub fn action(s: &mut AppState, id: &str) -> bool {
-    if id == "sim.run" {
-        run(s);
-    } else if let Some(kind) = KINDS.iter().position(|k| k.0 == id) {
-        s.sim.form.kind = kind;
-    } else {
-        return false;
+    let sim = &mut s.sim;
+    match id {
+        "sim.run" => run(s),
+        "sim.fit" => sim.axis.view = None,
+        "sim.decibel" => {
+            sim.linear = !sim.linear;
+            sim.rebuild(true);
+        }
+        "sim.reference" => {
+            sim.reference = match (&sim.reference, &sim.data) {
+                (None, Some(d)) => Some((d.clone(), sim.signals.clone())),
+                _ => None,
+            }
+        }
+        "sim.schematic" => sim.strip_open = !sim.strip_open,
+        _ => match KINDS.iter().position(|k| k.0 == id) {
+            Some(kind) => sim.form.kind = kind,
+            None => return false,
+        },
     }
     true
 }
 
-pub fn show(ui: &mut Ui, s: &mut AppState) {
-    let full = ui.available_rect_before_wrap();
-    ui.allocate_rect(full, egui::Sense::hover());
-    let left = full.left() + 210.0;
-    let right = (full.right() - 270.0).max(left + 80.0);
-    let split = full.top() + full.height() * 0.4;
-    let part = |ui: &mut Ui, id: &str, x0, y0, x1, y1| {
-        let r = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
-        let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(r));
-        child.set_clip_rect(r.intersect(ui.clip_rect()));
-        child
+/// A 24 pt icon button with a name for screen readers.
+fn icon_button(ui: &mut Ui, icon: &str, tip: &str, active: bool) -> bool {
+    let t = Tokens::get(ui.ctx());
+    let (rect, r) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, tip));
+    if r.hovered() {
+        ui.painter().rect_filled(rect, Tokens::RADIUS, t.hover);
+    }
+    if r.has_focus() {
+        let edge = Stroke::new(1.5, t.accent);
+        ui.painter()
+            .rect_stroke(rect, Tokens::RADIUS, edge, egui::StrokeKind::Inside);
+    }
+    let ink = match () {
+        _ if active => t.accent,
+        _ if r.hovered() => t.text,
+        _ => t.text_dim,
     };
+    let at = Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
+    cc_look::icons::paint(ui, at, icon, ink);
+    let clicked = r.clicked();
+    r.on_hover_text(tip);
+    clicked
+}
 
-    let project = s.session.project().clone();
-    if let Some(sheet) = project.sheets.keys().next() {
-        let mut top = part(ui, "sim_sheet", left, full.top(), right, split);
-        if s.sim.view.tool.is_empty() {
-            s.sim.view.tool = "select".into();
-        }
-        // The schematic here is view-only, so its events are ignored.
-        cc_canvas::schematic::show(&mut top, &project, *sheet, &mut s.sim.view);
+pub fn show(ui: &mut Ui, s: &mut AppState) {
+    if s.sim.waiting && s.work.is_none() {
+        failed(s);
+    }
+    let typing = ui.ctx().text_edit_focused();
+    let key = |k| !typing && ui.input(|i| i.key_pressed(k));
+    if key(egui::Key::Space) && s.sim.strip_open && ui.memory(|m| m.focused().is_none()) {
+        s.sim.strip.playing = !s.sim.strip.playing;
+    }
+    if key(egui::Key::Escape) {
+        s.sim.axis.cursors = [None; 2];
     }
     let stale = s.sim.data.is_some() && s.sim.revision != s.session.revision();
-    waves(
-        &mut part(ui, "sim_waves", left, split, right, full.bottom()),
-        &mut s.sim,
-        stale,
-    );
-    signals(
-        &mut part(
-            ui,
-            "sim_signals",
-            full.left(),
-            full.top(),
-            left,
-            full.bottom(),
-        ),
-        &mut s.sim,
-    );
-    let mut side = part(
-        ui,
-        "sim_form",
-        right,
-        full.top(),
-        full.right(),
-        full.bottom(),
-    );
-    match settings(&mut side, &mut s.sim.form) {
-        Some(Action::Apply | Action::Done) => run(s),
-        Some(Action::Cancel) => {
-            s.sim.form = Form {
-                kind: s.sim.form.kind,
-                ..Default::default()
+    let project = s.session.project().clone();
+    status(ui, s, &project, stale);
+    dock::left(ui, "sim_left", |ui| signals(ui, &mut s.sim));
+    dock::right(ui, "sim_right", |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            settings(ui, &mut s.sim.form, &project);
+            cursors(ui, &mut s.sim);
+            measurements(ui, &mut s.sim);
+            export(ui, s, &project.name);
+        });
+    });
+    let full = ui.available_rect_before_wrap();
+    if s.sim.strip_open {
+        let t = Tokens::get(ui.ctx());
+        egui::Panel::top("sim_strip")
+            .resizable(true)
+            .default_size(full.height() * 0.36)
+            .size_range(120.0..=(full.height() - 160.0).max(121.0))
+            .frame(egui::Frame::NONE.fill(t.canvas))
+            .show(ui, |ui| schematic(ui, s, &project, !stale));
+    }
+    if stale {
+        banner(ui, s.work.is_some());
+    }
+    centre(ui, s, stale);
+    s.sim.cursor = s.sim.axis.cursors[0];
+}
+
+fn schematic(ui: &mut Ui, s: &mut AppState, project: &std::sync::Arc<Project>, live: bool) {
+    let sim = &mut s.sim;
+    let kind = sim.kind().filter(|_| live);
+    if !live {
+        sim.strip.playing = false;
+    }
+    if let (Some(kind @ (Kind::Time | Kind::Dc)), Some(range)) = (kind, sim.range()) {
+        let t = Tokens::get(ui.ctx());
+        egui::Panel::bottom("sim_player")
+            .exact_size(32.0)
+            .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| strip::player(ui, sim, range, kind.unit()));
+            });
+    } else {
+        sim.strip.playing = false;
+    }
+    if let Some(strip::Probe::Toggle(name)) = strip::show(ui, project, sim, live) {
+        if sim.signal(&name).is_some() {
+            sim.toggle(&name);
+        } else {
+            s.notice = Some(if sim.data.is_some() {
+                format!("{name} is not in the results. Run the simulation again.")
+            } else {
+                "There are no results yet. Run the simulation first.".into()
+            });
+        }
+    }
+}
+
+fn banner(ui: &mut Ui, busy: bool) {
+    let t = Tokens::get(ui.ctx());
+    egui::Panel::top("sim_stale")
+        .exact_size(28.0)
+        .resizable(false)
+        .frame(
+            egui::Frame::NONE
+                .fill(t.panel)
+                .inner_margin(egui::Margin::symmetric(12, 0)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                let text = if busy {
+                    "Out of date: the new run is not finished yet."
+                } else {
+                    "Out of date: the project changed after this run. Press Run (F5) to update."
+                };
+                ui.colored_label(t.warning, text);
+            });
+        });
+}
+
+fn status(ui: &mut Ui, s: &mut AppState, p: &Project, stale: bool) {
+    let sim = &mut s.sim;
+    let mut items = Vec::new();
+    let mut item = |id: &str, text: String, tone| {
+        items.push(Status {
+            id: id.into(),
+            text,
+            tone,
+        });
+    };
+    if s.work.is_some() && sim.waiting {
+        item("", "Simulating".into(), Tone::Busy);
+    } else if sim.failure {
+        item("", "The last run failed".into(), Tone::Error);
+    } else if stale {
+        item("sim.run", "Out of date, click to run".into(), Tone::Warning);
+    }
+    let notes = sim.log.iter().filter(|e| !e.error).count();
+    if notes > 0 && !sim.failure {
+        let s = if notes == 1 { "" } else { "s" };
+        item("", format!("{notes} note{s} in the log"), Tone::Warning);
+    }
+    if let Some(d) = sim.data.as_ref().filter(|d| d.x.len() > 1) {
+        item("", format!("{} points", d.x.len()), Tone::Plain);
+    }
+    let sheets: Vec<_> = if sim.strip_open {
+        p.sheets.values().map(|q| (q.name.clone(), None)).collect()
+    } else {
+        Vec::new()
+    };
+    let hit = shell::status_bar(ui, &sheets, &mut sim.strip.sheet, &items);
+    if hit.as_deref() == Some("sim.run") {
+        run(s);
+    }
+}
+
+fn message(ui: &Ui, rect: Rect, text: &str, color: Color32) {
+    let font = FontId::proportional(Tokens::BODY);
+    let galley = ui
+        .painter()
+        .layout(text.into(), font, color, (rect.width() - 48.0).min(460.0));
+    let at = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size());
+    ui.painter().galley(at.min, galley, color);
+}
+
+fn centre(ui: &mut Ui, s: &mut AppState, stale: bool) {
+    let t = Tokens::get(ui.ctx());
+    let rect = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(rect, 0.0, t.canvas);
+    let sim = &mut s.sim;
+    let Some(kind) = sim.kind() else {
+        let (text, color) = match sim.log.iter().find(|e| e.error) {
+            Some(e) if sim.failure => (e.text.clone(), t.error),
+            _ if s.work.is_some() => ("Simulating…".into(), t.text_dim),
+            _ => (
+                "No results yet. Choose an analysis on the right and press Run (F5).".into(),
+                t.text_dim,
+            ),
+        };
+        message(ui, rect, &text, color);
+        return;
+    };
+    if kind == Kind::Op {
+        operating_point(ui, sim, stale);
+    } else if sim.panes.is_empty() {
+        let text =
+            "All signals are hidden. Turn one on in the list, or click a wire in the schematic.";
+        message(ui, rect, text, t.text_dim);
+    } else {
+        plots(ui, sim, kind, rect);
+    }
+}
+
+fn plots(ui: &mut Ui, sim: &mut Sim, kind: Kind, rect: Rect) {
+    let (t, eda) = (Tokens::get(ui.ctx()), EdaTokens::get(ui.ctx()));
+    let mut axis = std::mem::take(&mut sim.axis);
+    axis.begin();
+    let n = sim.panes.len();
+    let room = rect.height() - SPLIT * (n - 1) as f32;
+    let need = PLOT_MIN * n as f32;
+    let scroll = room < need;
+    let room = room.max(need);
+    let total: f32 = sim.panes.iter().map(|p| p.weight).sum();
+    let mut events = Vec::new();
+    let mut resize = None;
+    let mut body = |ui: &mut Ui| {
+        let Some(d) = &sim.data else { return };
+        let origin = ui.cursor().min;
+        let width = rect.width();
+        ui.allocate_exact_size(vec2(width, room + SPLIT * (n - 1) as f32), Sense::hover());
+        let mut y = origin.y;
+        for (i, pane) in sim.panes.iter().enumerate() {
+            let height = room * pane.weight / total;
+            let r = Rect::from_min_size(pos2(origin.x, y), vec2(width, height));
+            let mut traces = Vec::new();
+            if let Some((d, old)) = &sim.reference {
+                for q in old.iter().filter(|q| pane.names.contains(&q.name)) {
+                    traces.push(plot::Trace {
+                        name: &q.name,
+                        x: &d.x,
+                        y: q.y(d),
+                        unit: &q.unit,
+                        color: sim.colors.get(&q.base, &eda),
+                        faded: true,
+                    });
+                }
+                // A reference from another kind of analysis has another axis.
+                if Kind::of(d) != kind {
+                    traces.clear();
+                }
+            }
+            let names = pane.names.iter().filter_map(|n| sim.signal(n));
+            traces.extend(names.map(|q| plot::Trace {
+                name: &q.name,
+                x: &d.x,
+                y: q.y(d),
+                unit: &q.unit,
+                color: sim.colors.get(&q.base, &eda),
+                faded: false,
+            }));
+            let look = plot::Plot {
+                traces: &traces,
+                x_unit: kind.unit(),
+                log_x: kind == Kind::Ac,
+                x_labels: i + 1 == n,
+                marker: sim.strip.at.filter(|_| sim.strip_open),
+                selected: sim.selected.as_deref(),
+            };
+            let mut child = ui.new_child(UiBuilder::new().id_salt(("plot", i)).max_rect(r));
+            match plot::show(&mut child, &look, &mut axis) {
+                Some(plot::Event::Close) => events.push((i, None)),
+                Some(plot::Event::Select(k)) => {
+                    events.push((i, traces.get(k).map(|t| t.name.to_string())));
+                }
+                None => {}
+            }
+            y += height;
+            if i + 1 < n {
+                let bar = Rect::from_min_size(pos2(origin.x, y), vec2(width, SPLIT));
+                let h = ui.interact(bar, ui.scope_id().with(("split", i)), Sense::drag());
+                let on = h.hovered() || h.dragged();
+                let stroke = Stroke::new(1.0, if on { t.accent } else { t.border });
+                ui.painter().hline(bar.x_range(), bar.center().y, stroke);
+                if on {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if h.dragged() {
+                    resize = Some((i, h.drag_delta().y));
+                }
+                y += SPLIT;
             }
         }
-        None => {}
+    };
+    if scroll {
+        egui::ScrollArea::vertical()
+            .id_salt("plots")
+            // The wheel belongs to the plots; the bar and a touchpad drag on it scroll.
+            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
+            .show(ui, body);
+    } else {
+        body(ui);
     }
+    sim.axis = axis;
+    if let Some((i, dy)) = resize {
+        let least = PLOT_MIN / room * total;
+        let d = dy / room * total;
+        let (a, b) = (sim.panes[i].weight, sim.panes[i + 1].weight);
+        let d = d.clamp((least - a).min(0.0), (b - least).max(0.0));
+        sim.panes[i].weight = a + d;
+        sim.panes[i + 1].weight = b - d;
+    }
+    for (i, e) in events {
+        match e {
+            Some(name) => sim.selected = Some(name),
+            None => {
+                sim.panes.remove(i);
+                sim.recolor();
+            }
+        }
+    }
+}
+
+/// An operating point has no axis, so its values are a table.
+fn operating_point(ui: &mut Ui, sim: &Sim, stale: bool) {
+    let Some(d) = &sim.data else { return };
+    let t = Tokens::get(ui.ctx());
+    let ink = if stale { t.text_dim } else { t.text };
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.add_space(8.0);
+        for (group, title) in Group::ALL {
+            let rows: Vec<_> = matching(sim, group).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let width = ui.available_width().min(520.0);
+            let line = |ui: &mut Ui, text: &str, value: &str, ink, font: FontId| {
+                let (r, _) = ui.allocate_exact_size(vec2(width, Tokens::ROW), Sense::hover());
+                let p = ui.painter();
+                let left = pos2(r.left() + 20.0, r.center().y);
+                p.text(left, Align2::LEFT_CENTER, text, font, ink);
+                let right = pos2(r.right(), r.center().y);
+                let mono = FontId::monospace(Tokens::BODY);
+                p.text(right, Align2::RIGHT_CENTER, value, mono, ink);
+                let edge = Stroke::new(1.0, t.grid);
+                p.hline(r.left() + 20.0..=r.right(), r.bottom(), edge);
+            };
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let head = cc_look::fonts::semibold(ui.ctx(), Tokens::BODY);
+            line(ui, title, "", t.text, head);
+            for q in rows {
+                let v = q.y(d).first().copied().unwrap_or(f64::NAN);
+                let mono = FontId::monospace(Tokens::BODY);
+                line(ui, &q.name, &si(v, &q.unit), ink, mono);
+            }
+            ui.add_space(12.0);
+        }
+    });
+}
+
+fn matching(sim: &Sim, group: Group) -> impl Iterator<Item = &Signal> {
+    let want = sim.filter.trim().to_lowercase();
+    let found = move |s: &&Signal| s.group == group && s.name.to_lowercase().contains(&want);
+    sim.signals.iter().filter(found)
+}
+
+enum RowEvent {
+    Toggle,
+    NewPlot,
+    Select,
+    Remove,
+}
+/// Color, name and value of a signal; the buttons appear when the row is used.
+fn signal_row(
+    ui: &mut Ui,
+    q: &Signal,
+    value: &str,
+    color: Option<Color32>,
+    selected: bool,
+) -> Option<RowEvent> {
+    let t = Tokens::get(ui.ctx());
+    let size = vec2(ui.available_width(), Tokens::ROW);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let id = ui.scope_id().with(("signal", &q.name));
+    let r = ui.interact(rect, id, Sense::click());
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::ListItem, true, color.is_some(), &q.name)
+    });
+    let inside = ui.rect_contains_pointer(rect);
+    let back = rect.shrink2(vec2(4.0, 0.0));
+    if selected {
+        ui.painter()
+            .rect_filled(back, Tokens::RADIUS, t.accent_soft);
+    } else if inside {
+        ui.painter().rect_filled(back, Tokens::RADIUS, t.hover);
+    }
+    if r.has_focus() {
+        let edge = Stroke::new(1.5, t.accent);
+        ui.painter()
+            .rect_stroke(back, Tokens::RADIUS, edge, egui::StrokeKind::Inside);
+    }
+    let y = rect.center().y;
+    let swatch = Rect::from_center_size(pos2(rect.left() + 18.0, y), vec2(10.0, 10.0));
+    match color {
+        Some(c) => ui.painter().rect_filled(swatch, 2.0, c),
+        None => ui.painter().rect_stroke(
+            swatch,
+            2.0,
+            Stroke::new(1.0, t.control_border),
+            egui::StrokeKind::Inside,
+        ),
+    };
+    let mut event = None;
+    let mut right = rect.right() - 12.0;
+    let mut button = |ui: &mut Ui, icon: &str, tip: &str, what| {
+        let cell = Rect::from_center_size(pos2(right - 7.0, y), vec2(18.0, 20.0));
+        let b = ui
+            .interact(cell, id.with(icon), Sense::click())
+            .on_hover_text(tip);
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+        let ink = if b.hovered() || b.has_focus() {
+            t.text
+        } else {
+            t.text_dim
+        };
+        let at = Rect::from_center_size(cell.center(), vec2(14.0, 14.0));
+        cc_look::icons::paint(ui, at, icon, ink);
+        if b.clicked() {
+            event = Some(what);
+        }
+        right -= 21.0;
+    };
+    if inside || r.has_focus() {
+        if color.is_some() {
+            button(ui, "eye", "Hide", RowEvent::Toggle);
+        } else {
+            button(ui, "eye_off", "Show", RowEvent::Toggle);
+        }
+        button(ui, "plot", "Add to a new plot", RowEvent::NewPlot);
+        if q.group == Group::Calculated && q.name == q.base {
+            button(ui, "delete", "Delete this trace", RowEvent::Remove);
+        }
+    } else {
+        let font = FontId::monospace(Tokens::SMALL);
+        let at = pos2(right, y);
+        let used = ui
+            .painter()
+            .text(at, Align2::RIGHT_CENTER, value, font, t.text_dim);
+        right = used.left() - 6.0;
+    }
+    let left = rect.left() + 30.0;
+    let ink = if color.is_some() { t.text } else { t.text_dim };
+    let font = FontId::monospace(Tokens::BODY);
+    let mut job = egui::text::LayoutJob::simple_singleline(q.name.clone(), font, ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(10.0));
+    let galley = ui.painter().layout_job(job);
+    let cut = galley.elided;
+    let at = pos2(left, y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, ink);
+    let r = if cut { r.on_hover_text(&q.name) } else { r };
+    r.context_menu(|ui| {
+        let show = if color.is_some() { "Hide" } else { "Show" };
+        if ui.button(show).clicked() {
+            event = Some(RowEvent::Toggle);
+            ui.close();
+        }
+        if ui.button("Add to a new plot").clicked() {
+            event = Some(RowEvent::NewPlot);
+            ui.close();
+        }
+    });
+    if event.is_none() && r.clicked() {
+        // A hidden signal has nothing to select yet, so a click shows it.
+        event = Some(if color.is_some() {
+            RowEvent::Select
+        } else {
+            RowEvent::Toggle
+        });
+    }
+    event
 }
 
 fn signals(ui: &mut Ui, sim: &mut Sim) {
-    let names = sim.data.iter().flat_map(|d| d.vectors.keys());
-    let rows: Vec<_> = names
-        .map(|n| tree::Row {
-            id: n.clone(),
-            label: n.clone(),
-            icon: "simulate".into(),
-            depth: 0,
-            open: None,
-            visible: Some(!sim.hidden.contains(n)),
-            selected: sim.selected.as_ref() == Some(n),
-        })
-        .collect();
-    match tree::browser(ui, "Signals", &rows) {
-        Some(tree::Event::Eye(id)) => {
-            if !sim.hidden.remove(&id) {
-                sim.hidden.insert(id);
+    let eda = EdaTokens::get(ui.ctx());
+    let count = sim.signals.len();
+    dock::title(ui, "Signals", (count > 0).then_some(count));
+    if count > 0 {
+        dock::filter(ui, "Filter signals", &mut sim.filter);
+    }
+    let mut event = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if count == 0 {
+                dock::empty(ui, "The signals of a run are listed here.", None);
             }
+            let at = sim.axis.hover.or(sim.axis.cursors[0]);
+            for (group, title) in Group::ALL {
+                let rows: Vec<&Signal> = matching(sim, group).collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                dock::section(ui, title, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for q in rows {
+                        let value = sim.data.as_ref().and_then(|d| match at {
+                            _ if d.x.len() < 2 => q.y(d).first().copied(),
+                            Some(x) => plot::sample(&d.x, q.y(d), x),
+                            None => None,
+                        });
+                        let value = value.map_or(String::new(), |v| si(v, &q.unit));
+                        let on = sim.shown(&q.name);
+                        let color = on.then(|| sim.colors.get(&q.base, &eda));
+                        let selected = on && sim.selected.as_ref() == Some(&q.name);
+                        if let Some(e) = signal_row(ui, q, &value, color, selected) {
+                            event = Some((q.name.clone(), e));
+                        }
+                    }
+                });
+            }
+            if count > 0
+                && Group::ALL
+                    .iter()
+                    .all(|g| matching(sim, g.0).next().is_none())
+            {
+                dock::empty(ui, "No signal matches the filter.", None);
+            }
+            if sim.data.is_some() {
+                dock::section(ui, "Add a calculated trace", |ui| {
+                    let hint = "v(out)-v(in)";
+                    if expression_field(ui, hint, &mut sim.draft) {
+                        event = Some((String::new(), RowEvent::NewPlot));
+                    }
+                    if let Some(p) = &sim.problem {
+                        dock::note(ui, Tone::Error, p);
+                    }
+                    for (text, why) in &sim.failed {
+                        dock::note(ui, Tone::Warning, &format!("{text}: {why}"));
+                    }
+                });
+            }
+            messages(ui, sim);
+        });
+    match event {
+        Some((name, RowEvent::NewPlot)) if name.is_empty() => sim.add_expression(),
+        Some((name, RowEvent::Toggle)) => sim.toggle(&name),
+        Some((name, RowEvent::NewPlot)) => sim.new_plot(&name),
+        Some((name, RowEvent::Select)) => sim.selected = Some(name),
+        Some((name, RowEvent::Remove)) => sim.remove_expression(&name),
+        None => {}
+    }
+}
+/// `true` when Enter was pressed in it.
+fn expression_field(ui: &mut Ui, hint: &str, text: &mut String) -> bool {
+    let r = ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(f32::INFINITY),
+    );
+    let r = r.on_hover_text(
+        "Functions: db abs ph re im sqrt exp ln log10. Press Enter to add, for example db(v(out)/v(in)).",
+    );
+    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !text.trim().is_empty()
+}
+
+fn messages(ui: &mut Ui, sim: &Sim) {
+    if sim.log.is_empty() && sim.raw.trim().is_empty() {
+        return;
+    }
+    dock::section(ui, "Simulation log", |ui| {
+        for e in &sim.log {
+            let tone = if e.error { Tone::Error } else { Tone::Warning };
+            dock::note(ui, tone, &e.text);
         }
-        Some(tree::Event::Select(id)) => sim.selected = Some(id),
-        _ => {}
-    }
+        if sim.failure && !sim.raw.trim().is_empty() {
+            egui::CollapsingHeader::new("ngspice output")
+                .default_open(sim.log.is_empty())
+                .show(ui, |ui| {
+                    let text = egui::RichText::new(&sim.raw)
+                        .monospace()
+                        .size(Tokens::SMALL);
+                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                });
+        }
+    });
 }
 
-fn waves(ui: &mut Ui, sim: &mut Sim, stale: bool) {
-    let t = Tokens::get(ui.ctx());
-    if stale {
-        ui.colored_label(
-            t.warning,
-            "These results are out of date: the project changed. Run the simulation again.",
-        );
-    }
-    let Some(d) = &sim.data else {
-        ui.colored_label(
-            t.text_dim,
-            "No results yet. Click Run to start the simulation.",
-        );
-        return;
+/// `true` when Run was clicked. Every value applies as soon as it is entered.
+fn settings(ui: &mut Ui, f: &mut Form, p: &Project) {
+    dock::title(ui, "Analysis", None);
+    let pad = egui::Margin {
+        left: Tokens::PAD as i8,
+        right: Tokens::PAD as i8,
+        top: 0,
+        bottom: 12,
     };
-    // An operating point has no axis, so its values become a list.
-    if d.x.len() < 2 {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (name, v) in d.vectors.iter().filter(|v| !sim.hidden.contains(v.0)) {
-                let unit = if name.starts_with('i') { "A" } else { "V" };
-                let v = v.first().map_or("-".into(), |v| format!("{v:.6} {unit}"));
-                forms::info_row(ui, name, &v);
-            }
-        });
-        return;
-    }
-    let axis = d.axis.to_lowercase();
-    let ac = !d.phase.is_empty() || axis.contains("freq");
-    let unit = match () {
-        _ if ac => "Hz",
-        _ if axis.contains("time") => "s",
-        _ => "",
-    };
-    // Voltage, current and phase get separate plots so units do not mix. Empty slices keep each color fixed.
-    let pick =
-        |from: &'_ BTreeMap<String, Vec<f64>>, keep: &dyn Fn(&str) -> bool| -> Vec<Vec<f64>> {
-            let get = |n: &String| from.get(n).cloned().unwrap_or_default();
-            let shown = |n: &String| !sim.hidden.contains(n) && keep(n);
-            d.vectors
-                .keys()
-                .map(|n| if shown(n) { get(n) } else { Vec::new() })
-                .collect()
-        };
-    let plots: Vec<_> = [
-        ("Voltage (V)", pick(&d.vectors, &|n| !n.starts_with('i'))),
-        ("Current (A)", pick(&d.vectors, &|n| n.starts_with('i'))),
-        ("Phase (°)", pick(&d.phase, &|_| true)),
-    ]
-    .into_iter()
-    .filter(|p| p.1.iter().any(|y| !y.is_empty()))
-    .collect();
-    if plots.is_empty() {
-        ui.colored_label(t.text_dim, "All signals are hidden.");
-    }
-    let height = ui.available_height() / plots.len().max(1) as f32;
-    for (title, ys) in &plots {
-        ui.allocate_ui(egui::vec2(ui.available_width(), height - 4.0), |ui| {
-            ui.colored_label(t.text_dim, *title);
-            let series: Vec<_> = d
-                .vectors
-                .keys()
-                .zip(ys)
-                .map(|(n, y)| {
-                    (
-                        n.as_str(),
-                        if y.is_empty() { &[][..] } else { &d.x[..] },
-                        &y[..],
-                    )
-                })
-                .collect();
-            cc_canvas::plot::lines(ui, &series, unit, ac, &mut sim.cursor);
-        });
-    }
-}
-
-fn settings(ui: &mut Ui, f: &mut Form) -> Option<Action> {
-    forms::tool_panel(ui, "simulate", "Analysis", |ui| {
+    egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
         forms::choice_row(ui, "Type", &KINDS.map(|k| k.1), &mut f.kind);
         let (labels, values): (&[&str], &mut [String]) = match f.kind {
             0 => (&[], &mut []),
             1 => (&["Step (s)", "Stop (s)", "Start (s)"], &mut f.tran),
-            2 => (&["Points/dec", "From (Hz)", "To (Hz)"], &mut f.ac),
-            _ => (&["Source", "From", "To", "Step"], &mut f.dc),
+            2 => (&["Points/decade", "From (Hz)", "To (Hz)"], &mut f.ac),
+            _ => {
+                let mut sources: Vec<&str> = p
+                    .sheets
+                    .values()
+                    .flat_map(|s| s.symbols.values())
+                    .filter(|y| {
+                        let model = p.parts.get(&y.part).and_then(|q| q.spice.as_ref());
+                        model.is_some_and(|m| matches!(m.element, 'V' | 'I' | 'v' | 'i'))
+                    })
+                    .map(|y| y.designator.as_str())
+                    .collect();
+                sources.sort_unstable();
+                if sources.is_empty() {
+                    dock::note(ui, Tone::Warning, "The schematic has no source to sweep.");
+                } else {
+                    let at = sources.iter().position(|s| *s == f.dc[0].as_str());
+                    let mut i = at.unwrap_or_default();
+                    forms::choice_row(ui, "Source", &sources, &mut i);
+                    f.dc[0] = sources[i].into();
+                }
+                (&["From", "To", "Step"], &mut f.dc[1..])
+            }
         };
         for (label, value) in labels.iter().zip(values) {
             forms::text_row(ui, label, value);
         }
-    })
+        let problem = f.analysis().err();
+        if let Some(e) = &problem {
+            dock::note(ui, Tone::Error, e);
+        }
+    });
+}
+
+/// A label and a number in the monospace face, with a tooltip that explains the label.
+fn value_row(ui: &mut Ui, label: &str, value: &str, tip: &str) {
+    let t = Tokens::get(ui.ctx());
+    let size = vec2(ui.available_width(), 20.0);
+    let (r, resp) = ui.allocate_exact_size(size, Sense::hover());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{label}: {value}"))
+    });
+    let p = ui.painter();
+    let font = FontId::proportional(Tokens::BODY);
+    p.text(
+        r.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        t.text_dim,
+    );
+    let mono = FontId::monospace(Tokens::BODY);
+    p.text(r.right_center(), Align2::RIGHT_CENTER, value, mono, t.text);
+    if !tip.is_empty() {
+        resp.on_hover_text(tip);
+    }
+}
+
+fn cursors(ui: &mut Ui, sim: &mut Sim) {
+    let Some(kind) = sim.kind().filter(|k| *k != Kind::Op) else {
+        return;
+    };
+    let mut clear = false;
+    dock::section(ui, "Cursors", |ui| {
+        let [a, b] = sim.axis.cursors;
+        if a.is_none() && b.is_none() {
+            let t = Tokens::get(ui.ctx());
+            let text = "Click a plot to set cursor A, Shift+click to set cursor B.";
+            ui.add(egui::Label::new(egui::RichText::new(text).color(t.text_dim)).wrap());
+            return;
+        }
+        let x = kind.unit();
+        let q = sim.selected.as_ref().and_then(|n| sim.signal(n));
+        let y = |c: Option<f64>| {
+            let (q, d) = (q?, sim.data.as_ref()?);
+            plot::sample(&d.x, q.y(d), c?).filter(|v| v.is_finite())
+        };
+        let unit = q.map_or("", |q| q.unit.as_str());
+        for (name, c) in [("A", a), ("B", b)] {
+            if let Some(c) = c {
+                value_row(ui, &format!("{name} position"), &si(c, x), "");
+            }
+        }
+        if let (Some(a), Some(b)) = (a, b) {
+            value_row(ui, "Difference (dx)", &si(b - a, x), "");
+            if kind == Kind::Time && a != b {
+                value_row(ui, "1/dx", &si(1.0 / (b - a).abs(), "Hz"), "");
+            }
+        }
+        if let Some(q) = q {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(&q.name).monospace());
+        }
+        for (name, c) in [("A", a), ("B", b)] {
+            if let Some(v) = y(c) {
+                let label = if kind == Kind::Ac && unit == "dB" {
+                    format!("Gain at {name}")
+                } else {
+                    format!("Value at {name}")
+                };
+                value_row(ui, &label, &si(v, unit), "");
+            }
+        }
+        if let (Some(a), Some(b), Some(ya), Some(yb)) = (a, b, y(a), y(b)) {
+            value_row(ui, "Difference (dy)", &si(yb - ya, unit), "");
+            if a != b {
+                let slope = (yb - ya) / (b - a);
+                let per = if x.is_empty() { "" } else { "/" };
+                value_row(ui, "Slope", &si(slope, &format!("{unit}{per}{x}")), "dy/dx");
+            }
+        }
+        ui.add_space(4.0);
+        clear = forms::push_button(ui, "Clear cursors", false);
+    });
+    if clear {
+        sim.axis.cursors = [None; 2];
+    }
+}
+
+fn measure(sim: &Sim, name: &str, range: (f64, f64)) -> Measured {
+    let mut rows = Vec::new();
+    let mut row = |label, value: Option<f64>, unit: &str, tip| {
+        rows.extend(value.map(|v| (label, si(v, unit), tip)));
+    };
+    if let (Some(d), Some(q)) = (&sim.data, sim.signal(name)) {
+        let (kind, y, unit) = (Kind::of(d), q.y(d), q.unit.as_str());
+        if kind == Kind::Ac && unit == "dB" {
+            let phase = sim.signal(&data::phase_name(&q.base));
+            let phase = phase.map_or(&[][..], |p| p.y(d));
+            if let Some(r) = measure::response(&d.x, y, phase, range) {
+                row("Highest gain", Some(r.peak), "dB", "");
+                row("Peak at", Some(r.peak_at), "Hz", "");
+                let tip = "3 dB below the highest gain in the visible range";
+                row("-3 dB, lower", r.low, "Hz", tip);
+                row("-3 dB, upper", r.high, "Hz", tip);
+                let tip = "180° plus the phase where the gain falls to 0 dB. It has a meaning only if this trace is a loop gain.";
+                row("Phase margin", r.margin.map(|m| m.0), "°", tip);
+                row("Unity gain at", r.margin.map(|m| m.1), "Hz", tip);
+            }
+        } else if let Some(m) = measure::time(&d.x, y, range) {
+            row("Minimum", Some(m.min), unit, "");
+            row("Maximum", Some(m.max), unit, "");
+            row("Peak to peak", Some(m.max - m.min), unit, "");
+            if kind != Kind::Ac {
+                row("Mean", Some(m.mean), unit, "Weighted by time");
+                row("RMS", Some(m.rms), unit, "Weighted by time");
+            }
+            if kind == Kind::Time {
+                row("Frequency", m.period.map(|p| 1.0 / p), "Hz", "");
+                row("Period", m.period, "s", "");
+                row(
+                    "Rise time",
+                    m.rise,
+                    "s",
+                    "10 % to 90 % of the first rising edge",
+                );
+                row(
+                    "Fall time",
+                    m.fall,
+                    "s",
+                    "90 % to 10 % of the first falling edge",
+                );
+                let tip = "Above the level the signal settles at, in percent of the step";
+                row("Overshoot", m.overshoot, "%", tip);
+            }
+        }
+    }
+    Measured {
+        key: (name.into(), range, sim.runs),
+        rows,
+    }
+}
+fn measurements(ui: &mut Ui, sim: &mut Sim) {
+    let (Some(name), Some(range)) = (sim.selected.clone(), sim.range()) else {
+        return;
+    };
+    if sim.kind() == Some(Kind::Op) {
+        return;
+    }
+    let key = (name, range, sim.runs);
+    if sim.measured.as_ref().is_none_or(|m| m.key != key) {
+        sim.measured = Some(measure(sim, &key.0, range));
+    }
+    dock::section(ui, "Measurements", |ui| {
+        let part = if sim.axis.view.is_some() {
+            "visible range"
+        } else {
+            "whole run"
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&key.0).monospace());
+            let t = Tokens::get(ui.ctx());
+            ui.colored_label(t.text_dim, part);
+        });
+        for (label, value, tip) in sim.measured.iter().flat_map(|m| &m.rows) {
+            value_row(ui, label, value, tip);
+        }
+    });
+}
+
+fn export(ui: &mut Ui, s: &mut AppState, project: &str) {
+    if s.sim.kind().is_none() {
+        return;
+    }
+    let mut go = false;
+    dock::section(ui, "Export visible data", |ui| {
+        let file = s.sim.csv.get_or_insert_with(|| {
+            let name: String = project
+                .chars()
+                .map(|c| if "/\\:".contains(c) { '-' } else { c })
+                .collect();
+            format!("~/Documents/CircuitCraft/{name}/simulation.csv")
+        });
+        if forms::text_row(ui, "CSV file", file) {
+            s.sim.confirm = None;
+        }
+        let again = s.sim.confirm.is_some();
+        ui.add_space(4.0);
+        go = forms::push_button(ui, if again { "Overwrite" } else { "Export" }, false);
+    });
+    if go {
+        s.notice = Some(write_csv(&mut s.sim).unwrap_or_else(|e| format!("Nothing exported: {e}")));
+    }
+}
+/// Writes the shown signals; an existing file is replaced only by a second click.
+fn write_csv(sim: &mut Sim) -> Result<String, String> {
+    let text = sim.csv.clone().unwrap_or_default();
+    let text = text.trim();
+    let path = match text.strip_prefix("~/") {
+        Some(rest) => std::env::home_dir().ok_or("No home folder")?.join(rest),
+        None => PathBuf::from(text),
+    };
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err("give the full path of the file, such as ~/Documents/run.csv".into());
+    }
+    if path.exists() && sim.confirm.as_ref() != Some(&path) {
+        let e = format!(
+            "{} exists already. Click Overwrite to replace it.",
+            path.display()
+        );
+        sim.confirm = Some(path);
+        return Err(e);
+    }
+    let d = sim.data.as_ref().ok_or("there are no results")?;
+    let op = Kind::of(d) == Kind::Op;
+    let mut shown: Vec<&Signal> = Vec::new();
+    for q in sim.signals.iter().filter(|q| op || sim.shown(&q.name)) {
+        shown.push(q);
+    }
+    if shown.is_empty() {
+        return Err("no signal is shown".into());
+    }
+    let range = sim.range().ok_or("there are no results")?;
+    let body = data::csv(d, &shown, range);
+    let write = || {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, &body)
+    };
+    write().map_err(|e: std::io::Error| e.to_string())?;
+    sim.confirm = None;
+    Ok(format!(
+        "Exported {} rows: {}",
+        body.lines().count().saturating_sub(1),
+        path.display()
+    ))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn simulate_numbers_and_form() {
-        assert_eq!(number("1meg"), Some(1e6));
-        assert_eq!(number("5m"), Some(0.005));
-        assert_eq!(number("abc"), None);
-        assert!((0..4).all(|kind| {
-            Form {
-                kind,
-                ..Default::default()
-            }
-            .analysis()
-            .is_ok()
-        }));
-        let bad = Form {
-            tran: ["0", "1", "0"].map(Into::into),
-            ..Default::default()
-        };
-        assert!(bad.analysis().is_err());
-    }
-    #[test]
-    fn simulate_show_draws_every_state() {
-        let project = cc_model::samples::divider();
-        let mut s = AppState::new(cc_engine::Session::new(project));
-        let ctx = egui::Context::default();
-        let results = [
-            serde_json::json!(null),
-            serde_json::json!({"axis": "", "x": [], "vectors": {"v(a)": [1.0]}, "phase": {}}),
-            serde_json::json!({"axis": "time", "x": [0.0, 1.0], "vectors": {"v(a)": [0.0, 5.0], "i(r1)": [0.0, null]}, "phase": {}}),
-            serde_json::json!({"axis": "frequency", "x": [1.0, 1000.0], "vectors": {"v(a)": [1.0, 0.1]}, "phase": {"v(a)": [0.0, -90.0]}}),
-        ];
-        for r in results {
-            s.sim.data = r.is_object().then(|| parse(&r));
-            s.sim.revision = 99;
-            s.sim.cursor = Some(1.0);
-            let mut out = ctx.run_ui(Default::default(), |ui| show(ui, &mut s));
-            out.textures_delta.clear();
-            assert!(!out.shapes.is_empty());
-        }
-    }
-    /// Never silent, even without ngspice: either a result or a notice.
-    #[test]
-    fn simulate_run_gives_data_or_notice() {
-        let project = cc_model::samples::divider();
-        let mut s = AppState::new(cc_engine::Session::new(project));
-        assert!(action(&mut s, "sim.run"));
-        while s.work.is_some() {
-            s.poll_work();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        println!(
-            "{:?} {:?}",
-            s.notice,
-            s.sim.data.as_ref().map(|d| (d.x.len(), d.vectors.keys()))
-        );
-        assert!(s.sim.data.is_some() != s.notice.is_some());
-        assert!(!action(&mut s, "edit.undo"));
-    }
-}
+mod tests;

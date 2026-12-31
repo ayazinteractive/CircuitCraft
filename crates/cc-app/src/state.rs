@@ -21,6 +21,15 @@ pub struct Work {
     done: Done,
     rx: Receiver<(Session, Outcome)>,
 }
+/// In the order of the top bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Workspace {
+    Schematic,
+    Pcb,
+    Simulate,
+    View3d,
+    Library,
+}
 /// State shared by all workspaces. The project changes only through engine commands.
 pub struct AppState {
     pub session: Session,
@@ -30,8 +39,14 @@ pub struct AppState {
     pub chat: crate::chat::Chat,
     pub board3d: cc_canvas::board3d::State,
     pub library: crate::library::Library,
+    pub parts: crate::parts_panel::PartsPanel,
     pub prefs: crate::prefs::Prefs,
     pub notice: Option<String>,
+    /// A button for the notice: its label and the command it runs.
+    pub action: Option<(&'static str, &'static str)>,
+    /// Set by a workspace to open another one; the shell switches after drawing and clears it.
+    pub go: Option<Workspace>,
+    pub libraries: Libraries,
     pub work: Option<Work>,
     /// The folder the project is saved in; none if it was never saved.
     pub path: Option<std::path::PathBuf>,
@@ -40,6 +55,79 @@ pub struct AppState {
     turn: Option<(usize, u64)>,
     /// What the user was last warned about losing: the action, the revision and the part drafts.
     warned: Option<(&'static str, u64, Vec<cc_model::Part>)>,
+}
+/// The installed part libraries: which folders are used and the thread that indexes them.
+#[derive(Default)]
+pub struct Libraries {
+    /// The folders found on this computer; `None` until the first look is over.
+    pub detected: Option<cc_library::Folders>,
+    /// Why the last run failed.
+    pub problem: Option<String>,
+    job: Option<(Cancel, Receiver<Indexing>)>,
+}
+enum Indexing {
+    Detected(cc_library::Folders),
+    Done(Result<(), String>),
+}
+impl Libraries {
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+    /// Reads the libraries again on a worker thread; a run that is still going on is stopped.
+    pub fn start(&mut self, own: &cc_library::Folders, wake: impl Fn() + Send + 'static) {
+        if let Some((cancel, _)) = self.job.take() {
+            cancel.cancel();
+        }
+        let (cancel, (tx, rx)) = (Cancel::default(), channel());
+        self.job = Some((cancel.clone(), rx));
+        self.problem = None;
+        let own = own.clone();
+        std::thread::spawn(move || {
+            let mut all = cc_library::Folders::detect();
+            let _ = tx.send(Indexing::Detected(all.clone()));
+            all.symbols.extend(own.symbols);
+            all.footprints.extend(own.footprints);
+            let _ = tx.send(Indexing::Done(cc_library::open_shared(&all, &cancel)));
+            wake();
+        });
+    }
+    /// Called every frame.
+    pub fn poll(&mut self) {
+        while let Some((_, rx)) = &self.job {
+            match rx.try_recv() {
+                Ok(Indexing::Detected(f)) => self.detected = Some(f),
+                Ok(Indexing::Done(r)) => {
+                    self.problem = r.err();
+                    self.job = None;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.problem = Some("Reading the libraries stopped unexpectedly.".into());
+                    self.job = None;
+                }
+            }
+        }
+    }
+}
+/// What kind of library folder is this? Looks at the files in it; an error says what was expected.
+pub fn library_folder(path: &std::path::Path) -> Result<cc_library::Folders, String> {
+    let entries = std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = cc_library::Folders::default();
+    for e in entries.flatten() {
+        let kind = e.path().extension().map(|x| x.to_owned());
+        if kind.as_ref().is_some_and(|x| x == "kicad_sym") && out.symbols.is_empty() {
+            out.symbols.push(path.into());
+        } else if kind.is_some_and(|x| x == "pretty") && out.footprints.is_empty() {
+            out.footprints.push(path.into());
+        }
+    }
+    if out == cc_library::Folders::default() {
+        return Err(format!(
+            "{} has no .kicad_sym files and no .pretty folders.",
+            path.display()
+        ));
+    }
+    Ok(out)
 }
 impl Work {
     pub fn done(&self) -> &Done {
@@ -58,8 +146,12 @@ impl AppState {
             chat: Default::default(),
             board3d: Default::default(),
             library: Default::default(),
+            parts: Default::default(),
             prefs: Default::default(),
             notice: None,
+            action: None,
+            go: None,
+            libraries: Default::default(),
             work: None,
             turn: None,
             warned: None,
@@ -197,6 +289,9 @@ impl AppState {
         match w.done {
             Done::Agent(request) => request.answer(r),
             Done::Route => {
+                if r.as_ref().is_err_and(|e| e.code == "stale") {
+                    self.action = Some(("Run again", "route.auto"));
+                }
                 self.notice = Some(match r {
                     Ok(v) => {
                         let failed = v.first().and_then(|v| v["failed"].as_array());
@@ -210,7 +305,12 @@ impl AppState {
                 Ok(v) => {
                     crate::simulate::finish(self, v.first().unwrap_or(&Value::Null), w.revision)
                 }
-                Err(e) => self.notice = Some(e.message),
+                Err(e) => {
+                    if e.code == "stale" {
+                        self.action = Some(("Run again", "sim.run"));
+                    }
+                    self.notice = Some(e.message);
+                }
             },
         }
     }
@@ -394,6 +494,29 @@ mod tests {
         );
         assert!(!s.replace("project.new", json!({})) && s.dirty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn library_folders_are_recognized_and_read_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("cc-app-lib-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("R.pretty")).unwrap();
+        let found = library_folder(&dir).unwrap();
+        assert_eq!((found.symbols.len(), found.footprints.len()), (0, 1));
+        std::fs::remove_dir(dir.join("R.pretty")).unwrap();
+        assert!(library_folder(&dir).is_err() && library_folder(&dir.join("no")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut l = Libraries::default();
+        let (tx, rx) = channel();
+        l.job = Some((Cancel::default(), rx));
+        l.poll();
+        assert!(l.busy());
+        tx.send(Indexing::Detected(found.clone())).unwrap();
+        tx.send(Indexing::Done(Err("no space".into()))).unwrap();
+        l.poll();
+        assert_eq!(
+            (l.detected, l.problem),
+            (Some(found), Some("no space".into()))
+        );
+        assert!(l.job.is_none());
     }
     #[test]
     fn free_path_stays_inside_and_never_reuses() {
