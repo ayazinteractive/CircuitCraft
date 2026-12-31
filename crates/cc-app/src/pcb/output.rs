@@ -103,7 +103,9 @@ fn kept(reply: &serde_json::Value) -> String {
         .filter_map(|v| std::path::Path::new(v.as_str()?).file_name()?.to_str())
         .collect();
     if names.is_empty() {
-        return String::new();
+        // Gerber files are written whatever the state of the board, so the reply says what is wrong with it.
+        let note = reply["note"].as_str();
+        return note.map_or_else(String::new, |n| format!(". {n}"));
     }
     // The note of the reply says the same with the parameters of the command.
     format!(
@@ -349,6 +351,8 @@ mod tests {
     }
     #[test]
     fn a_kept_file_is_named() {
+        assert_eq!(kept(&json!({"files": []})), "");
+        assert_eq!(kept(&json!({"note": "Not ready: x"})), ". Not ready: x");
         let v = json!({"files": [], "kept": ["/a/b.kicad_pro"], "note": "x"});
         assert!(kept(&v).contains("elsewhere: b.kicad_pro."), "{}", kept(&v));
         assert_eq!(kept(&json!({"files": []})), "");

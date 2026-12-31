@@ -456,8 +456,11 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
         }
         "export.gerber" | "export.bom" | "export.kicad_pcb" | "export.pdf" | "export.ipc2581"
         | "export.odb" | "export.ipc356" => {
-            s.notice =
-                Some(output::export(s, id).unwrap_or_else(|e| format!("Export failed: {e}")));
+            match output::export(s, id) {
+                Ok(text) if text.contains("not ready") => s.warn(text),
+                Ok(text) => s.notice = Some(text),
+                Err(e) => s.fail(format!("Export failed: {e}")),
+            }
         }
         _ => return false,
     }
