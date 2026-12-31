@@ -131,7 +131,7 @@ fn field(ui: &mut Ui, id: egui::Id, look: &Look, draft: &mut String, left: i8) -
     let (width, edge) = match (look.bad, focus) {
         (true, _) => (1.5, tk.error),
         (_, true) => (1.5, tk.accent),
-        _ => (1.0, tk.control_border),
+        _ => (1.0, tk.field_border),
     };
     let font = if look.mono {
         fonts::mono()
@@ -341,7 +341,7 @@ pub fn choice_row(ui: &mut Ui, label: &str, options: &[&str], index: &mut usize)
         } else {
             tk.control_fill
         };
-        let edge = Stroke::new(1.0, tk.control_border);
+        let edge = Stroke::new(1.0, tk.field_border);
         ui.painter()
             .rect(rect, Tokens::RADIUS, fill, edge, StrokeKind::Inside);
         focus_ring(ui, rect, &r);
@@ -406,7 +406,7 @@ pub fn segmented_row(ui: &mut Ui, label: &str, options: &[&str], index: &mut usi
         let before = *index;
         let size = vec2(ui.available_width(), Tokens::CONTROL);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let edge = Stroke::new(1.0, tk.control_border);
+        let edge = Stroke::new(1.0, tk.field_border);
         ui.painter().rect(
             rect,
             Tokens::RADIUS,

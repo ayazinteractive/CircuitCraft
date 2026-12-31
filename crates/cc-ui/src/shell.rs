@@ -174,7 +174,7 @@ fn status_tab(ui: &mut Ui, name: &str, color: Option<Color32>, selected: bool) -
     let y = rect.center().y;
     if let Some(color) = color {
         let at = Rect::from_center_size(pos2(rect.left() + 15.0, y), Vec2::splat(9.0));
-        let edge = Stroke::new(1.0, tk.control_border);
+        let edge = Stroke::new(1.0, tk.field_border);
         p.rect(at, 2.0, color, edge, StrokeKind::Outside);
     }
     let ink = if selected { tk.text } else { tk.text_dim };

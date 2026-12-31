@@ -118,7 +118,7 @@ fn compose(ui: &mut Ui, tk: &Tokens, draft: &mut String, busy: bool) -> Option<E
     let mut send = false;
     Frame::NONE
         .fill(tk.control_fill)
-        .stroke(Stroke::new(1.0, tk.control_border))
+        .stroke(Stroke::new(1.0, tk.field_border))
         .corner_radius(Tokens::RADIUS)
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {

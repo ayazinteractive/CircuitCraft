@@ -16,6 +16,8 @@ pub struct Tokens {
     pub border: Color32,
     /// The edge of a field or checkbox, strong enough to find it by.
     pub control_border: Color32,
+    /// The quiet edge of a text field or dropdown at rest; its fill and label already set it apart.
+    pub field_border: Color32,
     pub text: Color32,
     pub text_dim: Color32,
     /// Text and icons of something that cannot be used now.
@@ -71,6 +73,7 @@ impl Tokens {
             pressed: h(0x373a40),
             border: h(0x33353b),
             control_border: h(0x70747d),
+            field_border: h(0x3d4047),
             text: h(0xe6e7ea),
             text_dim: h(0xa1a5ae),
             disabled: h(0x63676f),
@@ -99,6 +102,7 @@ impl Tokens {
             pressed: h(0xdfe2e6),
             border: h(0xdcdfe4),
             control_border: h(0x868b95),
+            field_border: h(0xd9dce1),
             text: h(0x1e2126),
             text_dim: h(0x5c626d),
             disabled: h(0x9a9fa9),
@@ -106,7 +110,7 @@ impl Tokens {
             accent_fill: h(0x1f66d8),
             accent_soft: h(0xe2ecfc),
             on_accent: h(0xffffff),
-            control_fill: h(0xffffff),
+            control_fill: h(0xf1f2f5),
             warning: h(0x8f5700),
             error: h(0xb3322b),
             success: h(0x23703a),
