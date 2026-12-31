@@ -1,7 +1,9 @@
+use crate::keep::{Claim, Claims, content, real};
 use cc_engine::{Access, CommandError, Effect, Session};
 use cc_model::{Cancel, Project};
 use cc_ui::shell::Tone;
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -20,7 +22,10 @@ pub struct Work {
     base: Arc<Project>,
     revision: u64,
     done: Done,
-    rx: Receiver<(Session, Outcome)>,
+    /// The project folders that the commands open or write.
+    claims: Vec<Claim>,
+    /// The session, the result and how many of the commands took effect.
+    rx: Receiver<(Session, Outcome, usize)>,
 }
 /// In the order of the top bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +65,12 @@ pub struct AppState {
     /// The folder the project is saved in; none if it was never saved.
     pub path: Option<std::path::PathBuf>,
     pub saved_revision: u64,
-    /// Counts the saves into `path`, whoever asked for them.
-    pub saves: u32,
+    /// What was saved and where, whoever asked for it; `Keep::watch` takes it.
+    pub saved: Vec<(Arc<Project>, PathBuf)>,
+    /// Which project folders are open in other windows.
+    pub claims: Claims,
+    /// The files in `path` as this program last read or wrote them; `None` if that is not known.
+    files: Option<u64>,
     /// The assistant's changes since the last prompt: undo depth before them, revision after them.
     turn: Option<(usize, u64)>,
     /// What the user was last warned about losing: the action, the revision and the part drafts.
@@ -145,6 +154,29 @@ impl Work {
         &self.done
     }
 }
+fn fault(code: &str, message: impl Into<String>) -> CommandError {
+    CommandError {
+        code: code.into(),
+        message: message.into(),
+        field: None,
+    }
+}
+fn in_use(path: &Path) -> String {
+    format!(
+        "{} is open in another CircuitCraft window. Close it there first.",
+        path.display()
+    )
+}
+/// Does this command put another project in the place of this one?
+fn replaces(id: &str) -> bool {
+    [
+        "project.new",
+        "project.sample",
+        "project.open",
+        "project.import_kicad",
+    ]
+    .contains(&id)
+}
 /// The open pins of an autorouting with their reasons, then what else it had to say.
 fn why_open(v: &Value) -> Vec<String> {
     let pins = v["open"].as_array().into_iter().flatten().map(|o| {
@@ -178,7 +210,9 @@ impl AppState {
             prefs: Default::default(),
             notice: None,
             tone: None,
-            saves: 0,
+            saved: Vec::new(),
+            claims: Default::default(),
+            files: None,
             action: None,
             go: None,
             libraries: Default::default(),
@@ -257,23 +291,36 @@ impl AppState {
             self.warn("Another job is running. Wait for it to finish or cancel it.");
             return;
         }
-        if !matches!(done, Done::Agent(_)) {
-            self.squash_turn();
-        }
+        let (done, claims) = match done {
+            Done::Agent(request) => match self.reserve(&cmds) {
+                Ok(claims) => (Done::Agent(request), claims),
+                Err(e) => return request.answer(Err(e)),
+            },
+            done => {
+                self.squash_turn();
+                (done, Vec::new())
+            }
+        };
         let cancel = Cancel::default();
         access.cancel = cancel.clone();
         let mut copy = self.session.clone();
         let (tx, rx) = channel();
         let list = cmds.clone();
         std::thread::spawn(move || {
+            let mut count = 0;
             let r = if batch {
-                copy.batch_with(&list, &access)
+                let r = copy.batch_with(&list, &access);
+                count = r.as_ref().map_or(0, Vec::len);
+                r
             } else {
-                list.iter()
-                    .map(|(id, p)| copy.execute_with(id, p, &access))
-                    .collect()
+                let one = |(id, p): &(String, Value)| {
+                    let r = copy.execute_with(id, p, &access);
+                    count += usize::from(r.is_ok());
+                    r
+                };
+                list.iter().map(one).collect()
             };
-            let _ = tx.send((copy, r));
+            let _ = tx.send((copy, r, count));
         });
         self.work = Some(Work {
             label: label.into(),
@@ -282,8 +329,64 @@ impl AppState {
             base: self.session.project().clone(),
             revision: self.session.revision(),
             done,
+            claims,
             rx,
         });
+    }
+    /// For the assistant, what the user is asked before the project is replaced or saved elsewhere: an error if work
+    /// would be lost, else the claims on the folders.
+    fn reserve(&self, cmds: &[(String, Value)]) -> Result<Vec<Claim>, CommandError> {
+        let (mut dirty, mut claims) = (self.dirty(), Vec::<Claim>::new());
+        for (id, p) in cmds {
+            let save = id == "project.save";
+            if !save && !replaces(id) {
+                dirty |= !matches!(cc_engine::effect(id, p), Some(Effect::Read | Effect::File));
+                continue;
+            }
+            if dirty && !save {
+                return Err(fault(
+                    "unsaved",
+                    "The open project has unsaved changes, which would be lost. Save it first with project.save, or \
+                     ask the user what to do with them.",
+                ));
+            }
+            dirty = id == "project.import_kicad";
+            let Some(path) = p["path"].as_str().map(Path::new).filter(|_| !dirty) else {
+                continue;
+            };
+            if save && self.is_own(path) && self.changed_on_disk() {
+                return Err(fault(
+                    "changed",
+                    "Another program changed the files of this project after they were opened. Ask the user to save the \
+                     project or to go back to the files.",
+                ));
+            }
+            if !claims.iter().any(|c| c.is_for(&self.claims, path)) {
+                let claim = self.claims.get(path);
+                claims.push(claim.ok_or_else(|| fault("in_use", in_use(path)))?);
+            }
+        }
+        Ok(claims)
+    }
+    fn is_own(&self, path: &Path) -> bool {
+        self.path.as_ref().is_some_and(|p| real(p) == real(path))
+    }
+    /// Did another program write into the project's folder since it was opened or saved here?
+    pub fn changed_on_disk(&self) -> bool {
+        let now = self.files.and(self.path.as_deref()).and_then(content);
+        now.is_some() && now != self.files
+    }
+    /// Takes the folder in `path` as the project's own. `false` if another program has it: then this project has no
+    /// folder and is not saved.
+    pub fn settle(&mut self) -> bool {
+        let got = self.path.as_ref().map(|p| self.claims.get(p));
+        self.files = self.path.as_deref().and_then(content);
+        let lost = matches!(got, Some(None));
+        self.claims.held = got.flatten();
+        if lost {
+            (self.path, self.files, self.saved_revision) = (None, None, u64::MAX);
+        }
+        !lost
     }
     /// Applies a finished job. If the project changed meanwhile, the job's changes are discarded.
     pub fn poll_work(&mut self) {
@@ -294,16 +397,17 @@ impl AppState {
             Ok(r) => Some(r),
         };
         let Some(w) = self.work.take() else { return };
-        let fault = |code: &str, message: &str| CommandError {
-            code: code.into(),
-            message: message.into(),
-            field: None,
-        };
+        // The user went on working, or opened another project.
+        let moved = !Arc::ptr_eq(&w.base, self.session.project());
+        let mut stale = false;
         let r = match got {
             None => Err(fault("failed", "The job stopped unexpectedly. Try again.")),
-            Some((session, r)) => {
-                let changed = !Arc::ptr_eq(session.project(), &w.base);
-                if changed && !Arc::ptr_eq(&w.base, self.session.project()) {
+            Some((session, r, count)) => {
+                let did = w.cmds.get(..count).unwrap_or_default();
+                let changed =
+                    !Arc::ptr_eq(session.project(), &w.base) || did.iter().any(|c| replaces(&c.0));
+                stale = changed && moved;
+                if stale {
                     Err(fault(
                         "stale",
                         "The project changed during the job, so the result was discarded. Run it again.",
@@ -321,13 +425,27 @@ impl AppState {
                         }
                         self.session = session;
                     }
-                    if r.is_ok() {
-                        self.track_files(&w.cmds);
+                    if !moved && !self.track_files(did, w.claims) {
+                        self.warn(
+                            "The project's folder is open in another CircuitCraft window. Save this one elsewhere.",
+                        );
                     }
                     r
                 }
             }
         };
+        // Files stay written when the rest of the job does not count.
+        let unsure = stale || if r.is_ok() { moved } else { w.cmds.len() > 1 };
+        let saves = |(id, p): &(String, Value)| {
+            id == "project.save" && p["path"].as_str().is_some_and(|p| self.is_own(p.as_ref()))
+        };
+        if unsure && w.cmds.iter().any(saves) {
+            self.saved_revision = u64::MAX;
+            self.files = self.path.as_deref().and_then(content);
+            self.warn(
+                "The files may have another state of the project than the one here. Save it again.",
+            );
+        }
         match w.done {
             Done::Agent(request) => request.answer(r),
             Done::Route => {
@@ -376,32 +494,59 @@ impl AppState {
             },
         }
     }
+    /// The program ends: stops the running job, so that nothing of it stays behind.
+    pub fn stop_work(&mut self) {
+        for _ in 0..100 {
+            self.poll_work();
+            let Some(w) = &self.work else { return };
+            w.cancel.cancel();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     /// Updates the path and the "saved" state after commands that open, save or replace the project.
-    fn track_files(&mut self, cmds: &[(String, Value)]) {
+    /// `false` if its folder went to another program.
+    fn track_files(&mut self, cmds: &[(String, Value)], claims: Vec<Claim>) -> bool {
+        let (mut saved, mut moved) = (false, false);
         for (id, p) in cmds {
-            match id.as_str() {
-                "project.new" | "project.sample" => self.path = None,
-                "project.open" | "project.save" => {
-                    self.path = p["path"].as_str().map(Into::into);
-                    if let Some(path) = &self.path {
-                        self.prefs.remember(path);
-                    }
-                    self.saves += u32::from(id == "project.save");
+            if id != "project.save" && !replaces(id) {
+                if !matches!(cc_engine::effect(id, p), Some(Effect::Read | Effect::File)) {
+                    // Edited since then: it differs from the copy on disk.
+                    self.saved_revision = u64::MAX;
                 }
-                _ => {
-                    if !matches!(cc_engine::effect(id, p), Some(Effect::Read | Effect::File)) {
-                        // Edited since then: it differs from the copy on disk.
-                        self.saved_revision = u64::MAX;
-                    }
-                    continue;
-                }
+                continue;
+            }
+            (saved, moved) = (id == "project.save", true);
+            // An import is not saved as a project of ours yet.
+            let import = id == "project.import_kicad";
+            self.path = p["path"].as_str().filter(|_| !import).map(Into::into);
+            if let Some(path) = &self.path {
+                self.prefs.remember(path);
             }
             // Undo must not bring another project back: the next save would write it into this one's folder.
-            if id != "project.save" {
+            if !saved {
                 self.session.forget_history();
+                self.sim = Default::default();
             }
-            self.saved_revision = self.session.revision();
+            self.saved_revision = if import {
+                u64::MAX
+            } else {
+                self.session.revision()
+            };
         }
+        if !moved {
+            return true;
+        }
+        if let Some(path) = self.path.clone() {
+            if saved {
+                self.chat.saved = Some(path.clone());
+            }
+            let claim = claims.into_iter().find(|c| c.is_for(&self.claims, &path));
+            self.claims.held = claim.or(self.claims.held.take());
+            if saved && !self.dirty() {
+                self.saved.push((self.session.project().clone(), path));
+            }
+        }
+        self.settle()
     }
     pub fn dirty(&self) -> bool {
         self.session.revision() != self.saved_revision
@@ -423,7 +568,7 @@ impl AppState {
         };
         // The dialog has asked before replacing a project.
         let replace = path.join("project.ccraft").exists();
-        if replace && Some(&path) == self.path.as_ref() {
+        if replace && self.is_own(&path) {
             return self.save();
         }
         self.save_to(path, replace);
@@ -433,9 +578,13 @@ impl AppState {
         let Some(path) = self.pick(crate::pick::Pick::SaveAs) else {
             return;
         };
-        if Some(&path) == self.path.as_ref() {
+        if self.is_own(&path) {
             return self.warn("That is the project itself. Choose another name for the copy.");
         }
+        // Held until the copy is written.
+        let Some(_claim) = self.claims.get(&path) else {
+            return self.fail(in_use(&path));
+        };
         // Not in this session: a project without a name would take the one of the copy.
         let mut copy = self.session.clone();
         let q = serde_json::json!({
@@ -469,16 +618,43 @@ impl AppState {
         // Overwriting is allowed only in the project's own folder.
         self.save_to(path, self.path.is_some());
     }
-    fn save_to(&mut self, path: std::path::PathBuf, overwrite: bool) {
-        let params = serde_json::json!({ "path": path.to_string_lossy(), "overwrite": overwrite });
-        if self.run("project.save", params).is_some() {
-            self.saved_revision = self.session.revision();
-            self.notice = Some(format!("Saved: {}", path.display()));
-            self.tone = Some(Tone::Good);
-            self.saves += 1;
-            self.prefs.remember(&path);
-            self.path = Some(path);
+    fn save_to(&mut self, path: PathBuf, overwrite: bool) {
+        let own = self.is_own(&path);
+        let Some(claim) = self.claims.get(&path) else {
+            if own {
+                self.saved_revision = u64::MAX;
+            }
+            return self.fail(in_use(&path));
+        };
+        if own && self.changed_on_disk() && !self.warned("overwrite") {
+            return self.warn(
+                "Not saved: another program changed the files of this project. Saving again replaces them; \"Revert to \
+                 saved\" opens them.",
+            );
         }
+        let gone = own && self.files.is_some() && !path.exists();
+        let params = serde_json::json!({ "path": path.to_string_lossy(), "overwrite": overwrite });
+        if self.run("project.save", params).is_none() {
+            return;
+        }
+        self.saved_revision = self.session.revision();
+        let work = self.session.project().clone();
+        self.saved.push((work, path.clone()));
+        self.prefs.remember(&path);
+        self.claims.held = Some(claim);
+        self.path = Some(path.clone());
+        self.chat.saved = Some(path.clone());
+        if !self.settle() {
+            return self.fail(in_use(&path));
+        }
+        if gone {
+            return self.warn(format!(
+                "Saved: {}. The folder was gone and was made again.",
+                path.display()
+            ));
+        }
+        self.notice = Some(format!("Saved: {}", path.display()));
+        self.tone = Some(Tone::Good);
     }
     /// Are there parts to search? `None` while the libraries are read.
     pub fn has_libraries(&self) -> Option<bool> {
@@ -497,6 +673,13 @@ impl AppState {
     /// Replaces the project (`project.new`, `project.sample`, `project.open`, `project.import_kicad`) unless it has
     /// unsaved changes.
     pub fn replace(&mut self, id: &str, params: Value) -> bool {
+        self.swap(id, params, true)
+    }
+    /// Opens the project in a folder that does not become its own.
+    pub fn open_copy(&mut self, dir: &Path) -> bool {
+        self.swap("project.open", serde_json::json!({ "path": dir }), false)
+    }
+    fn swap(&mut self, id: &str, params: Value, own: bool) -> bool {
         if self.dirty() {
             self.warn("Save the project first (Cmd+S).");
             return false;
@@ -508,17 +691,23 @@ impl AppState {
             return false;
         }
         let import = id == "project.import_kicad";
-        let path = params["path"].as_str().filter(|_| !import);
-        let path = path.map(std::path::PathBuf::from);
+        let path = params["path"].as_str().filter(|_| own && !import);
+        let path = path.map(PathBuf::from);
+        let claim = path.as_ref().and_then(|p| self.claims.get(p));
+        if let (Some(path), None) = (&path, &claim) {
+            self.fail(in_use(path));
+            return false;
+        }
         let Some(reply) = self.run(id, params) else {
             return false;
         };
         if let Some(path) = &path {
             self.prefs.remember(path);
         }
-        self.path = path;
+        (self.path, self.claims.held) = (path, claim);
         self.session.forget_history();
         self.saved_revision = self.session.revision();
+        self.settle();
         if import {
             // It is not saved as a project of ours yet.
             self.saved_revision = u64::MAX;
@@ -527,6 +716,12 @@ impl AppState {
                 .filter_map(|n| Some(n.as_str()?.to_string()))
                 .collect();
         }
+        // The result of a running job belongs to the project that is gone; only the assistant still gets its answer.
+        if let Some(w) = &self.work {
+            w.cancel.cancel();
+        }
+        self.work = self.work.take_if(|w| matches!(w.done, Done::Agent(_)));
+        self.sim = Default::default();
         self.library = Default::default();
         self.schematic.selected.clear();
         (self.schematic.fitted, self.schematic.page) = (false, false);
@@ -629,6 +824,232 @@ mod tests {
         );
         assert!(!s.replace("project.new", json!({})) && s.dirty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    fn size(width: i64) -> Value {
+        json!({"width": width * 1_000_000, "height": 50_000_000})
+    }
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("cc-app-{name}-{}", std::process::id()))
+    }
+    /// A window with the sample, saved in `dir/name`.
+    fn window(dir: &Path, name: &str) -> AppState {
+        let mut s = AppState::new(Session::new(cc_model::samples::divider()));
+        s.claims = Claims::new(Some(dir.join("kept")));
+        s.save_to(dir.join(name), false);
+        assert!(!s.dirty(), "{:?}", s.notice);
+        s
+    }
+    /// One call of the assistant; the user does `meanwhile` while it runs.
+    fn assistant(
+        s: &mut AppState,
+        cmds: &[(&str, Value)],
+        meanwhile: impl FnOnce(&mut AppState),
+    ) -> Outcome {
+        use cc_mcp::Host as _;
+        let server = cc_mcp::bridge::Server::start(|| {}).unwrap();
+        let (addr, token) = (server.addr().to_string(), server.token().to_owned());
+        let cmds: Vec<_> = cmds
+            .iter()
+            .map(|c| (c.0.to_string(), c.1.clone()))
+            .collect();
+        let agent = std::thread::spawn(move || {
+            let mut r = cc_mcp::bridge::Remote::connect(&addr, &token).unwrap();
+            match &cmds[..] {
+                [(id, p)] => r.execute(id, p).map(|v| vec![v]),
+                all => r.batch(all),
+            }
+        });
+        let mut meanwhile = Some(meanwhile);
+        while !agent.is_finished() {
+            if let Some(r) = server.try_recv() {
+                let (cmds, batch) = (r.commands.clone(), r.batch);
+                s.start("t", cmds, batch, Access::default(), Done::Agent(r));
+                if let Some(f) = meanwhile.take() {
+                    f(s);
+                }
+            }
+            s.poll_work();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        agent.join().unwrap()
+    }
+    fn to(path: &Path) -> Value {
+        json!({"path": path, "overwrite": true})
+    }
+    #[test]
+    fn two_windows_never_write_into_one_folder() {
+        let dir = temp("two");
+        let (a, b) = (window(&dir, "a"), window(&dir, "b"));
+        let (mut a, mut b) = (a, b);
+        let saved = content(&dir.join("a"));
+        b.run("board.outline", size(61)).unwrap();
+        b.save_to(dir.join("a"), true);
+        let refused = |s: &mut AppState| {
+            let text = s.notice.take().unwrap_or_default();
+            assert!(
+                text.contains("open in another CircuitCraft window"),
+                "{text}"
+            );
+        };
+        refused(&mut b);
+        assert!(b.dirty() && b.path == Some(dir.join("b")));
+        b.picker = Some(|_, _| Some(temp("two").join("a")));
+        b.save_copy();
+        refused(&mut b);
+        b.save();
+        assert!(!b.replace("project.open", to(&dir.join("a"))));
+        // The assistant is told the same.
+        for id in ["project.save", "project.open"] {
+            let e = assistant(&mut b, &[(id, to(&dir.join("a")))], |_| {}).unwrap_err();
+            assert_eq!(e.code, "in_use", "{id}");
+        }
+        assert_eq!(content(&dir.join("a")), saved);
+        // What the assistant opens or saves is taken from then on, and the folder before is free.
+        let only = json!({"path": dir.join("a")});
+        a.replace("project.new", json!({}));
+        assistant(&mut b, &[("project.open", only)], |_| {}).unwrap();
+        assert!(!b.dirty() && !a.replace("project.open", json!({"path": dir.join("a")})));
+        assert!(a.replace("project.open", json!({"path": dir.join("b")})));
+        assistant(
+            &mut b,
+            &[("project.save", json!({"path": dir.join("c")}))],
+            |_| {},
+        )
+        .unwrap();
+        assert!(!b.dirty() && b.path == Some(dir.join("c")));
+        a.save_to(dir.join("c"), true);
+        refused(&mut a);
+        // Lost behind its back: the work stays unsaved.
+        std::fs::remove_dir_all(dir.join("kept")).unwrap();
+        let other = Claims::new(Some(dir.join("kept")));
+        let _held = other.get(&dir.join("c")).unwrap();
+        b.save();
+        refused(&mut b);
+        assert!(b.dirty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn the_assistant_loses_no_unsaved_work() {
+        let dir = temp("agent");
+        let mut s = window(&dir, "a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = dir.join("x.kicad_pcb");
+        s.run("export.kicad_pcb", json!({"path": board})).unwrap();
+        s.run("board.outline", size(61)).unwrap();
+        for id in ["project.new", "project.sample", "project.open"] {
+            let q = if id == "project.open" {
+                json!({"path": dir.join("a")})
+            } else {
+                json!({})
+            };
+            assert_eq!(
+                assistant(&mut s, &[(id, q)], |_| {}).unwrap_err().code,
+                "unsaved"
+            );
+        }
+        assert!(s.dirty() && s.session.can_undo());
+        let a = dir.join("a");
+        // The user goes on while the assistant saves: that is not in the files.
+        let work = |s: &mut AppState| _ = s.run("board.outline", size(62));
+        assistant(&mut s, &[("project.save", to(&a))], work).unwrap();
+        assert!(s.dirty() && s.path.as_ref() == Some(&a));
+        // Even if the user saves in between, the files have the assistant's state in the end.
+        let cmds = [("board.outline", size(70)), ("project.save", to(&a))];
+        let e = assistant(&mut s, &cmds, |s| {
+            s.run("board.outline", size(63)).unwrap();
+            s.save();
+        });
+        assert_eq!(e.unwrap_err().code, "stale");
+        assert!(s.dirty() && s.notice.take().unwrap().contains("Save it again"));
+        s.save();
+        assert!(!s.dirty(), "{:?}", s.notice);
+        // Saved, and then the rest failed: the files are ahead of the project here.
+        let cmds = [
+            ("board.outline", size(71)),
+            ("project.save", to(&a)),
+            ("board.outline", json!({})),
+        ];
+        assert!(assistant(&mut s, &cmds, |_| {}).is_err());
+        assert!(s.dirty());
+        s.save();
+        // An import has no folder yet: the next save must not go over the project that was open.
+        let q = json!({"path": board});
+        assistant(&mut s, &[("project.import_kicad", q)], |_| {}).unwrap();
+        assert!(s.path.is_none() && s.dirty() && !s.session.can_undo());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn files_changed_or_gone_behind_the_program() {
+        let dir = temp("behind");
+        let mut s = window(&dir, "a");
+        let mut other = Session::new((**s.session.project()).clone());
+        other.execute("board.outline", &size(80)).unwrap();
+        other.execute("project.save", &to(&dir.join("a"))).unwrap();
+        let theirs = content(&dir.join("a"));
+        s.run("board.outline", size(61)).unwrap();
+        s.save();
+        assert!(s.dirty() && s.notice.take().unwrap().contains("another program"));
+        let e = assistant(&mut s, &[("project.save", to(&dir.join("a")))], |_| {});
+        assert_eq!(e.unwrap_err().code, "changed");
+        assert_eq!(content(&dir.join("a")), theirs);
+        s.save();
+        assert!(!s.dirty() && content(&dir.join("a")) != theirs);
+        std::fs::remove_dir_all(dir.join("a")).unwrap();
+        s.save();
+        assert!(s.notice.take().unwrap().contains("made again"));
+        assert_eq!(
+            cc_model::io::load(&dir.join("a")).unwrap().name,
+            s.session.project().name
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |m| {
+                let to = std::fs::Permissions::from_mode(m);
+                std::fs::set_permissions(dir.join("a"), to).unwrap();
+            };
+            s.run("board.outline", size(64)).unwrap();
+            mode(0o500);
+            // The superuser may write everywhere.
+            let locked = std::fs::write(dir.join("a/x"), "").is_err();
+            s.save();
+            mode(0o700);
+            assert!(!locked || s.dirty(), "{:?}", s.notice);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn another_project_shows_nothing_of_the_one_before() {
+        let new: [fn(&mut AppState); 2] = [
+            |s| assert!(s.replace("project.new", json!({}))),
+            |s| _ = assistant(s, &[("project.new", json!({}))], |_| {}).unwrap(),
+        ];
+        for new in new {
+            let mut s = AppState::new(Session::new(cc_model::samples::divider()));
+            s.sim.data = Some(Default::default());
+            new(&mut s);
+            assert!(s.sim.data.is_none());
+        }
+        // A job that is still running is stopped, and its result is dropped.
+        let mut s = AppState::new(Session::new(cc_model::samples::divider()));
+        s.start(
+            "r",
+            vec![("erc.run".into(), json!({}))],
+            false,
+            Access::default(),
+            Done::Sim,
+        );
+        let cancel = s.work.as_ref().unwrap().cancel.clone();
+        assert!(s.replace("project.new", json!({})));
+        assert!(s.work.is_none() && cancel.is_cancelled());
+        // Quitting does not wait longer than a second for a job that does not listen.
+        route(&mut s);
+        let (_open, rx) = channel();
+        let w = s.work.as_mut().unwrap();
+        w.rx = rx;
+        let (cancel, start) = (w.cancel.clone(), std::time::Instant::now());
+        s.stop_work();
+        assert!(cancel.is_cancelled() && start.elapsed().as_secs() < 5);
     }
     #[test]
     fn library_folders_are_recognized_and_read_in_the_background() {

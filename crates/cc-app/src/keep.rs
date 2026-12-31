@@ -4,6 +4,7 @@
 use cc_model::{Project, io};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -29,6 +30,19 @@ pub struct About {
     /// Why the program stopped.
     pub log: Option<PathBuf>,
 }
+impl About {
+    fn of(p: &Project, time: u64) -> Self {
+        let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        let symbols = p.sheets.values().flat_map(|s| s.symbols.values());
+        let parts = symbols.filter(|y| !y.designator.starts_with('#')).count();
+        About {
+            name: p.name.clone(),
+            time,
+            detail: [count(parts, "part"), count(p.sheets.len(), "sheet")].join(", "),
+            ..Default::default()
+        }
+    }
+}
 /// A copy of a project, in the folder `project` below `dir`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Copy {
@@ -39,29 +53,44 @@ impl Copy {
     pub fn project(&self) -> PathBuf {
         self.dir.join("project")
     }
-    fn read(dir: PathBuf) -> Option<Self> {
-        let about = serde_json::from_slice(&fs::read(dir.join(ABOUT)).ok()?).ok()?;
+    /// `None` only if there is no complete project in `dir`. A lost description is made from the project.
+    fn find(dir: PathBuf) -> Option<Self> {
+        let text = fs::read(dir.join(ABOUT)).unwrap_or_default();
+        let about = serde_json::from_slice(&text).ok();
+        if let Some(about) = about.filter(|a: &About| a.time > 0) {
+            return Some(Copy { dir, about });
+        }
+        let project = dir.join("project");
+        // What cannot be looked at may be there.
+        let mut files = ["project.ccraft", "save.commit"]
+            .map(|f| project.join(f))
+            .into_iter();
+        let main = files.find(|f| f.try_exists().unwrap_or(true))?;
+        let changed = fs::metadata(main).and_then(|m| m.modified());
+        let time = changed.map_or_else(|_| now(), millis);
+        let about = match io::load(&project) {
+            Ok(p) => About::of(&p, time),
+            Err(e) => About {
+                name: "A project that cannot be read".into(),
+                time,
+                detail: e,
+                ..Default::default()
+            },
+        };
         Some(Copy { dir, about })
     }
     fn write(dir: &Path, p: &Project, path: Option<PathBuf>, log: Option<PathBuf>) -> Fallible {
         io::save(p, &dir.join("project"))?;
-        let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-        let parts = p
-            .sheets
-            .values()
-            .flat_map(|s| s.symbols.values())
-            .filter(|y| !y.designator.starts_with('#'))
-            .count();
         let about = About {
-            name: p.name.clone(),
-            time: now(),
             path,
-            detail: [count(parts, "part"), count(p.sheets.len(), "sheet")].join(", "),
             log,
+            ..About::of(p, now())
         };
         let text = serde_json::to_vec_pretty(&about).map_err(|e| e.to_string())?;
         let (tmp, file) = (dir.join("about.tmp"), dir.join(ABOUT));
-        let done = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, &file));
+        let done = File::create(&tmp)
+            .and_then(|mut f| f.write_all(&text).and_then(|()| f.sync_all()))
+            .and_then(|()| fs::rename(&tmp, &file));
         done.map_err(|e| format!("{}: {e}", file.display()))
     }
 }
@@ -116,10 +145,14 @@ pub struct Keep {
     copied: Option<u64>,
     /// When the next copy is due.
     due: Option<f64>,
-    saves: u32,
-    jobs: Vec<JoinHandle<Fallible>>,
-    /// The project folder this program has open.
-    claimed: Option<(PathBuf, File)>,
+    /// The last copy for `recovery/` was not written.
+    failed: bool,
+    /// What went wrong since `watch` was last called.
+    problem: Option<String>,
+    /// The newest folder in `history/`.
+    last: u64,
+    /// `true`: writes to `recovery/`.
+    jobs: Vec<(bool, JoinHandle<Fallible>)>,
 }
 impl Keep {
     pub fn new(dir: Option<PathBuf>) -> Self {
@@ -127,14 +160,18 @@ impl Keep {
             dir,
             ..Default::default()
         };
-        if let Some(dir) = &keep.dir {
+        keep.settle_in();
+        keep.tell(None);
+        keep
+    }
+    /// Makes the place of this program in `recovery/`, unless it has one.
+    fn settle_in(&mut self) {
+        if let (Some(dir), None) = (&self.dir, &self.own) {
             let own = dir.join(format!("recovery/{}-{}", now(), std::process::id()));
-            keep.own = fs::create_dir_all(&own)
+            self.own = fs::create_dir_all(&own)
                 .ok()
                 .and_then(|()| Some((own.clone(), lock(&own.join("lock"))?)));
         }
-        keep.tell(None);
-        keep
     }
     pub fn logs(&self) -> Option<PathBuf> {
         Some(self.dir.as_ref()?.join("logs"))
@@ -164,7 +201,7 @@ impl Keep {
             let Some(lock) = lock(&dir.join("lock")) else {
                 continue;
             };
-            match Copy::read(dir.clone()) {
+            match Copy::find(dir.clone()) {
                 Some(copy) => out.push(Crashed { copy, lock }),
                 None => {
                     drop(lock);
@@ -187,70 +224,96 @@ impl Keep {
         self.tell(None);
     }
     /// Called every frame. Returns what went wrong and when to look again.
-    pub fn watch(&mut self, s: &crate::state::AppState, now: f64) -> (Option<String>, Option<f64>) {
+    pub fn watch(
+        &mut self,
+        s: &mut crate::state::AppState,
+        now: f64,
+    ) -> (Option<String>, Option<f64>) {
+        let saved = std::mem::take(&mut s.saved);
         if self.dir.is_none() {
             return (None, None);
         }
-        let mut problem = None;
-        for job in self.jobs.extract_if(.., |j| j.is_finished()) {
-            let done = job.join().unwrap_or(Ok(()));
-            problem = done.err().or(problem);
-        }
+        self.collect(false);
         let state = (s.session.revision(), s.path.clone(), s.dirty());
         if self.seen.as_ref() != Some(&state) {
-            let work = state.2.then(|| (s.session.project().clone(), state.1));
+            let work = state
+                .2
+                .then(|| (s.session.project().clone(), s.path.clone()));
             self.tell(work);
-            self.seen = Some((state.0, s.path.clone(), state.2));
-            match &s.path {
-                Some(path) => _ = self.claim(path),
-                None => self.claimed = None,
-            }
+            self.seen = Some(state.clone());
         }
-        if s.saves != self.saves {
-            self.saves = s.saves;
-            if let Some(path) = &s.path {
-                self.remember(s.session.project(), path);
-            }
+        for (p, path) in saved {
+            self.remember(&p, &path);
         }
         if !state.2 {
             self.due = None;
             if self.copied.is_some() && self.jobs.is_empty() {
                 self.clear();
             }
-            return (problem.map(missed), None);
-        }
-        if self.copied == Some(state.0) {
+        } else if self.copied == Some(state.0) && !self.failed {
             self.due = None;
-        } else {
-            let due = *self.due.get_or_insert(now + EVERY);
-            if now >= due {
-                self.copy_now(s);
+        } else if now >= *self.due.get_or_insert(now + EVERY) {
+            if std::mem::take(&mut self.failed) {
+                self.copied = Some(u64::MAX);
             }
+            self.copy_now(s);
         }
-        (problem.map(missed), self.due.map(|d| d - now))
+        let mut wait = self.due.map(|d| d - now);
+        if !self.jobs.is_empty() {
+            // To hear how they ended.
+            wait = Some(wait.map_or(0.5, |w| w.min(0.5)));
+        }
+        (self.problem.take().map(missed), wait)
     }
     /// Copies unsaved work to `recovery/` in the background, also before something that may go wrong.
     pub fn copy_now(&mut self, s: &crate::state::AppState) {
         let revision = s.session.revision();
-        if !s.dirty() || self.copied == Some(revision) {
+        // An older copy that is still being written must not end after this one.
+        let writing = self.jobs.iter().any(|j| j.0);
+        if self.dir.is_none() || !s.dirty() || self.copied == Some(revision) || writing {
             return;
         }
+        if self.own.is_none() {
+            self.settle_in();
+            self.seen = None;
+        }
+        (self.copied, self.due, self.failed) = (Some(revision), None, false);
         if let Some((dir, _)) = &self.own {
             let (dir, p, path) = (dir.clone(), s.session.project().clone(), s.path.clone());
             let job = std::thread::spawn(move || Copy::write(&dir, &p, path, None));
-            self.jobs.push(job);
-            (self.copied, self.due) = (Some(revision), None);
+            self.jobs.push((true, job));
+        } else {
+            self.failed = true;
+            self.problem = Some("its folder could not be made".into());
+        }
+    }
+    /// The program ends with unsaved work: the copy has to be there now.
+    pub fn copy_last(&mut self, s: &crate::state::AppState) -> Fallible {
+        self.wait();
+        if self.failed {
+            self.copied = Some(u64::MAX);
+        }
+        self.problem = None;
+        self.copy_now(s);
+        self.wait();
+        self.problem.take().map_or(Ok(()), Err)
+    }
+    fn collect(&mut self, all: bool) {
+        for (recovery, job) in self.jobs.extract_if(.., |j| all || j.1.is_finished()) {
+            let done = job.join().unwrap_or(Err("it stopped unexpectedly".into()));
+            if let Err(e) = done {
+                self.failed |= recovery;
+                self.problem = Some(e);
+            }
         }
     }
     pub fn wait(&mut self) {
-        for job in self.jobs.drain(..) {
-            let _ = job.join();
-        }
+        self.collect(true);
     }
     /// Removes the copy of this program's work: it is saved, or the user does not want it.
     fn clear(&mut self) {
         self.wait();
-        self.copied = None;
+        (self.copied, self.failed) = (None, false);
         if let Some((dir, _)) = &self.own {
             let _ = fs::remove_file(dir.join(ABOUT));
             let _ = fs::remove_dir_all(dir.join("project"));
@@ -265,50 +328,139 @@ impl Keep {
             let _ = fs::remove_dir_all(dir);
         }
     }
-    fn place(&self, kind: &str, path: &Path) -> Option<PathBuf> {
-        let path = fs::canonicalize(path).unwrap_or(path.into());
-        let id = cc_model::samples::part_id(&path.to_string_lossy());
-        Some(self.dir.as_ref()?.join(kind).join(format!("{:032x}", id.0)))
-    }
     /// Keeps this state of the project that belongs to the folder `path` among its earlier saves.
     pub fn remember(&mut self, p: &Arc<Project>, path: &Path) {
-        let Some(all) = self.place("history", path) else {
+        let Some(all) = place(self.dir.as_deref(), "history", path) else {
             return;
         };
-        let (p, path) = (p.clone(), Some(path.to_path_buf()));
-        self.jobs.push(std::thread::spawn(move || {
-            Copy::write(&all.join(now().to_string()), &p, path, None)?;
+        self.last = now().max(self.last + 1);
+        let (p, path, dir) = (
+            p.clone(),
+            Some(path.to_path_buf()),
+            all.join(self.last.to_string()),
+        );
+        let job = std::thread::spawn(move || {
+            let done = Copy::write(&dir, &p, path, None);
+            if done.is_err() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+            // What a program that was ended left half written; a younger one may still be at work.
+            for e in fs::read_dir(&all).into_iter().flatten().flatten() {
+                let time = e.file_name().to_str().and_then(|n| n.parse::<u64>().ok());
+                if time.is_some_and(|t| t + 3_600_000 < now()) && Copy::find(e.path()).is_none() {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+            done?;
             for old in earlier(&all).into_iter().skip(SAVES) {
                 let _ = fs::remove_dir_all(old.dir);
             }
             Ok(())
-        }));
+        });
+        self.jobs.push((false, job));
+    }
+    /// `remember` for work that is about to be replaced: an error means that it was not kept.
+    pub fn remember_now(&mut self, p: &Arc<Project>, path: &Path) -> Fallible {
+        self.wait();
+        let other = self.problem.take();
+        self.remember(p, path);
+        self.wait();
+        std::mem::replace(&mut self.problem, other).map_or(Ok(()), Err)
     }
     /// The earlier saves of the project in this folder, newest first.
     pub fn history(&mut self, path: &Path) -> Vec<Copy> {
         self.wait();
-        self.place("history", path)
-            .map_or(Vec::new(), |d| earlier(&d))
+        place(self.dir.as_deref(), "history", path).map_or(Vec::new(), |d| earlier(&d))
     }
-    /// Notes that this program works on the project in `path`; `false` if another one does.
-    pub fn claim(&mut self, path: &Path) -> bool {
-        let Some(place) = self.place("open", path) else {
-            return true;
-        };
-        if self.claimed.as_ref().is_some_and(|c| c.0 == place) {
-            return true;
-        }
-        let _ = place.parent().map(fs::create_dir_all);
-        match File::create(&place).map(|f| (f.try_lock(), f)) {
-            Ok((Err(fs::TryLockError::WouldBlock), _)) => false,
-            Ok((_, f)) => {
-                self.claimed = Some((place, f));
-                true
-            }
-            // Without the lock file the project can still be used.
-            Err(_) => true,
-        }
+}
+fn place(dir: Option<&Path>, kind: &str, path: &Path) -> Option<PathBuf> {
+    let id = cc_model::samples::part_id(&real(path).to_string_lossy());
+    Some(dir?.join(kind).join(format!("{:032x}", id.0)))
+}
+/// The path without links, also of a folder that is not there yet.
+pub fn real(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+        (Some(up), Some(name)) => real(up).join(name),
+        _ => path.into(),
+    })
+}
+/// A project folder that this program has for itself until the last clone is dropped.
+#[derive(Clone)]
+pub struct Claim {
+    place: Option<PathBuf>,
+    /// None if no lock file can be made: the project can still be used.
+    lock: Option<Arc<File>>,
+}
+impl Claim {
+    pub fn is_for(&self, claims: &Claims, path: &Path) -> bool {
+        self.place == claims.place(path)
     }
+    /// Is the lock file still the one that is locked?
+    fn holds(&self) -> bool {
+        #[cfg(unix)]
+        if let (Some(place), Some(lock)) = (&self.place, &self.lock) {
+            use std::os::unix::fs::MetadataExt as _;
+            let id = |m: std::io::Result<fs::Metadata>| m.map(|m| (m.dev(), m.ino())).ok();
+            return id(fs::metadata(place)) == id(lock.metadata());
+        }
+        true
+    }
+}
+/// Says which project folders are open in a program on this computer. Without a folder nothing is noted.
+#[derive(Default)]
+pub struct Claims {
+    dir: Option<PathBuf>,
+    /// The folder of the project that is open here.
+    pub held: Option<Claim>,
+}
+impl Claims {
+    pub fn new(dir: Option<PathBuf>) -> Self {
+        Claims { dir, held: None }
+    }
+    fn place(&self, path: &Path) -> Option<PathBuf> {
+        place(self.dir.as_deref(), "open", path)
+    }
+    /// `None` if another program works on the project in `path`.
+    pub fn get(&self, path: &Path) -> Option<Claim> {
+        let place = self.place(path);
+        if let Some(held) = &self.held
+            && held.place == place
+            && held.holds()
+        {
+            return Some(held.clone());
+        }
+        let _ = place
+            .as_deref()
+            .and_then(Path::parent)
+            .map(fs::create_dir_all);
+        let lock = place.as_ref().and_then(|p| File::create(p).ok());
+        if let Some(f) = &lock
+            && matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock))
+        {
+            return None;
+        }
+        let lock = lock.map(Arc::new);
+        Some(Claim { place, lock })
+    }
+}
+/// Tells whether the files of a project changed; `None` if there is no project.
+pub fn content(dir: &Path) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    fs::metadata(dir.join("project.ccraft")).ok()?;
+    let mut files = vec![dir.join("project.ccraft"), dir.join("board.json")];
+    for sub in ["sheets", "parts"] {
+        let all = fs::read_dir(dir.join(sub)).into_iter().flatten().flatten();
+        files.extend(
+            all.map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "json")),
+        );
+    }
+    files.sort();
+    let mut h = DefaultHasher::new();
+    for f in files {
+        (f.file_name(), fs::read(&f).ok()).hash(&mut h);
+    }
+    Some(h.finish())
 }
 fn missed(e: String) -> String {
     format!("No safety copy was written, so save your work yourself: {e}")
@@ -331,15 +483,16 @@ fn lock(file: &Path) -> Option<File> {
 }
 fn earlier(dir: &Path) -> Vec<Copy> {
     let all = fs::read_dir(dir).into_iter().flatten().flatten();
-    let mut out: Vec<_> = all.filter_map(|e| Copy::read(e.path())).collect();
+    let mut out: Vec<_> = all.filter_map(|e| Copy::find(e.path())).collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.about.time));
     out
 }
 /// Milliseconds since 1970.
 pub fn now() -> u64 {
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    millis(SystemTime::now())
+}
+fn millis(t: SystemTime) -> u64 {
+    let t = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     t.as_millis().try_into().unwrap_or(u64::MAX)
 }
 /// "5 minutes ago"; after a day also the date.
@@ -398,8 +551,8 @@ mod tests {
         let dir = folder("crash");
         let mut s = edited();
         let mut one = Keep::new(Some(dir.clone()));
-        assert_eq!(one.watch(&s, 0.0), (None, Some(EVERY)));
-        one.watch(&s, EVERY);
+        assert_eq!(one.watch(&mut s, 0.0), (None, Some(EVERY)));
+        one.watch(&mut s, EVERY);
         one.wait();
         // While the first program runs, its work is its own.
         let mut two = Keep::new(Some(dir.clone()));
@@ -413,16 +566,95 @@ mod tests {
         assert_eq!(back, **s.session.project());
         two.adopt(c);
         // Once it is saved the copy goes.
-        two.watch(&s, 0.0);
+        two.watch(&mut s, 0.0);
         two.copy_now(&s);
         s.saved_revision = s.session.revision();
         two.wait();
-        two.watch(&s, 1.0);
+        two.watch(&mut s, 1.0);
         drop(two);
         let mut three = Keep::new(Some(dir.clone()));
         assert!(three.crashed().is_empty());
         three.end();
         assert_eq!(fs::read_dir(dir.join("recovery")).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_copy_without_its_description_is_offered() {
+        let dir = folder("about");
+        for (n, about) in [None, Some(""), Some("{}"), Some("{ \"name\": ")]
+            .iter()
+            .enumerate()
+        {
+            let at = dir.join(format!("recovery/{n}"));
+            io::save(edited().session.project(), &at.join("project")).unwrap();
+            if let Some(text) = about {
+                fs::write(at.join(ABOUT), text).unwrap();
+            }
+        }
+        // Ended while the first copy was written: nothing to offer.
+        fs::create_dir_all(dir.join("recovery/half/project/sheets")).unwrap();
+        fs::write(dir.join("recovery/half/project/project.ccraft.tmp"), "{").unwrap();
+        // Damaged: only the user may throw it away.
+        fs::create_dir_all(dir.join("recovery/bad/project")).unwrap();
+        fs::write(dir.join("recovery/bad/project/project.ccraft"), "{").unwrap();
+        let mut keep = Keep::new(Some(dir.clone()));
+        let found = keep.crashed();
+        assert_eq!(found.len(), 5);
+        let (bad, good): (Vec<_>, Vec<_>) =
+            found.into_iter().partition(|c| c.copy.dir.ends_with("bad"));
+        assert!(bad[0].copy.about.name.contains("cannot be read"));
+        for c in good {
+            let a = &c.copy.about;
+            assert_eq!(a.name, edited().session.project().name);
+            assert_eq!(a.detail, "4 parts, 1 sheet");
+            assert!(now() - a.time < 60_000, "{}", a.time);
+        }
+        assert!(dir.join("recovery/bad").exists() && !dir.join("recovery/half").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    /// A file where a folder has to be stands for a full disk.
+    #[test]
+    fn a_copy_that_fails_is_reported_tried_again_and_leaves_nothing() {
+        let dir = folder("full");
+        let mut s = edited();
+        let mut keep = Keep::new(Some(dir.clone()));
+        let project = keep.own.as_ref().unwrap().0.join("project");
+        fs::write(&project, "").unwrap();
+        keep.watch(&mut s, 0.0);
+        keep.watch(&mut s, EVERY);
+        keep.wait();
+        let (problem, again) = keep.watch(&mut s, EVERY);
+        assert!(problem.unwrap().contains("No safety copy") && again == Some(EVERY));
+        fs::remove_file(&project).unwrap();
+        keep.watch(&mut s, 2.0 * EVERY);
+        keep.wait();
+        assert_eq!(io::load(&project).unwrap(), **s.session.project());
+        // Quitting tries once more.
+        fs::remove_dir_all(&project).unwrap();
+        fs::write(&project, "").unwrap();
+        s.run(
+            "board.outline",
+            json!({"width": 63_000_000, "height": 50_000_000}),
+        );
+        assert!(keep.copy_last(&s).is_err());
+        fs::remove_file(&project).unwrap();
+        assert_eq!(keep.copy_last(&s), Ok(()));
+
+        // An earlier save that cannot be described is taken away again; so is an old half one, but no whole one.
+        let path = dir.join("work");
+        let all = place(Some(&dir), "history", &path).unwrap();
+        for old in ["5/project", "6/project"] {
+            fs::create_dir_all(all.join(old)).unwrap();
+        }
+        io::save(s.session.project(), &all.join("6/project")).unwrap();
+        let next = now() + 1_000_000;
+        keep.last = next - 1;
+        fs::create_dir_all(all.join(next.to_string()).join("about.tmp")).unwrap();
+        let p = s.session.project().clone();
+        assert!(keep.remember_now(&p, &path).is_err());
+        assert!(!all.join(next.to_string()).exists() && !all.join("5").exists());
+        assert_eq!(keep.history(&path).len(), 1);
+        keep.end();
         fs::remove_dir_all(dir).unwrap();
     }
     /// The test runs itself again as a program that crashes.
@@ -431,7 +663,7 @@ mod tests {
         const DIR: &str = "CC_TEST_CRASH";
         if let Some(dir) = std::env::var_os(DIR) {
             catch_crashes();
-            Keep::new(Some(dir.into())).watch(&edited(), 0.0);
+            Keep::new(Some(dir.into())).watch(&mut edited(), 0.0);
             panic!("a test of the crash log");
         }
         let dir = folder("panic");
@@ -460,7 +692,7 @@ mod tests {
             let size = json!({"width": 62_000_000 + n, "height": 50_000_000});
             s.run("board.outline", size).unwrap();
             s.save();
-            assert_eq!(keep.watch(&s, 0.0), (None, None));
+            assert_eq!(keep.watch(&mut s, 0.0).0, None);
             keep.wait();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -474,11 +706,21 @@ mod tests {
     #[test]
     fn a_project_is_open_in_one_program_only() {
         let dir = folder("claim");
-        let [mut one, mut two] = [0, 1].map(|_| Keep::new(Some(dir.clone())));
-        assert!(one.claim(Path::new("/a")) && one.claim(Path::new("/a")));
-        assert!(!two.claim(Path::new("/a")) && two.claim(Path::new("/b")));
-        assert!(one.claim(Path::new("/c")) && two.claim(Path::new("/a")));
-        assert!(Keep::default().claim(Path::new("/a")));
+        let [mut one, mut two] = [0, 1].map(|_| Claims::new(Some(dir.clone())));
+        let mut claim = |n: usize, path: &str| {
+            let c = if n == 1 { &mut one } else { &mut two };
+            let got = c.get(Path::new(path));
+            let done = got.is_some();
+            c.held = got.or(c.held.take());
+            done
+        };
+        assert!(claim(1, "/a") && claim(1, "/a"));
+        assert!(!claim(2, "/a") && claim(2, "/b"));
+        assert!(claim(1, "/c") && claim(2, "/a"));
+        // Somebody cleaned up, and another program came first.
+        fs::remove_dir_all(dir.join("open")).unwrap();
+        assert!(claim(1, "/a") && !claim(2, "/a"));
+        assert!(Claims::default().get(Path::new("/a")).is_some());
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]

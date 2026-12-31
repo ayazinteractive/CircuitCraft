@@ -50,7 +50,7 @@ impl App {
             self.keep.copy_now(&self.s);
         }
         let now = ctx.input(|i| i.time);
-        let (problem, wait) = self.keep.watch(&self.s, now);
+        let (problem, wait) = self.keep.watch(&mut self.s, now);
         if let Some(e) = problem {
             self.s.warn(e);
         }
@@ -113,32 +113,24 @@ impl App {
     }
     /// The window closes. macOS can quit without asking: then the unsaved work is offered at the next start.
     pub fn leave(&mut self) {
+        self.s.stop_work();
         if self.s.dirty() {
-            self.keep.copy_now(&self.s);
-            self.keep.wait();
+            if let Err(e) = self.keep.copy_last(&self.s) {
+                eprintln!("The unsaved work was not kept: {e}");
+            }
         } else {
             self.keep.end();
         }
         let _ = self.store.sync(&self.s.prefs);
     }
 
-    /// Opens a project from a folder that is not its own.
-    fn open_from(&mut self, dir: &std::path::Path) -> bool {
-        let recent = self.s.prefs.recent.clone();
-        let done = self.s.replace("project.open", json!({ "path": dir }));
-        self.s.prefs.recent = recent;
-        if done {
-            self.s.path = None;
-        }
-        done
-    }
     /// Opens a copy as unsaved work of the project it came from. Nothing in that project's folder changes.
     pub fn bring_back(&mut self, copy: &Copy) -> bool {
-        let done = self.open_from(&copy.project());
+        let done = self.s.open_copy(&copy.project());
         if done {
             // Work on a project that another window has open is saved somewhere else.
-            let path = copy.about.path.clone();
-            self.s.path = path.filter(|p| self.keep.claim(p));
+            self.s.path.clone_from(&copy.about.path);
+            self.s.settle();
             self.s.saved_revision = u64::MAX;
             self.s.notice = Some(format!(
                 "{} from {} is open. Save it to keep it.",
@@ -154,7 +146,7 @@ impl App {
         };
         let dir = std::env::temp_dir().join(format!("circuitcraft-{}", keep::now()));
         let done = match example.unpack(&dir) {
-            Ok(()) => self.open_from(&dir),
+            Ok(()) => self.s.open_copy(&dir),
             Err(e) => {
                 self.s.fail(format!("The example was not opened: {e}"));
                 false
@@ -214,7 +206,13 @@ impl App {
             return true;
         };
         if let (1, Some(path)) = (answer, self.s.path.clone()) {
-            self.keep.remember(self.s.session.project(), &path);
+            let work = self.s.session.project().clone();
+            if let Err(e) = self.keep.remember_now(&work, &path) {
+                self.s.fail(format!(
+                    "Nothing was reverted, because the changes could not be kept under Earlier saves: {e}"
+                ));
+                return false;
+            }
             let before = std::mem::replace(&mut self.s.saved_revision, self.s.session.revision());
             if !self.open_project(&path) {
                 self.s.saved_revision = before;
@@ -413,6 +411,7 @@ mod tests {
     fn user(dir: &std::path::Path) -> User {
         let mut u = User::new(cc_model::samples::divider());
         u.app.keep = Keep::new(Some(dir.join("kept")));
+        u.app.s.claims = keep::Claims::new(Some(dir.join("kept")));
         u
     }
     fn edit(u: &mut User, width: i64) {
@@ -498,6 +497,67 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn discarded_changes_stay_unsaved_if_the_next_step_fails() {
+        let dir = folder("discard");
+        let mut u = user(&dir);
+        u.app.s.path = Some(dir.join("work"));
+        u.app.s.save();
+        edit(&mut u, 61_000_000);
+        let work = text(&u);
+        u.app.keep.copy_now(&u.app.s);
+        let gone = dir.join("gone").to_string_lossy().into_owned();
+        u.app.go_on(Next::Open(gone), None);
+        u.wait(0.3);
+        u.click_text("Discard changes");
+        u.wait(0.3);
+        assert!(u.app.s.dirty() && text(&u) == work, "{}", u.notice());
+        // Gone without a goodbye: the copy is still there.
+        u.app.keep.wait();
+        drop(u);
+        let mut u = user(&dir);
+        assert_eq!(u.app.keep.crashed().len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn revert_keeps_the_changes_or_does_nothing() {
+        let dir = folder("keepless");
+        let mut u = user(&dir);
+        u.app.s.path = Some(dir.join("work"));
+        u.app.s.save();
+        u.wait(0.1);
+        u.app.keep.wait();
+        edit(&mut u, 61_000_000);
+        let work = text(&u);
+        // A file where the folder has to be stands for a full disk.
+        std::fs::remove_dir_all(dir.join("kept/history")).unwrap();
+        std::fs::write(dir.join("kept/history"), "").unwrap();
+        u.app.command("app.revert");
+        u.wait(0.3);
+        u.click_text("Revert");
+        u.wait(0.3);
+        assert!(u.app.s.dirty() && text(&u) == work);
+        assert!(
+            u.notice().contains("Nothing was reverted"),
+            "{}",
+            u.notice()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// With ngspice hundreds of runs, which take far longer than quitting may.
+    #[test]
+    fn quitting_ends_a_simulation() {
+        let mut u = User::new(cc_model::samples::divider());
+        let ask = json!({"analysis": "Op", "runs": 500, "measure": [{"name": "o", "kind": "value", "signal": "v(out)"}]});
+        let cmds = vec![("sim.monte_carlo".to_string(), ask)];
+        let access = Default::default();
+        u.app
+            .s
+            .start("x", cmds, false, access, crate::state::Done::Sim);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        u.app.leave();
+        assert!(u.app.s.work.is_none());
+    }
+    #[test]
     fn a_copy_leaves_the_project_where_it_is() {
         let mut u = User::new(cc_model::samples::divider());
         fn to(_: crate::pick::Pick, _: &std::path::Path) -> Option<PathBuf> {
@@ -516,9 +576,9 @@ mod tests {
         assert!(!folder("copy").join("a").exists());
         assert!(u.app.s.dirty() && u.app.s.path == Some(folder("copy").join("a")));
         // The same project in another window is not opened twice.
-        let mut other = Keep::new(Some(folder("copy").join("kept")));
-        assert!(other.claim(&folder("copy").join("b")));
-        u.app.keep = Keep::new(Some(folder("copy").join("kept")));
+        let claims = || keep::Claims::new(Some(folder("copy").join("kept")));
+        let other = claims().get(&folder("copy").join("b")).unwrap();
+        u.app.s.claims = claims();
         u.app.s.saved_revision = u.app.s.session.revision();
         u.app.dropped(&folder("copy").join("b/project.ccraft"));
         u.wait(0.1);

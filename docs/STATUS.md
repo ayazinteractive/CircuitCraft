@@ -61,6 +61,9 @@ With KiCad 10.0.9 and ngspice 47 on macOS:
 | Your own part libraries (`.kicad_sym` and `.pretty`) | `~/Documents/CircuitCraft/Libraries`, or `CIRCUITCRAFT_LIBRARIES` |
 | New projects | `~/Documents/CircuitCraft` |
 
+A project is open in one window at a time. If another program, such as git or the CLI, changes its files meanwhile, the next
+save says so and asks again before it replaces them. An assistant cannot replace a project with unsaved changes.
+
 Nothing is sent anywhere. An assistant you connect is a program of its own and talks to its own service.
 
 ## First run with a real assistant

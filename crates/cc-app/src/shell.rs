@@ -157,6 +157,7 @@ pub fn run(project: Option<PathBuf>) -> Result<(), String> {
         Box::new(move |cc| {
             let session = cc_engine::Session::new(cc_model::samples::divider());
             let mut app = App::new(AppState::new(session), store);
+            app.s.claims = keep::Claims::new(dir.clone());
             app.keep = Keep::new(dir);
             if let Some(text) = notice {
                 app.s.warn(text);
@@ -284,10 +285,7 @@ impl App {
             return;
         }
         let part = !library::unsaved(&self.s).is_empty();
-        if part {
-            if self.s.warned("close") {
-                return;
-            }
+        if part && !self.s.warned("close") {
             self.s.warn(
                 "A part in the Library has unsaved changes. Save it there; closing again discards them.",
             );
@@ -299,11 +297,11 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
     }
 
-    /// Replaces the project or closes, after asking about unsaved changes.
-    fn go_on(&mut self, next: Next, ctx: Option<&egui::Context>) {
+    /// Replaces the project or closes, after asking about unsaved changes. `false` if that is not done.
+    fn go_on(&mut self, next: Next, ctx: Option<&egui::Context>) -> bool {
         if self.s.dirty() {
             self.window = Some(Window::Unsaved(next));
-            return;
+            return false;
         }
         let done = match &next {
             Next::Command(id) => self.s.replace(id, json!({})),
@@ -320,6 +318,7 @@ impl App {
         if done {
             self.window = None;
         }
+        done
     }
 
     /// The path is a project folder, the project file inside it, or a KiCad file.
@@ -332,18 +331,7 @@ impl App {
         }
         let file = path.file_name().is_some_and(|n| n == "project.ccraft");
         let dir = path.parent().filter(|_| file).unwrap_or(&path);
-        if !self.keep.claim(dir) {
-            self.s.fail(format!(
-                "{} is open in another CircuitCraft window. Close it there first.",
-                dir.display()
-            ));
-            return false;
-        }
-        let done = self.s.replace("project.open", json!({ "path": dir }));
-        if !done && let Some(old) = &self.s.path {
-            self.keep.claim(old);
-        }
-        done
+        self.s.replace("project.open", json!({ "path": dir }))
     }
 
     fn command(&mut self, id: &str) {
@@ -364,14 +352,14 @@ impl App {
         }
         match id {
             "project.save" => self.s.save(),
-            "project.new" | "project.sample" => self.go_on(Next::Command(id.into()), None),
+            "project.new" | "project.sample" => _ = self.go_on(Next::Command(id.into()), None),
             "app.save_as" => self.s.save_as(),
             "app.save_copy" => self.s.save_copy(),
             "app.revert" if self.s.path.is_none() => {
                 self.s
                     .warn("This project was never saved, so there is nothing to go back to.");
             }
-            "app.revert" if !self.s.dirty() => {
+            "app.revert" if !self.s.dirty() && !self.s.changed_on_disk() => {
                 self.s.notice = Some("There are no changes since the last save.".into());
             }
             "app.revert" => self.window = Some(Window::Revert),
@@ -587,7 +575,8 @@ impl App {
         let Some(mut window) = self.window.take() else {
             return;
         };
-        let (mut next, mut libraries) = (None, false);
+        let (mut next, mut libraries, mut discard) = (None, false, false);
+        let saved = self.s.saved_revision;
         let open = match &mut window {
             // Drawn in place of the workspace.
             Window::Start(_) => true,
@@ -659,7 +648,10 @@ impl App {
                     None => true,
                     Some(answer) => {
                         match answer {
-                            1 => self.s.saved_revision = self.s.session.revision(),
+                            1 => {
+                                discard = true;
+                                self.s.saved_revision = self.s.session.revision();
+                            }
                             2 => self.s.save(),
                             _ => {}
                         }
@@ -676,8 +668,12 @@ impl App {
         if libraries {
             self.read_libraries(ctx);
         }
-        if let Some(next) = next {
-            self.go_on(next, Some(ctx));
+        if let Some(next) = next
+            && !self.go_on(next, Some(ctx))
+            && discard
+        {
+            // The changes are still here, so they are still unsaved.
+            self.s.saved_revision = saved;
         }
     }
 
@@ -954,14 +950,14 @@ impl App {
             };
             let hit = start::show(ui, recent, &title, &setup);
             match hit {
-                Some(start::Event::Example(n)) => self.go_on(Next::Example(n), None),
+                Some(start::Event::Example(n)) => _ = self.go_on(Next::Example(n), None),
                 Some(start::Event::Folders) => self.s.parts.open_preferences = true,
                 Some(start::Event::Check) => {
                     self.tools.check(&ctx);
                     self.read_libraries(&ctx);
                 }
                 Some(start::Event::Command(id)) => self.command(id),
-                Some(start::Event::Open(path)) => self.go_on(Next::Open(path), None),
+                Some(start::Event::Open(path)) => _ = self.go_on(Next::Open(path), None),
                 Some(start::Event::Back) => self.window = None,
                 None => {}
             }
