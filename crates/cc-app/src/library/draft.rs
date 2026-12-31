@@ -1,18 +1,17 @@
 //! The draft of a part: edits, undo, validation and hit testing. No drawing and no commands here.
 use cc_geom::{dist, dist_pt_seg, in_ring, place};
+pub use cc_library::checks::finding;
+pub use cc_library::shape::{F_COURTYARD, F_FAB, GRID, box_symbol, courtyard, points};
+use cc_library::shape::{ball_row, pad_ring};
 use cc_model::*;
 use std::collections::BTreeSet;
 
-/// Schematic grid (50 mil); pins stay on it.
-pub const GRID: i64 = 1_270_000;
 /// Body lines may use a quarter of the grid.
 pub const FINE: i64 = GRID / 4;
 pub const PAD_GRID: i64 = 100_000;
 /// Lines of a footprint.
 pub const ART_GRID: i64 = 50_000;
 const LINE: Nm = Nm(150_000);
-pub const F_COURTYARD: LayerId = LayerId(47);
-pub const F_FAB: LayerId = LayerId(49);
 /// One step of the pin and pad arrays may not add more than this.
 pub const MAX_ARRAY: u32 = 2000;
 
@@ -173,39 +172,6 @@ pub fn add_pin(part: &mut Part, unit: u8) -> Sel {
     });
     Sel::Pin(part.pins.len() - 1)
 }
-/// A box with a pin for every pad, numbered down the left side and up the right one: the symbol to start from.
-pub fn box_symbol(part: &mut Part) {
-    let mut numbers: Vec<String> = Vec::new();
-    for pad in part.footprint.iter().flat_map(|f| &f.pads) {
-        if !pad.number.is_empty() && !numbers.contains(&pad.number) {
-            numbers.push(pad.number.clone());
-        }
-    }
-    let (n, left) = (numbers.len() as i64, numbers.len().div_ceil(2) as i64);
-    if n == 0 {
-        return;
-    }
-    for (i, number) in (0..n).zip(numbers) {
-        let right = i >= left;
-        let row = if right { n - 1 - i } else { i };
-        let (y, side) = ((2 * row + 1 - left) * GRID, if right { 1 } else { -1 });
-        let at = Pt::new(6 * GRID * side, y);
-        let lead = forms(Form::Line, Pt::new(4 * GRID * side, y), at, false);
-        add_drawings(part, lead, None);
-        part.pins.push(Pin {
-            unit: 0,
-            hidden: false,
-            name: number.clone(),
-            number,
-            at,
-            dir: Angle(if right { 0 } else { 180_000 }),
-            kind: PinKind::Passive,
-        });
-    }
-    let corner = Pt::new(4 * GRID, left * GRID);
-    let body = forms(Form::Rect, Pt::default() - corner, corner, false);
-    add_drawings(part, body, None);
-}
 /// The new pad takes the number of a pin that has no pad yet.
 pub fn add_pad(part: &mut Part) -> Sel {
     let name = part.name.clone();
@@ -268,18 +234,6 @@ pub struct Array {
     pub center: Pt,
     pub first: u32,
     pub order: Order,
-}
-fn ball_row(mut n: u32) -> String {
-    const LETTERS: &[u8; 20] = b"ABCDEFGHJKLMNPRTUVWY";
-    let mut out = Vec::new();
-    loop {
-        out.push(char::from(LETTERS[(n % 20) as usize]));
-        if n < 20 {
-            break;
-        }
-        n = n / 20 - 1;
-    }
-    out.iter().rev().collect()
 }
 impl Array {
     /// Adds the items; the last one is selected.
@@ -414,49 +368,6 @@ pub fn add_drawings(
     });
     f.drawings.extend(new);
     Some(Sel::Art(f.drawings.len() - 1))
-}
-/// The box around a pad.
-pub fn pad_box(p: &Pad) -> (Pt, Pt) {
-    let ring = pad_ring(p);
-    bounds(&ring).unwrap_or((p.at, p.at))
-}
-fn bounds(v: &[Pt]) -> Option<(Pt, Pt)> {
-    let (x, y) = (v.iter().map(|p| p.x), v.iter().map(|p| p.y));
-    let lo = Pt {
-        x: x.clone().min()?,
-        y: y.clone().min()?,
-    };
-    Some((
-        lo,
-        Pt {
-            x: x.max()?,
-            y: y.max()?,
-        },
-    ))
-}
-/// Replaces the courtyard with a rectangle around pads and body. `false`: there is nothing to surround.
-pub fn courtyard(f: &mut Footprint, excess: Nm) -> bool {
-    f.drawings.retain(|d| d.layer != F_COURTYARD);
-    let mut around: Vec<Pt> = f.pads.iter().flat_map(pad_ring).collect();
-    let body = f.drawings.iter().filter(|d| d.layer == F_FAB);
-    around.extend(body.flat_map(|d| points(&d.kind)));
-    let Some((lo, hi)) = bounds(&around) else {
-        return false;
-    };
-    // Outwards to 0.01 mm.
-    let down = |v: Nm| (v.0 - excess.0).div_euclid(10_000) * 10_000;
-    let up = |v: Nm| -((-v.0 - excess.0).div_euclid(10_000) * 10_000);
-    let (a, b) = (Pt::new(down(lo.x), down(lo.y)), Pt::new(up(hi.x), up(hi.y)));
-    f.drawings.extend(
-        forms(Form::Rect, a, b, true)
-            .into_iter()
-            .map(|kind| Drawing {
-                layer: F_COURTYARD,
-                width: Nm(50_000),
-                kind,
-            }),
-    );
-    true
 }
 pub fn delete(part: &mut Part, sel: Sel) {
     fn cut<T>(v: &mut Vec<T>, i: usize) {
@@ -664,36 +575,6 @@ pub fn hit_footprint(part: &Part, at: Pt, tol: f64) -> Option<Sel> {
         nearest(v, tol).map(Sel::Art)
     })
 }
-fn pad_ring(p: &Pad) -> Vec<Pt> {
-    let (w, h) = (p.size.x.0 / 2, p.size.y.0 / 2);
-    let ring = match &p.shape {
-        PadShape::Polygon(v) => v.clone(),
-        _ => [(-w, -h), (w, -h), (w, h), (-w, h)]
-            .map(|(x, y)| Pt::new(x, y))
-            .to_vec(),
-    };
-    ring.into_iter()
-        .map(|q| place(q, p.at, p.rot, false))
-        .collect()
-}
-/// Points that surround a drawing.
-pub fn points(kind: &DrawingKind) -> Vec<Pt> {
-    match kind {
-        DrawingKind::Seg(Seg::Line { a, b }) => vec![*a, *b],
-        DrawingKind::Seg(Seg::Arc { a, mid, b }) => vec![*a, *mid, *b],
-        DrawingKind::Circle { c, r } => {
-            let r = Pt { x: *r, y: *r };
-            vec![*c - r, *c + r]
-        }
-        DrawingKind::Poly(q) => q.outer.clone(),
-        DrawingKind::Text {
-            at, text, height, ..
-        } => {
-            let half = Pt::new(height.0 * text.chars().count() as i64 / 3, height.0 / 2);
-            vec![*at - half, *at + half]
-        }
-    }
-}
 /// Points that surround the selected item.
 pub fn outline(part: &Part, sel: Sel) -> Vec<Pt> {
     let f = part.footprint.as_ref();
@@ -712,87 +593,14 @@ pub fn outline(part: &Part, sel: Sel) -> Vec<Pt> {
     }
 }
 
-pub fn finding(severity: Severity, code: &str, message: String) -> Finding {
-    Finding {
-        code: code.into(),
-        severity,
-        message,
-        at: None,
-        subjects: Vec::new(),
-    }
-}
 /// What is wrong with the part. `others`: the names of all other parts.
 pub fn check(part: &Part, others: &[&str]) -> Vec<Finding> {
-    use Severity::{Error, Warning};
     let mut out = Vec::new();
-    let mut add = |severity, code: &str, text: String| out.push(finding(severity, code, text));
-    if part.name.trim().is_empty() {
-        add(Error, "part.name", "The part has no name".into());
-    } else if others.contains(&part.name.as_str()) {
+    if others.contains(&part.name.as_str()) {
         let text = format!("The name \"{}\" is used by another part", part.name);
-        add(Error, "part.name", text);
+        out.push(finding(Severity::Error, "part.name", text));
     }
-    if part.prefix.trim().is_empty() {
-        let text = "The designator prefix is empty; type one, for example R or U";
-        add(Error, "part.prefix", text.into());
-    }
-    let (mut seen, mut twice) = (BTreeSet::new(), BTreeSet::new());
-    for p in &part.pins {
-        if p.number.trim().is_empty() {
-            let text = format!("Pin \"{}\" has no number", p.name);
-            add(Error, "pin.number", text);
-        } else if !seen.insert(p.number.as_str()) && twice.insert(p.number.as_str()) {
-            let text = format!("Pin number {} is used more than once", p.number);
-            add(Error, "pin.number", text);
-        }
-    }
-    if let Some(m) = &part.spice {
-        // The ground symbol has no element: its only node is the fixed ground.
-        if m.nodes != ["0"] && !m.element.is_ascii_alphabetic() {
-            let text = format!("SPICE element \"{}\" is not a letter", m.element);
-            add(Error, "spice.element", text);
-        }
-        if m.nodes.is_empty() {
-            add(Error, "spice.nodes", "The SPICE model has no nodes".into());
-        }
-        for n in &m.nodes {
-            // The netlist looks a node up by pin number, then by pin name.
-            let want = n.strip_prefix('@').unwrap_or(n);
-            if n != "0" && !part.pins.iter().any(|p| p.number == want || p.name == want) {
-                add(
-                    Error,
-                    "spice.nodes",
-                    format!("SPICE node \"{n}\" names no pin"),
-                );
-            }
-        }
-        let card = m.card.as_deref().unwrap_or_default().to_lowercase();
-        if card.trim_start().starts_with(".subckt")
-            && !card.lines().any(|l| l.trim_start().starts_with(".ends"))
-        {
-            let text = "The SPICE card starts a .subckt but no line starts with .ends; type each line in its own row";
-            add(Error, "spice.card", text.into());
-        }
-    }
-    let mut lone = BTreeSet::new();
-    let copper = |p: &&Pad| p.layers.iter().any(|l| *l <= B_CU);
-    for p in part.footprint.iter().flat_map(|f| &f.pads) {
-        let empty = match &p.shape {
-            PadShape::Polygon(v) => v.len() < 3,
-            _ => p.size.x.0 <= 0 || p.size.y.0 <= 0,
-        };
-        if empty {
-            add(
-                Error,
-                "pad.size",
-                format!("Pad \"{}\" has no size", p.number),
-            );
-        }
-        if copper(&p) && !seen.contains(p.number.as_str()) && lone.insert(p.number.as_str()) {
-            let text = format!("Pad \"{}\" has no pin with that number", p.number);
-            add(Warning, "pad.number", text);
-        }
-    }
+    out.extend(cc_library::checks::check(part));
     out
 }
 
@@ -868,7 +676,9 @@ mod tests {
             codes(&p, &[])
         };
         assert_eq!(pad(|q| q.size.y = Nm(0)), one(Error, "pad.size"));
-        assert_eq!(pad(|q| q.number = "7".into()), one(Warning, "pad.number"));
+        let renamed = pad(|q| q.number = "7".into());
+        let want = ["pad.number", "pin.pad"].map(|c| (Warning, c.to_string()));
+        assert_eq!(renamed, want, "the pad has no pin and the pin has no pad");
     }
     #[test]
     fn hits_prefer_pins_then_lines_then_areas() {

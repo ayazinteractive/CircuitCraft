@@ -59,6 +59,8 @@ pub(crate) struct Row {
 pub(super) struct Request {
     pub query: String,
     pub family: Option<Family>,
+    /// Only the parts with these ids.
+    pub only: Option<Vec<String>>,
     pub scope: Scope,
     /// Size of the installed index: a new index makes a new request.
     pub ready: usize,
@@ -200,10 +202,12 @@ pub(super) fn rows(
     recent: &[String],
     index: Option<&cc_library::Index>,
 ) -> Vec<Row> {
-    let words: Vec<&str> = q.query.split_whitespace().collect();
-    let matches = |r: &Row| {
+    let asked = cc_library::Query::new(&q.query);
+    let words: Vec<&str> = asked.words.split_whitespace().collect();
+    let matches = |x: &Part, r: &Row| {
         let text = format!("{} {}", r.name, r.note).to_lowercase();
-        words.iter().all(|w| text.contains(w))
+        let footprint = x.footprint.as_ref().map_or("", |f| &f.name);
+        words.iter().all(|w| text.contains(w)) && asked.fits(r.pins, footprint, &[])
     };
     let fits = |prefix: &str, library: &str, note: &str| {
         q.family.is_none_or(|f| f.holds(prefix, library, note))
@@ -215,7 +219,7 @@ pub(super) fn rows(
             (x, row)
         });
         out.extend(
-            own.filter(|(x, r)| matches(r) && fits(&x.prefix, "", &r.note))
+            own.filter(|(x, r)| matches(x, r) && fits(&x.prefix, "", &r.note))
                 .map(|(_, r)| r),
         );
     }
@@ -227,7 +231,7 @@ pub(super) fn rows(
         fixed
             .filter(|(x, r)| {
                 // Placing a built-in part copies it, so the project's copy already stands for it.
-                !taken.contains(&r.name) && matches(r) && fits(&x.prefix, "", &r.note)
+                !taken.contains(&r.name) && matches(x, r) && fits(&x.prefix, "", &r.note)
             })
             .map(|(_, r)| r),
     );
@@ -241,6 +245,9 @@ pub(super) fn rows(
                 })
                 .map(installed),
         );
+    }
+    if let Some(only) = &q.only {
+        out.retain(|r| only.contains(&r.id));
     }
     if words.is_empty() {
         // Stable: everything that was not used keeps its order.

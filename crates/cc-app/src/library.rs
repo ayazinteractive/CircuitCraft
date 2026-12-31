@@ -1,16 +1,17 @@
 //! The part editor. It works on drafts: the project changes only through `library.part_save`.
 mod canvas;
 mod draft;
+mod own;
 mod props;
 mod spice;
 mod table;
 mod view;
-mod wizard;
 pub use view::show;
 
 use crate::parts_panel::{self, Chooser, Latest, PartsPanel};
 use crate::state::AppState;
 use cc_canvas::{board, schematic};
+use cc_library::wizard;
 use cc_model::*;
 use cc_ui::shell::{Button, Section, Tab};
 use draft::{Array, Draft, Order, Sel};
@@ -31,13 +32,15 @@ enum Tool {
 enum Pane {
     #[default]
     Both,
+    Solid,
     Symbol,
     Footprint,
     Pins,
     Pads,
 }
-const PANES: [(Pane, &str); 5] = [
+const PANES: [(Pane, &str); 6] = [
     (Pane::Both, "Symbol and footprint"),
+    (Pane::Solid, "With 3D body"),
     (Pane::Symbol, "Symbol"),
     (Pane::Footprint, "Footprint"),
     (Pane::Pins, "Pin table"),
@@ -54,6 +57,8 @@ enum Panel {
     Wizard(wizard::Wizard),
     /// The path of a SPICE file and the models found in it.
     Models(String, Vec<(String, String)>),
+    /// The user's own libraries.
+    Own,
 }
 /// A click in the left dock. It waits until the fields on the right have committed their text.
 enum Pick {
@@ -96,8 +101,10 @@ pub struct Library {
     pick: Option<Pick>,
     /// A ribbon click waits here until the form has committed the text field that loses focus.
     queued: Option<String>,
+    own: own::Form,
     symbol: schematic::State,
     footprint: board::State,
+    body: parts_panel::Body,
 }
 impl Library {
     /// Follows the project: drafts without changes are read again, and one is always open.
@@ -379,7 +386,7 @@ fn attach(s: &mut AppState, path: &str, name: &str) {
                 "Attached {name}. Check that the nodes name the right pins."
             ));
         }
-        Err(e) => s.notice = Some(e),
+        Err(e) => s.fail(e),
     }
 }
 
@@ -412,6 +419,12 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                     button("part.duplicate", "Duplicate", "duplicate", true, false),
                     form("part.import", "Import KiCad file", "import", import),
                     button("part.save", "Save", "save", true, false),
+                    form(
+                        "part.libraries",
+                        "My libraries",
+                        "library",
+                        l.panel == Panel::Own,
+                    ),
                     button(
                         "part.place",
                         "Place in the schematic",
@@ -510,6 +523,12 @@ fn apply(s: &mut AppState, id: &str) {
                 Panel::Import(_) => Panel::Properties,
                 _ => Panel::Import(String::new()),
             }
+        }
+        "part.libraries" => {
+            l.panel = match l.panel {
+                Panel::Own => Panel::Properties,
+                _ => Panel::Own,
+            };
         }
         "part.wizard" => {
             l.panel = match l.panel {

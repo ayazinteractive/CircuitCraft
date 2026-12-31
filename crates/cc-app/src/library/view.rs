@@ -218,13 +218,30 @@ fn middle(ui: &mut egui::Ui, s: &mut AppState, p: &Project) {
         Pane::Pads => return table::show(ui, rect, s, p, true),
         Pane::Symbol => canvas::show(ui, rect, &mut s.library, p, false),
         Pane::Footprint => canvas::show(ui, rect, &mut s.library, p, true),
-        Pane::Both => {
+        Pane::Both | Pane::Solid => {
+            let solid = s.library.pane == Pane::Solid;
+            let share = if solid { 2.0 / 3.0 } else { 1.0 };
+            let (rect, body) = rect.split_left_right_at_fraction(share);
             let (symbol, footprint) = rect.split_left_right_at_fraction(0.5);
             canvas::show(ui, symbol, &mut s.library, p, false);
             canvas::show(ui, footprint, &mut s.library, p, true);
             let t = Tokens::get(ui.ctx());
             ui.painter()
                 .vline(symbol.right(), symbol.y_range(), Stroke::new(1.0, t.border));
+            if solid {
+                let l = &mut s.library;
+                // The wizard shows what it would make.
+                let made = match &l.panel {
+                    Panel::Wizard(w) => w.build().ok(),
+                    _ => None,
+                };
+                let mut part = l.part();
+                part.footprint = made.or(part.footprint);
+                l.body.follow(&part);
+                l.body.show(ui, body, true);
+                ui.painter()
+                    .vline(body.left(), body.y_range(), Stroke::new(1.0, t.border));
+            }
         }
     }
     let zoom = [
@@ -254,7 +271,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     keys(ui, s);
     match s.library.opening.poll() {
         Some(Ok(x)) => s.library.pick = Some(Pick::Part(Box::new(x))),
-        Some(Err(e)) => s.notice = Some(e),
+        Some(Err(e)) => s.fail(e),
         None => {}
     }
     let problems = s.library.problems(&p);

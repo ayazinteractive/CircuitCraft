@@ -1,7 +1,13 @@
 //! Installed part libraries: finds them, indexes them once and loads single parts on demand.
 //! Nothing is bundled; the libraries stay where the user installed them.
+pub mod checks;
+mod find;
 mod folders;
+pub mod own;
+pub mod shape;
+pub mod wizard;
 use cc_model::*;
+pub use find::{Marks, Query};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -261,36 +267,64 @@ impl Index {
         problems.extend(store.footprints.iter().flat_map(|l| l.problems.clone()));
         let entries: Vec<Entry> = store.symbols.into_iter().flat_map(|l| l.items).collect();
         let footprints = store.footprints.into_iter().flat_map(|l| l.items);
-        let hay = |e: &Entry| {
-            let (library, name) = e.id.split_once(':').unwrap_or(("", &e.id));
-            let rest = [library, &e.description, &e.keywords].join("\n");
-            (name.to_lowercase(), rest.to_lowercase())
-        };
-        Ok(Index {
-            haystack: entries.iter().map(hay).collect(),
-            by_id: entries
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.id.clone(), i))
-                .collect(),
+        let mut index = Index {
             footprints: footprints.collect(),
             entries,
             problems,
             symbol_files,
             footprint_folders,
-        })
+            ..Default::default()
+        };
+        index.look_up();
+        Ok(index)
+    }
+    /// Takes over what one library has now: its symbol file and the footprint folder beside it.
+    pub fn reload(&mut self, symbols: &Path) {
+        let name = stem(symbols);
+        let start = format!("{name}:");
+        self.entries.retain(|e| !e.id.starts_with(&start));
+        self.footprints.retain(|f| !f.starts_with(&start));
+        self.symbol_files.remove(&name);
+        self.footprint_folders.remove(&name);
+        if symbols.is_file() {
+            self.entries.extend(read_symbols(&name, symbols).0);
+            self.symbol_files.insert(name.clone(), symbols.into());
+        }
+        let folder = symbols.with_extension("pretty");
+        if folder.is_dir() {
+            self.footprints.extend(read_footprints(&name, &folder).0);
+            self.footprint_folders.insert(name, folder);
+        }
+        self.look_up();
+    }
+    /// The search data of the entries.
+    fn look_up(&mut self) {
+        let hay = |e: &Entry| {
+            let (library, name) = e.id.split_once(':').unwrap_or(("", &e.id));
+            let rest = [library, &e.description, &e.keywords].join("\n");
+            (name.to_lowercase(), rest.to_lowercase())
+        };
+        self.haystack = self.entries.iter().map(hay).collect();
+        let ids = self.entries.iter().enumerate();
+        self.by_id = ids.map(|(i, e)| (e.id.clone(), i)).collect();
     }
     pub fn entry(&self, id: &str) -> Option<&Entry> {
         self.by_id.get(id).and_then(|i| self.entries.get(*i))
     }
-    /// Best matches first. Every word must match somewhere; an empty query lists everything.
+    /// Best matches first. Every word must match somewhere; an empty query lists everything. `pins:` and `package:`
+    /// ask for those, as `Query` reads them.
     pub fn search(&self, query: &str, limit: usize) -> Vec<&Entry> {
-        let query = query.to_lowercase();
+        let asked = Query::new(query);
+        let query = asked.words.to_lowercase();
         // "Library:Name" is one word in the list but two in the search data.
         let words: Vec<&str> = query.split([' ', ':', '\t', '\n']).collect();
         let words: Vec<&str> = words.into_iter().filter(|w| !w.is_empty()).collect();
         let mut hits: Vec<(u8, usize, usize)> = Vec::new();
         for (i, (name, rest)) in self.haystack.iter().enumerate() {
+            let fits = |e: &Entry| asked.fits(e.pins, &e.footprint, &e.filters);
+            if asked.narrow() && !self.entries.get(i).is_some_and(fits) {
+                continue;
+            }
             let mut rank = 0;
             for w in &words {
                 rank = rank.max(match name.find(w) {
@@ -339,7 +373,7 @@ impl Index {
         hits.into_iter().take(limit).map(|h| h.1).collect()
     }
     /// Footprints that fit the symbol: its own first, then those that match its filters and have as many pads as the
-    /// symbol has pins.
+    /// symbol has pins. Without filters, or when they are wrong, those of the packages with that many pins.
     pub fn footprints_for(&self, id: &str) -> Vec<&str> {
         let Some(e) = self.entry(id) else {
             return Vec::new();
@@ -365,16 +399,34 @@ impl Index {
                     .any(|p| matches(p, if p.contains(&':') { &id } else { &name }))
             })
             .collect();
-        let fits = parallel(&named, &Cancel::default(), |f| {
-            let text = self.footprint_file(f).map(std::fs::read_to_string);
-            text.is_ok_and(|t| t.is_ok_and(|t| cc_kicad::pad_count(&t) == e.pins))
-        });
-        let fits = named
-            .into_iter()
-            .zip(fits.unwrap_or_default())
-            .filter(|f| f.1)
-            .map(|f| f.0);
+        let mut fits = self.with_pads(&named, |n| n == e.pins);
+        if fits.is_empty() && own.is_none() && e.pins > 0 {
+            // An exposed pad often has no pin, and a filter may be for the family only.
+            fits = self.with_pads(&named, |n| n == e.pins + 1);
+        }
+        if fits.is_empty() && own.is_none() {
+            let start = find::kind(&e.prefix);
+            let usual: Vec<&String> = self
+                .footprints
+                .iter()
+                .filter(|f| find::usual(f, start, e.pins))
+                .collect();
+            fits = self.with_pads(&usual, |n| n == e.pins || n == e.pins + 1);
+        }
         own.into_iter().chain(fits).map(String::as_str).collect()
+    }
+    /// Those with a number of pads that is right.
+    fn with_pads<'a>(
+        &self,
+        all: &[&'a String],
+        right: impl Fn(u32) -> bool + Sync,
+    ) -> Vec<&'a String> {
+        let fits = parallel(all, &Cancel::default(), |f| {
+            let text = self.footprint_file(f).map(std::fs::read_to_string);
+            text.is_ok_and(|t| t.is_ok_and(|t| right(cc_kicad::pad_count(&t))))
+        });
+        let fits = all.iter().zip(fits.unwrap_or_default());
+        fits.filter(|f| f.1).map(|f| *f.0).collect()
     }
     /// The full part with its footprint, ready to copy into a project.
     pub fn part(&self, id: &str, footprint: Option<&str>) -> Result<Part, String> {
@@ -383,7 +435,7 @@ impl Index {
         let (library, name) = id.split_once(':').ok_or_else(missing)?;
         let path = self.symbol_files.get(library).ok_or_else(missing)?;
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut part = cc_kicad::parse_symbol(&text, name)?;
+        let mut part = own::read(&text, name)?;
         part.fields.remove("footprint");
         part.fields.insert("library".into(), id.into());
         // A footprint the symbol names but nobody installed must not keep the symbol from being used.
@@ -401,6 +453,7 @@ impl Index {
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut f = cc_kicad::parse_footprint(&text).map_err(|e| format!("{id}: {e}"))?;
+        f.height = own::height(&text);
         // With its library, so KiCad finds the original again on an exported board.
         f.name = id.into();
         Ok(f)
@@ -499,6 +552,13 @@ pub fn model_file(path: &str) -> Option<PathBuf> {
         None
     }
 }
+/// Reads one library again after it was changed, if the shared index is open. The path is that of its symbol file.
+pub fn refresh_shared(symbols: &Path) {
+    let mut slot = SHARED.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = slot.as_mut() {
+        Arc::make_mut(index).reload(symbols);
+    }
+}
 /// Builds or loads the shared index; blocks, so call it from a worker thread.
 /// Call it again with other folders to replace the index.
 pub fn open_shared(folders: &Folders, cancel: &Cancel) -> Result<(), String> {
@@ -522,6 +582,21 @@ pub fn open_default(cancel: &Cancel) -> Result<Arc<Index>, String> {
 fn build(folders: &Folders, cancel: &Cancel) -> Result<Index, String> {
     let cache = cache_file().ok_or("No folder for cached data; set HOME and restart")?;
     Index::open(folders, &cache, cancel)
+}
+/// The file with the user's favourite and recent parts. `None` if there is no home folder.
+pub fn marks_file() -> Option<PathBuf> {
+    let env = |name| std::env::var_os(name).map(PathBuf::from);
+    let home = std::env::home_dir;
+    let dir = if cfg!(target_os = "macos") {
+        home()?.join("Library/Application Support")
+    } else if cfg!(windows) {
+        env("APPDATA")?
+    } else {
+        env("XDG_CONFIG_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| Some(home()?.join(".config")))?
+    };
+    Some(dir.join("CircuitCraft/parts.json"))
 }
 fn cache_file() -> Option<PathBuf> {
     let env = |name| std::env::var_os(name).map(PathBuf::from);

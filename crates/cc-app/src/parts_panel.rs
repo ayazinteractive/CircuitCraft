@@ -5,7 +5,8 @@ pub(crate) use chooser::{Chooser, chooser};
 pub(crate) use find::{Family, Latest, Loaded, Row, Scope, builtin, field, load};
 
 use crate::state::AppState;
-use cc_canvas::{board, schematic};
+use cc_canvas::{board, board3d, schematic};
+use cc_library::Marks;
 use cc_look::{Tokens, icons};
 use cc_model::*;
 use cc_ui::{dock, forms};
@@ -25,7 +26,11 @@ pub enum Event {
     },
 }
 const ROW: f32 = 38.0;
-const RECENT: usize = 12;
+/// Packages to choose from; `Query` finds them in the names and the filters.
+const PACKAGES: [&str; 13] = [
+    "Any", "0402", "0603", "0805", "1206", "SOT-23", "SOIC", "SSOP", "QFP", "QFN", "DFN", "BGA",
+    "DIP",
+];
 
 /// The shared index of installed libraries, as the panels show it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,8 +59,16 @@ pub struct PartsPanel {
     asked: Option<find::Request>,
     search: Latest<Vec<Row>>,
     pub(crate) selected: Option<Row>,
-    /// Part ids, newest first.
-    recent: Vec<String>,
+    /// Favourite and recent parts, as last read or changed.
+    marks: Option<Marks>,
+    /// Only favourites are listed.
+    favourites: bool,
+    /// The fields for package and pins are open.
+    narrow: bool,
+    /// Index into `PACKAGES`.
+    package: usize,
+    /// "8" or "8-16".
+    pins: String,
     /// The footprint the user picked for the selected part.
     footprint: Option<String>,
     shown: Option<(String, Option<String>, u64)>,
@@ -64,6 +77,7 @@ pub struct PartsPanel {
     chooser: Chooser,
     symbol: schematic::State,
     board: board::State,
+    body: Body,
     /// Where the search field was drawn: its keys also move through the list.
     field: Option<Rect>,
     /// The last click was in the list, so the arrow keys belong to it.
@@ -71,12 +85,37 @@ pub struct PartsPanel {
     reveal: bool,
 }
 impl PartsPanel {
-    /// Remembers a part for the top of the list.
-    fn used(&mut self, id: &str) {
-        self.recent.retain(|x| x != id);
-        self.recent.insert(0, id.into());
-        self.recent.truncate(RECENT);
+    fn marks(&mut self) -> &Marks {
+        let read = || marks_file().map_or_else(Marks::default, |f| Marks::load(&f));
+        self.marks.get_or_insert_with(read)
+    }
+    /// Changes the marks. The file is read again first: another window or panel may have changed it.
+    fn mark(&mut self, change: impl FnOnce(&mut Marks)) {
+        let file = marks_file();
+        if file.is_some() {
+            self.marks = None;
+        }
+        let mut marks = self.marks().clone();
+        change(&mut marks);
+        // Losing a favourite is no reason to stop somebody at work.
+        let _ = file.map(|f| marks.save(&f));
+        self.marks = Some(marks);
         self.asked = None;
+    }
+    /// The search with the package and the pins from their fields.
+    fn whole_query(&self) -> String {
+        let mut out = self.query.trim().to_lowercase();
+        if let Some(p) = PACKAGES.get(self.package).filter(|_| self.package > 0) {
+            out += &format!(" package:{p}");
+        }
+        let pins = self.pins.replace(' ', "");
+        if !pins.is_empty() {
+            out += &format!(" pins:{pins}");
+        }
+        out
+    }
+    fn narrowed(&self) -> bool {
+        self.package > 0 || !self.pins.trim().is_empty()
     }
     #[cfg(test)]
     pub(crate) fn search_for(&mut self, query: &str) {
@@ -89,15 +128,17 @@ impl PartsPanel {
         self.selected = row;
     }
     fn update(&mut self, ctx: &egui::Context, s: &AppState, scope: Scope) {
+        let only = self.favourites.then(|| self.marks().favourites.clone());
         let request = find::Request {
-            query: self.query.trim().to_lowercase(),
+            query: self.whole_query(),
             family: self.family,
+            only,
             scope,
             ready: cc_library::shared().map_or(0, |x| x.entries.len()),
             revision: s.session.revision(),
         };
         if self.asked.as_ref() != Some(&request) {
-            let (project, recent) = (s.session.project().clone(), self.recent.clone());
+            let (project, recent) = (s.session.project().clone(), self.marks().recent.clone());
             self.asked = Some(request.clone());
             self.search.ask(ctx, move || {
                 find::rows(&request, &project, &recent, cc_library::shared().as_deref())
@@ -108,7 +149,8 @@ impl PartsPanel {
             let keep = |x: &Row| self.rows.iter().any(|r| r.id == x.id);
             if !self.selected.as_ref().is_some_and(keep) {
                 // Enter takes the best match, so it is selected while typing.
-                let narrowed = !self.query.trim().is_empty() || self.family.is_some();
+                let narrowed =
+                    !self.query.trim().is_empty() || self.family.is_some() || self.narrowed();
                 let first = self.rows.first().filter(|_| narrowed).cloned();
                 self.select(first);
             }
@@ -135,6 +177,7 @@ impl PartsPanel {
             }
         }
         if let Some(x) = self.loader.poll() {
+            self.body.set(x.as_ref().ok().map(|x| &x.part));
             self.preview = Some(x);
             self.symbol.fitted = false;
             self.board.fitted = false;
@@ -202,7 +245,7 @@ fn draw(ui: &mut Ui, panel: &mut PartsPanel, s: &mut AppState) -> Option<Event> 
         });
     }
     let part = panel.selected.as_ref().filter(|_| place)?.id.clone();
-    panel.used(&part);
+    panel.mark(|m| m.used(&part));
     Some(Event::Place {
         part,
         footprint: panel.footprint.clone(),
@@ -226,7 +269,34 @@ pub(crate) fn list(ui: &mut Ui, panel: &mut PartsPanel, s: &AppState, scope: Sco
                     panel.family = (panel.family != Some(f)).then_some(f);
                 }
             }
+            if chip(
+                ui,
+                &tk,
+                "Favourites",
+                "Only favourite parts",
+                panel.favourites,
+            ) {
+                panel.favourites = !panel.favourites;
+            }
+            let open = panel.narrow || panel.narrowed();
+            if chip(
+                ui,
+                &tk,
+                "Package, pins",
+                "Search by package and number of pins, such as 8 or 8-16",
+                open,
+            ) {
+                panel.narrow = !open;
+                if open {
+                    panel.package = 0;
+                    panel.pins.clear();
+                }
+            }
         });
+        if panel.narrow || panel.narrowed() {
+            forms::choice_row(ui, "Package", &PACKAGES, &mut panel.package);
+            forms::text_row(ui, "Pins", &mut panel.pins);
+        }
     });
     panel.field = Some(field);
     panel.update(ui.ctx(), s, scope);
@@ -243,9 +313,15 @@ pub(crate) fn list(ui: &mut Ui, panel: &mut PartsPanel, s: &AppState, scope: Sco
         } else {
             format!("No part matches \"{}\".", panel.query.trim())
         };
+        let hint = if panel.favourites && panel.marks().favourites.is_empty() {
+            "There are no favourites yet. Select a part and choose Favourite below it.".into()
+        } else {
+            hint
+        };
         if dock::empty(ui, &hint, Some("Clear the search")) {
             panel.query.clear();
-            panel.family = None;
+            panel.pins.clear();
+            (panel.family, panel.package, panel.favourites) = (None, 0, false);
         }
     } else {
         let height = (ui.available_height() - note).max(ROW);
@@ -464,15 +540,19 @@ fn preview(ui: &mut Ui, panel: &mut PartsPanel) -> bool {
             vec2(width, (ui.available_height() - foot).max(40.0)),
             Sense::hover(),
         );
-        let (a, b) = pictures.split_left_right_at_fraction(0.5);
-        let boxes = [a.with_max_x(a.right() - 4.0), b.with_min_x(b.left() + 4.0)];
+        let third = (pictures.width() - 16.0) / 3.0;
+        let part = |i: f32| {
+            let min = pictures.min + vec2(i * (third + 8.0), 0.0);
+            Rect::from_min_size(min, vec2(third, pictures.height()))
+        };
         match &panel.preview {
             // The previous pictures stay while the next part loads.
             Some(Ok(x)) => {
-                let (left, right) = (boxes[0], boxes[1]);
-                symbol_picture(ui, left, &x.part, &mut panel.symbol);
+                let right = Rect::from_min_max(part(1.0).min, part(2.0).max);
+                symbol_picture(ui, part(0.0), &x.part, &mut panel.symbol);
                 if x.part.footprint.is_some() {
-                    footprint_picture(ui, right, &x.part, &mut panel.board);
+                    footprint_picture(ui, part(1.0), &x.part, &mut panel.board);
+                    panel.body.show(ui, part(2.0), false);
                 } else {
                     let text = match x.fits.len() {
                         0 => "No footprint chosen".to_string(),
@@ -502,6 +582,11 @@ fn preview(ui: &mut Ui, panel: &mut PartsPanel) -> bool {
         let datasheet = loaded.map_or(String::new(), |x| x.datasheet.clone());
         ui.horizontal(|ui| {
             place = forms::push_button(ui, "Place", true);
+            let on = panel.marks().favourites.contains(&row.id);
+            let hint = "Keep this part among the favourites";
+            if chip(ui, &tk, "Favourite", hint, on) {
+                panel.mark(|m| m.toggle(&row.id));
+            }
             if web(&datasheet) {
                 ui.hyperlink_to("Datasheet", &datasheet)
                     .on_hover_text(&datasheet);
@@ -548,6 +633,7 @@ pub(crate) fn scene(part: &Part) -> Project {
         back: false,
         locked: true,
         nets: BTreeMap::new(),
+        not_fitted: false,
     });
     let sheet = Sheet {
         symbols: BTreeMap::from([(SymbolId(0), symbol)]),
@@ -589,6 +675,66 @@ pub(crate) fn footprint_picture(ui: &mut Ui, rect: Rect, part: &Part, state: &mu
     picture(ui, rect, "Footprint", |ui| {
         board::show(ui, &drawn, state);
     });
+}
+/// The 3D body of a footprint on a piece of board.
+#[derive(Default)]
+pub(crate) struct Body {
+    of: Option<Footprint>,
+    /// The view compares by address, so one project is kept for as long as the part is the same.
+    scene: Option<Arc<Project>>,
+    state: board3d::State,
+}
+impl Body {
+    /// As `set`, for a part that may be the same as before.
+    pub fn follow(&mut self, part: &Part) {
+        if self.of != part.footprint {
+            self.of.clone_from(&part.footprint);
+            self.set(Some(part));
+        }
+    }
+    pub fn set(&mut self, part: Option<&Part>) {
+        self.scene = part.filter(|x| x.footprint.is_some()).map(|part| {
+            let mut p = scene(part);
+            let pads = part.footprint.iter().flat_map(|f| &f.pads);
+            let mut around: Vec<Pt> = pads.flat_map(cc_library::shape::pad_ring).collect();
+            let drawn = part.footprint.iter().flat_map(|f| &f.drawings);
+            around.extend(drawn.flat_map(|d| cc_library::shape::points(&d.kind)));
+            if let (Some((a, b)), Some(board)) = (cc_library::shape::bounds(&around), &mut p.board)
+            {
+                let rim = Pt::mm(0.5, 0.5);
+                let (a, b) = (a - rim, b + rim);
+                let outer = vec![a, Pt { x: b.x, y: a.y }, b, Pt { x: a.x, y: b.y }];
+                let holes = Vec::new();
+                board.outline.push(Drawing {
+                    layer: EDGE,
+                    width: Nm(0),
+                    kind: DrawingKind::Poly(Poly { outer, holes }),
+                });
+            }
+            Arc::new(p)
+        });
+        self.state.fit = true;
+    }
+    /// `live`: the mouse turns it.
+    pub fn show(&mut self, ui: &mut Ui, rect: Rect, live: bool) {
+        let Some(scene) = &self.scene else {
+            let tk = Tokens::get(ui.ctx());
+            message(ui, rect, "No footprint", tk.text_dim);
+            return;
+        };
+        self.state.locate = Some(cc_library::model_file);
+        let state = &mut self.state;
+        if live {
+            let area = UiBuilder::new().max_rect(rect).id_salt("3D body");
+            ui.scope_builder(area, |ui| board3d::show(ui, scene, state));
+        } else {
+            picture(ui, rect, "3D body", |ui| board3d::show(ui, scene, state));
+        }
+    }
+}
+/// None in tests: they must not touch the user's favourites.
+fn marks_file() -> Option<std::path::PathBuf> {
+    cc_library::marks_file().filter(|_| !cfg!(test))
 }
 /// A small icon inside a control.
 pub(crate) fn mark(ui: &Ui, center: egui::Pos2, icon: &str, color: egui::Color32) {

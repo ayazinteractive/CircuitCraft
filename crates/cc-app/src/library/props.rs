@@ -1,10 +1,10 @@
 //! The right dock: properties of the selected thing, and the forms with steps.
 use super::draft::{self, Array, Order, Sel};
-use super::wizard::{self, Family, Wizard};
 use super::{Library, Panel, Tool, apply, attach, import, read_models};
 use crate::parts_panel::{chooser, field, web};
 use crate::pick::{Pick, browse};
 use crate::state::AppState;
+use cc_library::wizard::{self, Density, Family, Wizard};
 use cc_look::Tokens;
 use cc_model::*;
 use cc_ui::dock;
@@ -423,7 +423,7 @@ fn drawing_rows(ui: &mut Ui, d: &mut Drawing, footprint: bool, notice: &mut Opti
     length_row(ui, "Line width", &mut d.width, 0, notice);
 }
 /// Rows of one kind belong together; the margin is the dock's.
-fn group(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+pub(super) fn group(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     let pad = Tokens::PAD as i8;
     let margin = egui::Margin {
         left: pad,
@@ -445,7 +445,7 @@ pub fn show(ui: &mut Ui, s: &mut AppState, p: &Project) {
                 s.library.edit(p, part);
                 s.library.footprint.fitted = false;
             }
-            Err(e) => s.notice = Some(e),
+            Err(e) => s.fail(e),
         }
     }
     egui::ScrollArea::vertical()
@@ -457,6 +457,7 @@ pub fn show(ui: &mut Ui, s: &mut AppState, p: &Project) {
             Panel::Array(a) => array_form(ui, s, p, a),
             Panel::Wizard(w) => wizard_form(ui, s, p, w),
             Panel::Models(path, found) => models_form(ui, s, path, found),
+            Panel::Own => super::own::show(ui, s),
         });
 }
 fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
@@ -550,7 +551,7 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
     }
 }
 /// The buttons under a form with steps. `Some(true)`: do it, `Some(false)`: close.
-fn finish(ui: &mut Ui, label: &str) -> Option<bool> {
+pub(super) fn finish(ui: &mut Ui, label: &str) -> Option<bool> {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let go = push_button(ui, label, true);
@@ -664,7 +665,7 @@ fn array_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut a: Array) {
                 s.library.symbol.fitted = false;
                 s.library.footprint.fitted = false;
             }
-            Err(e) => s.notice = Some(e),
+            Err(e) => s.fail(e),
         }
     }
 }
@@ -698,50 +699,88 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
         group(ui, |ui| {
             let notice = &mut s.notice;
             ui.weak("Dimensions from the datasheet in mm. A range is typed as 5.8-6.2.");
-            if f == Family::Sot {
-                let counts = [3, 5, 6];
-                let mut i = counts.iter().position(|n| *n == w.pins).unwrap_or(0);
-                if segmented_row(ui, "Pins", &["3", "5", "6"], &mut i) {
-                    w.pins = counts.get(i).copied().unwrap_or(3);
+            let some = |ui: &mut Ui, counts: &[u32], pins: &mut u32| {
+                let mut i = counts.iter().position(|n| n == pins).unwrap_or(0);
+                let labels: Vec<String> = counts.iter().map(u32::to_string).collect();
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                if segmented_row(ui, "Pins", &labels, &mut i) {
+                    *pins = counts.get(i).copied().unwrap_or(3);
                 }
-            } else if f != Family::Chip {
-                count_row(ui, "Pins", &mut w.pins);
+            };
+            match f {
+                Family::Sot => {
+                    some(ui, &[3, 5, 6, 8], &mut w.pins);
+                    if w.pins != old.pins {
+                        w.pitch = Nm::mm(if w.pins == 8 { 0.65 } else { 0.95 });
+                    }
+                }
+                Family::Sot223 => {
+                    some(ui, &[3, 4], &mut w.pins);
+                    ui.weak("With 3 pins the tab is pin 2, with 4 it is pin 4.");
+                }
+                Family::Bga => {
+                    count_row(ui, "Columns", &mut w.columns);
+                    count_row(ui, "Rows", &mut w.rows);
+                    count_row(ui, "Empty columns", &mut w.omit.0);
+                    count_row(ui, "Empty rows", &mut w.omit.1);
+                }
+                _ if f.two_ends() => {}
+                _ => count_row(ui, "Pins", &mut w.pins),
             }
-            if matches!(f, Family::Qfp | Family::Qfn) {
+            if f.quad() {
                 count_row(ui, "Pins on left", &mut w.side);
             }
-            if f == Family::Header {
+            if f.grid() {
                 count_row(ui, "Rows", &mut w.rows);
+                let mut i = usize::from(w.down);
+                if segmented_row(ui, "Count", &["Across", "Down"], &mut i) {
+                    w.down = i == 1;
+                }
             }
-            if f != Family::Chip {
+            if !f.two_ends() {
                 length_row(ui, "Pitch", &mut w.pitch, 1, notice);
+            }
+            if f.grid() || f == Family::Bga {
+                if w.row_pitch == old.pitch {
+                    w.row_pitch = w.pitch;
+                }
+                length_row(ui, "Row pitch", &mut w.row_pitch, 1, notice);
             }
             if f != Family::Header {
                 length_row(ui, "Body width", &mut w.width, 0, notice);
                 length_row(ui, "Body length", &mut w.length, 0, notice);
             }
             length_row(ui, "Height", &mut w.height, 0, notice);
-            match f {
-                Family::Header => {}
-                Family::Dip => {
-                    length_row(ui, "Row spacing", &mut w.span.1, 1, notice);
-                    w.span.0 = w.span.1;
-                }
-                _ => {
-                    span_row(ui, "Lead span", &mut w.span, notice);
-                    span_row(ui, "Lead length", &mut w.lead, notice);
-                }
+            if f == Family::Dip {
+                length_row(ui, "Row spacing", &mut w.span.1, 1, notice);
+                w.span.0 = w.span.1;
             }
-            let thick = matches!(f, Family::Header | Family::Dip);
-            let label = if thick { "Lead diameter" } else { "Lead width" };
+            if f.leads() {
+                span_row(ui, "Lead span", &mut w.span, notice);
+                span_row(ui, "Lead length", &mut w.lead, notice);
+            }
+            let label = match f {
+                Family::Bga => "Ball diameter",
+                _ if f.drilled() => "Lead diameter",
+                _ => "Lead width",
+            };
             span_row(ui, label, &mut w.lead_width, notice);
-            if f == Family::Qfn {
+            if f == Family::Sot223 {
+                span_row(ui, "Tab width", &mut w.tab, notice);
+            }
+            if f.exposed() {
                 length_row(ui, "Exposed pad X", &mut w.exposed.x, 0, notice);
                 length_row(ui, "Exposed pad Y", &mut w.exposed.y, 0, notice);
             }
+            let mut i = w.density as usize;
+            if choice_row(ui, "Density", &Density::ALL.map(Density::label), &mut i)
+                && let Some(d) = Density::ALL.get(i)
+            {
+                w.density = *d;
+            }
         });
     });
-    if matches!(f, Family::Qfp | Family::Qfn) && w.pins != old.pins && w.family == old.family {
+    if f.quad() && w.pins != old.pins && w.family == old.family {
         w.side = w.pins / 4;
     }
     let built = w.build();
@@ -752,7 +791,11 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
                     let size = format!("{} × {} mm", pad.size.x.to_mm(), pad.size.y.to_mm());
                     info_row(ui, "Pad size", &size);
                 }
-                ui.weak("Pad sizes follow IPC-7351B, nominal density. Compare with the datasheet.");
+                if let Some([toe, heel, side]) = w.fillets() {
+                    info_row(ui, "Toe, heel, side", &format!("{toe}, {heel}, {side} mm"));
+                }
+                info_row(ui, "Courtyard", &format!("{} mm around", w.excess()));
+                ui.weak("Pad sizes follow IPC-7351B. Compare them with the datasheet.");
             }
             Err(e) => dock::note(ui, Tone::Error, e),
         }

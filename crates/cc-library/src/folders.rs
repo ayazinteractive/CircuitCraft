@@ -82,6 +82,10 @@ pub(crate) fn detect() -> Folders {
     let user = user.map_or(Vec::new(), |u| versions(&u));
     let prefs = preferences().map_or(Vec::new(), |p| versions(&p));
     let mut out = Folders::default();
+    if let Some(dir) = crate::own::root() {
+        out.symbols.push(dir.clone());
+        out.footprints.push(dir);
+    }
     // The user's choices come first: of two libraries with one name, the first wins.
     if let Some((version, dir)) = prefs.first() {
         let vars = variables(version, dir, &installed, &user);

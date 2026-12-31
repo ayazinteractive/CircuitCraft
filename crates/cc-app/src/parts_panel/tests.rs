@@ -36,6 +36,7 @@ fn request(query: &str, family: Option<Family>) -> find::Request {
     find::Request {
         query: query.into(),
         family,
+        only: None,
         scope: Scope::All,
         ready: 0,
         revision: 0,
@@ -104,6 +105,13 @@ fn recent_parts_come_first_only_without_a_query() {
     assert_eq!(all.len(), samples::parts().len());
     let r = find::rows(&request("resistor", None), &p, &recent, None);
     assert_eq!(names(&r), ["R"]);
+    let some = find::Request {
+        only: Some(vec!["LED".into()]),
+        ..request("", None)
+    };
+    assert_eq!(names(&find::rows(&some, &p, &[], None)), ["LED"]);
+    let pins = find::rows(&request("pins:3", None), &p, &[], None);
+    assert!(pins.iter().all(|r| r.pins == 3) && names(&pins).contains(&"2N3904"));
     let power = find::rows(&request("", Some(Family::Power)), &p, &[], None);
     assert_eq!(names(&power), ["GND", "VCC"]);
 }
