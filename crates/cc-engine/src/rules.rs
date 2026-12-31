@@ -77,6 +77,22 @@ fn check_nets<'a>(field: &str, nets: impl IntoIterator<Item = &'a NetName>) -> R
     }
     Ok(())
 }
+/// Nets that no pin and no pad has: allowed, since the net may come later, but never silent.
+fn reply(p: &Project, id: Value, nets: &[&NetName]) -> Value {
+    let drawn = cc_net::extract(p).0;
+    let pads = p.board.iter().flat_map(|b| b.footprints.values());
+    let known: BTreeSet<&NetName> = drawn
+        .iter()
+        .map(|n| &n.name)
+        .chain(pads.flat_map(|f| f.nets.values()))
+        .collect();
+    let unknown: Vec<_> = nets.iter().filter(|n| !known.contains(*n)).collect();
+    let mut out = json!({ "id": id });
+    if !unknown.is_empty() {
+        out["unknown_nets"] = json!(unknown);
+    }
+    out
+}
 pub fn set_rule(next: &mut Arc<Project>, q: RuleSet) -> Res<Value> {
     if q.id.is_some_and(|id| !next.rules.contains_key(&id)) {
         return Err(missing("rule"));
@@ -105,8 +121,14 @@ pub fn set_rule(next: &mut Arc<Project>, q: RuleSet) -> Res<Value> {
         scope: q.scope,
         limits: q.limits,
     };
+    let nets = match &rule.scope {
+        Scope::Net(n) => vec![n],
+        Scope::Pair(a, b) => vec![a, b],
+        Scope::All | Scope::Area(_) => Vec::new(),
+    };
+    let out = reply(next, json!(id), &nets);
     Arc::make_mut(next).rules.insert(id, rule);
-    Ok(json!({"id": id}))
+    Ok(out)
 }
 pub fn set_class(next: &mut Arc<Project>, q: ClassSet) -> Res<Value> {
     if q.id.is_some_and(|id| !next.classes.contains_key(&id)) {
@@ -124,6 +146,7 @@ pub fn set_class(next: &mut Arc<Project>, q: ClassSet) -> Res<Value> {
         nets: q.nets,
         limits: q.limits,
     };
+    let out = reply(next, json!(id), &class.nets.iter().collect::<Vec<_>>());
     Arc::make_mut(next).classes.insert(id, class);
-    Ok(json!({"id": id}))
+    Ok(out)
 }

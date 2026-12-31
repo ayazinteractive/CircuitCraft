@@ -1,17 +1,21 @@
 //! KiCad formats; written only from published documentation.
 mod footprint;
+mod import;
+mod pcb;
+mod sch;
 mod sexp;
 mod symbol;
 use cc_fab::common;
 use cc_model::*;
 pub use footprint::{pad_count, parse_footprint};
+pub use import::{Host, Import, NetPins, import};
 use sexp::S;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 pub use symbol::{SymbolHeader, parse_symbol, parse_symbols, symbol_headers};
 
 /// KiCad 8 layer numbers; the cc-model constants use them too. 0..=31 are copper.
-const TECH: [&str; 18] = [
+const TECH: [&str; 27] = [
     "B.Adhes",
     "F.Adhes",
     "B.Paste",
@@ -30,6 +34,15 @@ const TECH: [&str; 18] = [
     "F.CrtYd",
     "B.Fab",
     "F.Fab",
+    "User.1",
+    "User.2",
+    "User.3",
+    "User.4",
+    "User.5",
+    "User.6",
+    "User.7",
+    "User.8",
+    "User.9",
 ];
 /// Zones from this priority on are teardrops; the same number as `cc_drc::TEARDROP`, which this crate cannot see.
 const TEARDROP: u32 = 1_000_000;
@@ -51,10 +64,18 @@ fn layer_ids(name: &str) -> Vec<LayerId> {
             .flat_map(|side| layer_ids(&format!("{side}{rest}")))
             .collect();
     }
-    (0..50)
-        .map(LayerId)
-        .filter(|l| layer_name(*l).is_ok_and(|n| n == name))
-        .collect()
+    layer_id(name).into_iter().collect()
+}
+fn layer_id(name: &str) -> Option<LayerId> {
+    let inner = || name.strip_prefix("In")?.strip_suffix(".Cu")?.parse().ok();
+    Some(match name {
+        "F.Cu" => F_CU,
+        "B.Cu" => B_CU,
+        _ => match TECH.iter().position(|t| *t == name) {
+            Some(i) => LayerId(i as u16 + 32),
+            None => LayerId(inner().filter(|n| (1..=30).contains(n))?),
+        },
+    })
 }
 fn flip(l: LayerId) -> LayerId {
     match l.0 {
@@ -71,7 +92,19 @@ fn angle(s: &S) -> Result<Angle, String> {
     Ok(Angle((s.num(3)? * 1000.0).round() as i32))
 }
 fn points(s: &S) -> Result<Vec<Pt>, String> {
-    s.need("pts")?.all("xy").map(S::pt).collect()
+    let mut out = Vec::new();
+    for p in s.need("pts")?.items() {
+        match p.head() {
+            "xy" => out.push(p.pt()?),
+            "arc" => out.extend(footprint::arc(
+                p.pt_of("start")?,
+                p.pt_of("mid")?,
+                p.pt_of("end")?,
+            )),
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 fn lines(p: &[Pt]) -> Vec<DrawingKind> {
     p.windows(2)
@@ -88,6 +121,9 @@ fn ring(mut p: Vec<Pt>, filled: bool) -> Vec<DrawingKind> {
     p.extend(p.first().copied());
     lines(&p)
 }
+fn corners(a: Pt, b: Pt) -> Vec<Pt> {
+    vec![a, Pt { x: b.x, y: a.y }, b, Pt { x: a.x, y: b.y }]
+}
 fn filled(s: &S) -> bool {
     s.get("fill").is_some_and(|f| {
         let v = f.get("type").unwrap_or(f).arg(1);
@@ -99,14 +135,11 @@ fn graphic(s: &S) -> Result<Vec<DrawingKind>, String> {
     let filled = filled(s);
     Ok(match s.head() {
         "polyline" if !filled => lines(&points(s)?),
-        "polyline" | "fp_poly" => ring(points(s)?, filled),
+        "polyline" | "fp_poly" | "gr_poly" => ring(points(s)?, filled),
         "fp_line" | "gr_line" => lines(&[s.pt_of("start")?, s.pt_of("end")?]),
         "rectangle" | "fp_rect" | "gr_rect" => {
             let (a, b) = (s.pt_of("start")?, s.pt_of("end")?);
-            ring(
-                vec![a, Pt { x: b.x, y: a.y }, b, Pt { x: a.x, y: b.y }],
-                filled,
-            )
+            ring(corners(a, b), filled)
         }
         "arc" | "fp_arc" | "gr_arc" => vec![DrawingKind::Seg(Seg::Arc {
             a: s.pt_of("start")?,
@@ -121,18 +154,12 @@ fn graphic(s: &S) -> Result<Vec<DrawingKind>, String> {
             };
             vec![DrawingKind::Circle { c, r }]
         }
-        "bezier" | "fp_curve" => match points(s)?.as_slice() {
+        "bezier" | "fp_curve" | "gr_curve" => match points(s)?.as_slice() {
             &[a, b, c, d] => lines(&bezier([a, b, c, d])),
             _ => vec![],
         },
         "text_box" => match (s.pt_of("at"), s.pt_of("size")) {
-            (Ok(a), Ok(size)) => {
-                let b = a + size;
-                ring(
-                    vec![a, Pt { x: b.x, y: a.y }, b, Pt { x: a.x, y: b.y }],
-                    false,
-                )
-            }
+            (Ok(a), Ok(size)) => ring(corners(a, a + size), false),
             _ => vec![],
         },
         _ => vec![],
@@ -213,8 +240,9 @@ fn text(s: &S, words: &str, rot: Angle, down: i64) -> Result<Option<DrawingKind>
     };
     // shortcut: a character counts as 0.8 of its height; measure the font when justified texts look misplaced
     let half = height.0 * 2 / 5 * words.chars().count().min(1000) as i64;
+    let seen = 1 - 2 * side("mirror");
     let shift = Pt::new(
-        (side("left") - side("right")) * half,
+        (side("left") - side("right")) * half * seen,
         (side("top") - side("bottom")) * height.0 / 2,
     );
     let shift = cc_geom::place(shift, Pt::default(), rot, false);
@@ -377,7 +405,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
             .filter(|l| l.kind == LayerKind::Copper)
             .map(|l| l.id),
     );
-    for l in copper.into_iter().chain((32..50).map(LayerId)) {
+    for l in copper.into_iter().chain((32..59).map(LayerId)) {
         let kind = if l.0 < 32 { "signal" } else { "user" };
         let _ = writeln!(o, "({} {} {kind})", l.0, q(&layer_name(l)?));
     }
@@ -432,7 +460,12 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
         let layers: Result<Vec<_>, _> = z.layers.iter().map(|l| layer_name(*l)).collect();
         let layers: Vec<_> = layers?.iter().map(|l| q(l)).collect();
         // A teardrop only works if it is joined to its pad without thermal gaps.
-        let solid = if z.priority >= TEARDROP { " yes" } else { "" };
+        // Marked as one, it may overlap other teardrops and pours.
+        let (solid, attr) = if z.priority >= TEARDROP {
+            (" yes", " (attr (teardrop (type padvia)))")
+        } else {
+            ("", "")
+        };
         let body = if z.keepout {
             "(keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))"
         } else {
@@ -454,7 +487,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
         }
         let _ = writeln!(
             o,
-            "(zone (net {}) (net_name {}) (layers {}) (hatch edge 0.5) (priority {}) (connect_pads{solid} (clearance 0.2)) (min_thickness 0.25) (filled_areas_thickness no) {body} (polygon {}){fill})",
+            "(zone (net {}) (net_name {}) (layers {}) (hatch edge 0.5) (priority {}){attr} (connect_pads{solid} (clearance 0.2)) (min_thickness 0.25) (filled_areas_thickness no) {body} (polygon {}){fill})",
             net(&z.net),
             q(z.net.as_ref().map_or("", |n| &n.0)),
             layers.join(" "),
@@ -484,9 +517,11 @@ fn footprint(
     nets: &BTreeMap<&str, usize>,
     value: &str,
 ) -> Result<(), String> {
-    // In the file, items on the back are already mirrored; the pad angle is absolute.
+    // In the file, items on the back are already mirrored; the pad angle is absolute. KiCad turns a part over top to
+    // bottom, the model left to right: half a turn more. 3D bodies depend on it.
+    let file_rot = f.rot.0 + if f.back { 180_000 } else { 0 };
     let side = |l: LayerId| if f.back { flip(l) } else { l };
-    let local = |p: Pt| if f.back { Pt::new(-p.x.0, p.y.0) } else { p };
+    let local = |p: Pt| if f.back { Pt::new(p.x.0, -p.y.0) } else { p };
     let turn = |a: i32| if f.back { -a } else { a };
     let mirror = if f.back { " (justify mirror)" } else { "" };
     let _ = writeln!(
@@ -496,16 +531,16 @@ fn footprint(
         if f.locked { " (locked yes)" } else { "" },
         q(&layer_name(side(F_CU))?),
         xy(f.at),
-        deg(f.rot.0)
+        deg(file_rot)
     );
     let top = f.footprint.pads.iter().map(|p| p.at.y.0 - p.size.y.0 / 2);
     let above = Pt::new(0, top.min().unwrap_or(0) - 1_000_000);
     // Positions are relative to the turned part, text angles are absolute.
-    let label = cc_geom::place(label - f.at, Pt::default(), Angle(-f.rot.0), false);
+    let label = cc_geom::place(label - f.at, Pt::default(), Angle(-file_rot), false);
     let size = common::HEIGHT.to_mm();
     for (key, val, layer, at, turn) in [
         ("Reference", f.designator.as_str(), F_SILK, label, 0),
-        ("Value", value, LayerId(49), above, f.rot.0),
+        ("Value", value, LayerId(49), local(above), f.rot.0),
     ] {
         let _ = writeln!(
             o,
@@ -589,7 +624,7 @@ fn footprint(
             "(pad {} {kind} {shape} (at {} {}) (size {}){drill} (layers {}){extra}{net})",
             q(&p.number),
             xy(local(p.at)),
-            deg(f.rot.0 + turn(p.rot.0)),
+            deg(file_rot + turn(p.rot.0)),
             xy(size),
             layers.join(" ")
         );

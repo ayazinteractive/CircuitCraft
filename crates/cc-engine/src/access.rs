@@ -33,6 +33,21 @@ impl Access {
             .any(|r| real.starts_with(r));
         inside.then_some(real).ok_or_else(refuse)
     }
+    /// `check` for a project folder: no link in it may lead a read or a write outside the limit.
+    pub fn check_project(&self, path: &Path) -> Result<PathBuf, CommandError> {
+        let dir = self.check(path)?;
+        if self.roots.is_none() {
+            return Ok(dir);
+        }
+        for d in [dir.clone(), dir.join("sheets"), dir.join("parts")] {
+            for entry in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                    self.check(&entry.path())?;
+                }
+            }
+        }
+        Ok(dir)
+    }
 }
 /// Resolves the deepest existing ancestor and appends the rest. `..` or a dangling link in the rest is rejected.
 fn resolve(path: &Path) -> Option<PathBuf> {

@@ -19,7 +19,10 @@ pub fn pad_count(s: &str) -> u32 {
     numbers.len() as u32
 }
 pub fn parse_footprint(s: &str) -> Result<Footprint, String> {
-    let root = sexp::parse(s)?;
+    read(&sexp::parse(s)?, Angle(0))
+}
+/// `turn`: the angle of a footprint on a board. Angles of pads and texts include it in the file, positions do not.
+pub(crate) fn read(root: &S, turn: Angle) -> Result<Footprint, String> {
     if !matches!(root.head(), "footprint" | "module") {
         return Err("not a KiCad footprint".into());
     }
@@ -30,7 +33,7 @@ pub fn parse_footprint(s: &str) -> Result<Footprint, String> {
     for item in root.items() {
         match item.head() {
             "pad" => {
-                let pads = pads(item).map_err(|e| format!("pad {}: {e}", item.arg(1)))?;
+                let pads = pads(item, turn).map_err(|e| format!("pad {}: {e}", item.arg(1)))?;
                 out.pads.extend(pads);
                 continue;
             }
@@ -40,35 +43,43 @@ pub fn parse_footprint(s: &str) -> Result<Footprint, String> {
             }
             _ => {}
         }
-        let Some(layer) = item
-            .get("layer")
-            .and_then(|l| layer_ids(l.arg(1)).first().copied())
-        else {
-            continue;
-        };
-        let mut width = item.width()?;
-        let mut kinds = graphic(item)?;
         // Designator, value and their placeholders are drawn from the project, not from the library.
-        if item.head() == "fp_text"
-            && item.arg(1) == "user"
-            && !item.arg(2).contains("${")
-            && !hidden(item)
-        {
-            kinds.extend(text(item, item.arg(2), angle(item.need("at")?)?, 1)?);
-        }
-        for k in &mut kinds {
-            // A disc has no pen in the model.
-            if let DrawingKind::Circle { r, .. } = k
-                && super::filled(item)
-            {
-                *r = *r + Nm(width.0.max(0) / 2);
-                width = Nm(0);
-            }
-        }
+        let own = item.head() == "fp_text" && item.arg(1) == "user" && !item.arg(2).contains("${");
         out.drawings
-            .extend(kinds.into_iter().map(|kind| Drawing { layer, width, kind }));
+            .extend(drawings(item, own.then(|| item.arg(2)), turn)?);
     }
     Ok(out)
+}
+/// A graphic item of a footprint or a board on each of its layers; `words` is the text of a text item.
+pub(crate) fn drawings(item: &S, words: Option<&str>, turn: Angle) -> Result<Vec<Drawing>, String> {
+    let named = item.get("layer").or(item.get("layers"));
+    let named = named.map_or(&[][..], S::items).iter().skip(1);
+    let layers: Vec<LayerId> = named.flat_map(|l| layer_ids(l.text())).collect();
+    if layers.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut width = item.width()?;
+    let mut kinds = graphic(item)?;
+    if let Some(words) = words {
+        let rot = Angle(angle(item.need("at")?)?.0 - turn.0);
+        kinds.extend(text(item, words, rot, 1)?);
+    }
+    for k in &mut kinds {
+        // A disc has no pen in the model; on the board edge a fill means nothing.
+        if let DrawingKind::Circle { r, .. } = k
+            && super::filled(item)
+            && !layers.contains(&EDGE)
+        {
+            *r = *r + Nm(width.0.max(0) / 2);
+            width = Nm(0);
+        }
+    }
+    let on = |layer: &LayerId| {
+        let layer = *layer;
+        let one = move |kind| Drawing { layer, width, kind };
+        kinds.iter().cloned().map(one).collect::<Vec<_>>()
+    };
+    Ok(layers.iter().flat_map(on).collect())
 }
 fn model(s: &S) -> Result<Option<Model3d>, String> {
     if hidden(s) || s.arg(1).is_empty() {
@@ -92,7 +103,7 @@ fn model(s: &S) -> Result<Option<Model3d>, String> {
     }))
 }
 /// Usually one. A custom pad made of separate pieces becomes one pad per piece, all with the same number.
-fn pads(s: &S) -> Result<Vec<Pad>, String> {
+fn pads(s: &S, turn: Angle) -> Result<Vec<Pad>, String> {
     let at = s.need("at")?;
     let size = s.pt_of("size")?;
     let short = Nm(size.x.0.min(size.y.0));
@@ -131,7 +142,7 @@ fn pads(s: &S) -> Result<Vec<Pad>, String> {
     let mut pad = Pad {
         number: s.arg(1).into(),
         at: at.pt()?,
-        rot: angle(at)?,
+        rot: Angle(angle(at)?.0 - turn.0),
         size,
         shape,
         drill: None,
@@ -305,7 +316,7 @@ fn stroke(path: &[Pt], pen: Nm) -> Vec<Poly> {
     }));
     out
 }
-fn arc(a: Pt, mid: Pt, b: Pt) -> Vec<Pt> {
+pub(crate) fn arc(a: Pt, mid: Pt, b: Pt) -> Vec<Pt> {
     let Some(c) = common::centre(a, mid, b) else {
         return vec![a, b];
     };

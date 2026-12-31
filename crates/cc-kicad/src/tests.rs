@@ -426,19 +426,266 @@ fn writes_board() {
     assert_eq!(back.need("layer").unwrap().arg(1), "B.Cu");
     assert_eq!(
         back.all("pad").nth(1).unwrap().pt_of("at").unwrap(),
-        Pt::mm(-2., 0.)
+        Pt::mm(2., 0.)
     );
+    // Half a turn more than in the model, as KiCad turns parts over the other way.
+    assert_eq!(back.need("at").unwrap().arg(3), "270");
     let filled = root.need("zone").unwrap().need("filled_polygon").unwrap();
     assert_eq!(filled.need("layer").unwrap().arg(1), "B.Cu");
     assert_eq!(points(filled).unwrap().len(), 3);
     assert!(s.contains("(connect_pads (clearance"));
     for z in p.board.as_mut().unwrap().zones.values_mut() {
         z.filled_at = None;
+        z.fill.clear();
         z.priority = TEARDROP;
     }
     let s2 = write_pcb(&p).unwrap();
     assert!(!s2.contains("filled_polygon") && s2.contains("(connect_pads yes (clearance"));
+    assert!(s2.contains("(attr (teardrop (type padvia)))") && !s.contains("teardrop"));
+    // Reading it back gives the same board.
+    let mut again = open_board(&s2).unwrap().project.board.unwrap();
+    let same = |a: &Placed, b: &Placed| {
+        assert_eq!(
+            (&a.footprint, a.at, a.rot, a.back),
+            (&b.footprint, b.at, b.rot, b.back)
+        );
+        assert_eq!((&a.nets, &a.designator), (&b.nets, &b.designator));
+    };
+    let old = p.board.take().unwrap();
+    assert_eq!(again.footprints.len(), 2);
+    old.footprints
+        .values()
+        .zip(again.footprints.values_mut())
+        .for_each(|(a, b)| {
+            b.footprint
+                .pads
+                .iter_mut()
+                .zip(&a.footprint.pads)
+                .for_each(|(b, a)| {
+                    // The writer sorts the layers and repeats the copper of a drilled pad.
+                    assert!(a.layers.iter().all(|l| b.layers.contains(l)));
+                    b.layers.clone_from(&a.layers);
+                });
+            same(a, b);
+        });
+    assert!(old.tracks.values().eq(again.tracks.values()));
+    assert!(old.vias.values().eq(again.vias.values()));
+    let list = |b: &Board| b.zones.values().cloned().collect::<Vec<_>>();
+    assert_eq!(list(&old), list(&again));
+    assert_eq!(old.outline, again.outline);
     if let Ok(path) = std::env::var("CC_KICAD_OUT") {
         std::fs::write(path, s).unwrap();
+    }
+}
+
+/// Imports files that exist only here; "p.kicad_pro" is opened when it is among them.
+fn open_files(files: &[(&str, &str)]) -> Result<Import, String> {
+    let find = |p: &std::path::Path| {
+        let name = p.to_str().unwrap_or("");
+        Ok(files.iter().find(|f| f.0 == name).map(|f| f.1.to_string()))
+    };
+    let host = Host {
+        read: &find,
+        footprint: &|_| None,
+        nets: &|_| vec![],
+    };
+    import(std::path::Path::new(files[0].0), &host)
+}
+fn open_board(s: &str) -> Result<Import, String> {
+    open_files(&[("p.kicad_pcb", s)])
+}
+#[test]
+fn boards_of_several_versions() {
+    let old = r#"(kicad_pcb (version 20211014) (generator pcbnew) (general (thickness 1.6))
+ (layers (0 "F.Cu" signal) (1 "In1.Cu" power "GND plane") (31 "B.Cu" signal) (44 "Edge.Cuts" user) (50 "User.1" user))
+ (net 0 "") (net 1 "/A{slash}B") (net 2 "GND")
+ (footprint "L:F" (layer "B.Cu") (at 10 10 90) (path "/11/22") (attr smd dnp)
+  (fp_text reference "U7" (at 0 0 90) (layer "B.SilkS")) (fp_line (start 0 1) (end 2 1) (layer "B.SilkS") (width 0.1))
+  (pad "1" smd rect (at 1 2 100) (size 1 2) (layers "B.Cu" "B.Mask") (net 1 "/A{slash}B") (zone_connect 2))
+  (pad "1" smd rect (at 5 2 90) (size 1 2) (layers "B.Cu") (net 2 "GND")))
+ (gr_poly (pts (xy 0 0) (xy 50 0) (arc (start 50 0) (mid 60 10) (end 50 20)) (xy 0 20)) (layer "Edge.Cuts") (width 0.1) (fill solid))
+ (segment (start 1 1) (end 2 1) (width 0.2) (layer "In1.Cu") (net 1) (tstamp 1)) (via blind (at 3 3) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net 2) locked)
+ (segment (start 1 1) (end 2 1) (width 0.2) (layer "Nope") (net 1))
+ (zone (net 0) (net_name "") (layers "*.Cu") (keepout (tracks not_allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+  (polygon (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9))) (polygon (pts (xy 3 3) (xy 4 3) (xy 4 4) (xy 3 4))))
+ (dimension (type aligned) (layer "User.1") (pts (xy 0 0) (xy 10 0)) (height 3) (style (thickness 0.1) (arrow_length 1) (extension_height 0.5) (extension_offset 0)) (gr_text "10 mm" (at 5 2) (layer "User.1") (effects (font (size 1 1)))))
+ (strange 1))"#;
+    let out = open_board(old).unwrap();
+    let b = out.project.board.unwrap();
+    let f = b.footprints.values().next().unwrap();
+    assert_eq!(
+        (f.designator.as_str(), f.back, f.rot),
+        ("U7", true, Angle(270_000))
+    );
+    // On the board: (10, 10) + (1, 2) turned by 90 degrees.
+    let pad = &f.footprint.pads[0];
+    assert_eq!(
+        cc_geom::place(pad.at, f.at, f.rot, f.back),
+        Pt::mm(12.0, 9.0)
+    );
+    assert_eq!(
+        (pad.rot, &pad.layers),
+        (Angle(350_000), &vec![F_CU, F_MASK])
+    );
+    assert_eq!(f.nets["1"].0, "/A/B");
+    assert_eq!(
+        (
+            f.nets["1_2"].0.as_str(),
+            f.footprint.pads[1].number.as_str()
+        ),
+        ("GND", "1_2")
+    );
+    let t = b.tracks.values().next().unwrap();
+    assert_eq!(
+        (b.tracks.len(), t.layer, t.net.as_ref().unwrap().0.as_str()),
+        (1, LayerId(1), "/A/B")
+    );
+    let v = b.vias.values().next().unwrap();
+    assert!(v.locked && v.to == LayerId(1) && v.net.as_ref().unwrap().0 == "GND");
+    let z = b.zones.values().next().unwrap();
+    assert!(z.keepout && z.layers == [F_CU, LayerId(1), B_CU] && z.outline.len() > 8);
+    assert!(
+        b.outline.len() > 30
+            && b.outline
+                .iter()
+                .all(|d| matches!(d.kind, DrawingKind::Seg(_)))
+    );
+    let copper: Vec<_> = b
+        .layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::Copper)
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(copper, ["F.Cu", "GND plane", "B.Cu"]);
+    let bar = DrawingKind::Seg(Seg::Line {
+        a: Pt::mm(0.0, 3.0),
+        b: Pt::mm(10.0, 3.0),
+    });
+    assert!(
+        b.drawings
+            .values()
+            .any(|d| d.kind == bar && d.layer == LayerId(50))
+    );
+    let all = out.warnings.join("\n");
+    for word in [
+        "dnp",
+        "zone_connect",
+        "Nope",
+        "vias, pads",
+        "strange",
+        "different nets",
+    ] {
+        assert!(all.contains(word), "{word} is missing in {all}");
+    }
+    // KiCad 10 has no net numbers.
+    let new = r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (segment (start 0 0) (end 1 0) (width 0.2) (layer "B.Cu") (net "3")))"#;
+    let b = open_board(new).unwrap().project.board.unwrap();
+    let t = b.tracks.values().next().unwrap();
+    assert_eq!((t.layer, t.net.clone()), (B_CU, Some(NetName("3".into()))));
+}
+#[test]
+fn kicad_6_schematic_and_rules() {
+    // Designators stand in the root file, the old way.
+    let sheet = r#"(kicad_sch (version 20211123) (generator eeschema) (uuid aa) (paper "USLetter") (title_block (title "T ${V}") (rev "2"))
+ (lib_symbols (symbol "Device:R" (property "Reference" "R" (id 0) (at 0 0 0)) (property "Value" "R" (id 1) (at 0 0 0))
+  (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1")) (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2")))))
+ (symbol (lib_id "Device:R") (at 50.8 50.8 90) (unit 1) (in_bom no) (on_board yes) (dnp yes) (uuid bb) (property "Reference" "R?" (id 0) (at 0 0 0)) (property "Value" "1k" (id 1) (at 0 0 0)) (property "Mpn" "X" (id 4) (at 0 0 0)))
+ (wire (pts (xy 46.99 50.8) (xy 40.64 50.8)) (uuid cc)) (label "IN" (at 40.64 50.8 0)) (image (at 1 1) (data "AAAA"))
+ (sheet_instances (path "/" (page "1"))) (symbol_instances (path "/bb" (reference "R9") (unit 1) (value "2k") (footprint ""))))"#;
+    let rules = r#"{"text_variables":{"V":"3"},"net_settings":{"classes":[{"name":"Default","clearance":0.15,"track_width":0.2,"via_diameter":0.6,"via_drill":0.3},{"name":"HV","clearance":1.0}],"netclass_patterns":[{"netclass":"HV","pattern":"/I*"}]},
+ "board":{"design_settings":{"rules":{"min_clearance":0.2,"min_track_width":0.1,"min_copper_edge_clearance":0.5}}}}"#;
+    let out = open_files(&[
+        ("p.kicad_pro", rules),
+        ("p.kicad_sch", sheet),
+        ("p.kicad_pcb", "(kicad_pcb)"),
+    ])
+    .unwrap();
+    let p = &out.project;
+    let s = &p.sheets[&p.root];
+    let r = s.symbols.values().next().unwrap();
+    assert_eq!(
+        (
+            r.designator.as_str(),
+            r.fields["value"].as_str(),
+            r.fields["dnp"].as_str()
+        ),
+        ("R9", "2k", "yes")
+    );
+    assert_eq!(
+        (r.rot, r.fields["Mpn"].as_str(), s.paper.as_str()),
+        (Angle(90_000), "X", "letter")
+    );
+    let w = s.wires.values().next().unwrap();
+    assert_eq!(
+        (
+            w.net_name.as_deref(),
+            w.from.as_ref().map(|p| p.pin.as_str())
+        ),
+        (Some("IN"), Some("1"))
+    );
+    assert_eq!(
+        (p.info["title"].as_str(), p.info["revision"].as_str()),
+        ("T 3", "2")
+    );
+    let limits = &p.rules.values().next().unwrap().limits;
+    assert_eq!(
+        (limits.clearance, limits.via),
+        (Some(Nm(200_000)), Some((Nm(600_000), Nm(300_000))))
+    );
+    assert_eq!(limits.width.unwrap().0, Nm(100_000));
+    assert_eq!(p.classes.values().next().unwrap().name, "HV");
+    let all = out.warnings.join("\n");
+    for word in ["in_bom", "(image)", "min_copper_edge_clearance"] {
+        assert!(all.contains(word), "{word} is missing in {all}");
+    }
+}
+#[test]
+fn hostile_projects_end() {
+    // Two sheets that hold each other twice, a sheet that is not there and one that is not a schematic.
+    let sheet = |id: &str, file: &str| {
+        format!(
+            "(sheet (at 0 0) (size 9 9) (uuid {id}) (property \"Sheetname\" \"{id}\") (property \"Sheetfile\" \"{file}\"))"
+        )
+    };
+    let page = |list: &[&str]| {
+        let all = list
+            .iter()
+            .enumerate()
+            .map(|(i, f)| sheet(&format!("s{i}"), f));
+        format!("(kicad_sch (uuid x) {})", all.collect::<String>())
+    };
+    let root = page(&["a", "a", "gone", "bad"]);
+    let (a, b) = (page(&["b", "b", "p.kicad_sch"]), page(&["a", "c", "c"]));
+    let c = page(&["d", "d", "d", "d", "d", "d", "d", "d"]);
+    let d = page(&["e"; 60]);
+    let files = [
+        ("p.kicad_sch", root.as_str()),
+        ("a", &a),
+        ("b", &b),
+        ("c", &c),
+        ("d", &d),
+        ("e", "(kicad_sch)"),
+        ("bad", "((("),
+    ];
+    let out = open_files(&files).unwrap();
+    assert_eq!(out.project.sheets.len(), 2000);
+    assert!(io::check_tree(&out.project).is_ok());
+    let all = out.warnings.join("\n");
+    for word in [
+        "contains itself",
+        "too many sheets",
+        "gone",
+        "cannot be read",
+    ] {
+        assert!(all.contains(word), "{word} is missing in {all}");
+    }
+    for s in [
+        "",
+        "(kicad_pcb",
+        "(kicad_sch)",
+        "(kicad_pcb (segment (start 1e300 0) (end 0 0) (layer \"F.Cu\")))",
+    ] {
+        let n = open_board(s).map(|i| i.project.board.unwrap().tracks.len());
+        assert!(n.is_err() || n == Ok(0));
     }
 }

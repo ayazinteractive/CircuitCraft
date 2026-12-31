@@ -1,7 +1,9 @@
 //! Commands on selections: move, copy, paste, align, annotate, text and shapes on sheets.
 mod clip;
-mod shift;
-use crate::run::{Res, bad, board_mut, check_designator, err, missing, params, parse, sheet_mut};
+pub(crate) mod shift;
+use crate::run::{
+    Res, bad, board_mut, check_designator, err, field_key, missing, params, parse, sheet_mut,
+};
 use crate::table::schema;
 use crate::{Access, CommandError, CommandSpec, Effect};
 use cc_model::*;
@@ -104,7 +106,10 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, _access: &Access) -> Op
         "edit.align" => parse(v).and_then(|q| align(next, q)),
         "edit.lock" => parse(v).and_then(|q| lock(next, q)),
         "schematic.annotate" => parse(v).and_then(|q| annotate(next, q)),
-        "schematic.set_fields" => parse(v).and_then(|q| set_fields(next, q)),
+        "schematic.set_fields" => parse::<SetFields>(v).and_then(|mut q| {
+            q.fields = known_keys(q.fields);
+            set_fields(next, q)
+        }),
         "schematic.replace" => parse(v).and_then(|q| replace(next, q)),
         "schematic.shape" => parse(v).and_then(|q| shape(next, q)),
         "schematic.set_paper" => parse::<Paper>(v).and_then(|q| {
@@ -124,6 +129,10 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, _access: &Access) -> Op
     })
 }
 
+pub(crate) fn known_keys<T>(fields: BTreeMap<String, T>) -> BTreeMap<String, T> {
+    let fields = fields.into_iter();
+    fields.map(|(k, v)| (field_key(k), v)).collect()
+}
 fn check_keys(fields: &Fields) -> Res<()> {
     if fields.is_empty() || fields.keys().any(|k| k.trim().is_empty()) {
         return Err(bad("fields", "Give at least one field, each with a name"));

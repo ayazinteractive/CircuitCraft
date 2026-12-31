@@ -44,7 +44,11 @@ impl<'t> S<'t> {
             .ok_or_else(|| format!("invalid number in ({}): {:?}", self.head(), self.arg(i)))
     }
     pub fn pt(&self) -> Result<Pt, String> {
-        Ok(Pt::mm(self.num(1)?, self.num(2)?))
+        // 100 m: positions relative to each other still add up to less than a project file may hold.
+        match (self.num(1)?, self.num(2)?) {
+            (x, y) if x.abs().max(y.abs()) <= 1e5 => Ok(Pt::mm(x, y)),
+            _ => Err(format!("a position in ({}) is out of range", self.head())),
+        }
     }
     pub fn pt_of(&self, name: &str) -> Result<Pt, String> {
         self.need(name)?.pt()

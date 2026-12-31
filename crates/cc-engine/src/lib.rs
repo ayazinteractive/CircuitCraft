@@ -2,6 +2,7 @@
 mod access;
 mod board_ops;
 mod edit_ops;
+mod import;
 mod library;
 mod outputs;
 mod parts;
@@ -10,6 +11,7 @@ mod run;
 mod sheets;
 mod table;
 mod tracks;
+mod variants;
 pub use access::{Access, effect};
 use cc_model::Project;
 use serde_json::Value;
@@ -109,8 +111,8 @@ impl Session {
         }
         let mut next = self.project.clone();
         let out = run::run(id, params, &mut next, self.revision + 1, access)?;
-        // Both leave fresh fills behind.
-        if !["pour.fill", "project.open"].contains(&id) {
+        // These leave fresh fills behind.
+        if !["pour.fill", "project.open", "project.import_kicad"].contains(&id) {
             expire_fills(&self.project, &mut next);
         }
         if !Arc::ptr_eq(&next, &self.project) && next != self.project {
@@ -185,6 +187,8 @@ pub fn commands() -> &'static [CommandSpec] {
             board_ops::COMMANDS,
             parts::COMMANDS,
             outputs::COMMANDS,
+            import::COMMANDS,
+            variants::COMMANDS,
         ]
         .concat()
     });

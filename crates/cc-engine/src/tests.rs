@@ -106,7 +106,6 @@ fn new_project_has_usable_board() {
             "route.track",
             json!({"layer":0,"path":[{"x":0,"y":0},{"x":5,"y":0}]}),
         ),
-        ("pour.create", json!({"net":"0","layer":31})),
         ("schematic.junction", json!({"at":{"x":0,"y":0}})),
     ] {
         s.execute(c, &p).unwrap();
@@ -725,4 +724,132 @@ fn paper_open_save_and_delete_leave_nothing_odd() {
     all.extend(sheet.symbols.keys().map(|k| Item::Symbol(root, *k)));
     run(&mut s, "edit.delete", json!({"items": all}));
     assert!(s.project().sheets[&root].junctions.is_empty());
+}
+
+#[test]
+fn a_move_never_joins_nets_silently() {
+    let g = |x: i64, y: i64| Pt::new(x * 1_270_000, y * 1_270_000);
+    let mut s = Session::new(samples::divider());
+    run(&mut s, "project.new", json!({}));
+    run(
+        &mut s,
+        "schematic.place",
+        json!({"part": "GND", "at": g(0, 2)}),
+    );
+    let c = run(
+        &mut s,
+        "schematic.place",
+        json!({"part": "C", "at": g(-10, 2)}),
+    )["id"]
+        .clone();
+    let nets = |s: &Session| {
+        cc_net::extract(s.project())
+            .0
+            .iter()
+            .filter(|n| n.pins.len() > 1)
+            .count()
+    };
+    for path in [
+        vec![g(0, 2), g(0, 4), g(-10, 4)],
+        vec![g(0, 2), g(-5, 2), g(-5, 4), g(-10, 4)],
+    ] {
+        run(&mut s, "schematic.wire", json!({"path": path}));
+    }
+    let before = nets(&s);
+    let pins = |s: &Session| {
+        let all = cc_net::extract(s.project()).0;
+        all.iter().map(|n| n.pins.len()).max()
+    };
+    let size = pins(&s);
+    let r = run(&mut s, "schematic.move", json!({"id": c, "to": g(-22, 16)}));
+    assert!(
+        !r["joined"].is_null() || (nets(&s), pins(&s)) == (before, size),
+        "{r}"
+    );
+    let mut s = Session::new(samples::divider());
+    let sym = s.project().sheets[&s.project().root]
+        .symbols
+        .keys()
+        .next()
+        .copied()
+        .unwrap();
+    let id = json!(sym);
+    run(
+        &mut s,
+        "schematic.set_field",
+        json!({"id": id, "key": "Value", "value": "47k"}),
+    );
+    let p = s.project();
+    assert_eq!(p.sheets[&p.root].symbols[&sym].fields["value"], "47k");
+    assert!(!p.sheets[&p.root].symbols[&sym].fields.contains_key("Value"));
+}
+#[test]
+fn wrong_nets_locks_and_layers_are_refused() {
+    let mut s = Session::new(samples::divider());
+    let fail = |s: &mut Session, id: &str, q: Value| s.execute(id, &q).unwrap_err().code;
+    assert_eq!(
+        fail(&mut s, "pour.create", json!({"net": "GND", "layer": 31})),
+        "invalid_params"
+    );
+    let r = run(
+        &mut s,
+        "class.set",
+        json!({"name": "a", "nets": ["OUTT"], "limits": {}}),
+    );
+    assert_eq!(r["unknown_nets"], json!(["OUTT"]));
+    let r = run(
+        &mut s,
+        "rule.set",
+        json!({"name": "b", "scope": {"Net": "0"}, "limits": {}}),
+    );
+    assert!(r["unknown_nets"].is_null());
+    let track = run(
+        &mut s,
+        "route.track",
+        json!({"net": "0", "layer": 0, "path": [Pt::mm(1.0, 1.0), Pt::mm(2.0, 1.0)]}),
+    );
+    let item = json!({"Track": track["ids"][0]});
+    run(
+        &mut s,
+        "edit.lock",
+        json!({"items": [item], "locked": true}),
+    );
+    assert_eq!(
+        fail(&mut s, "edit.delete", json!({"items": [item]})),
+        "locked"
+    );
+}
+#[cfg(unix)]
+#[test]
+fn links_and_foreign_files_are_left_alone() {
+    use std::os::unix::fs::symlink;
+    let base = std::env::temp_dir().join(format!("cc-engine-links-{}", std::process::id()));
+    let (inner, outer) = (base.join("in"), base.join("out"));
+    std::fs::create_dir_all(inner.join("p")).unwrap();
+    std::fs::create_dir_all(&outer).unwrap();
+    let access = Access {
+        roots: Some(vec![inner.clone()]),
+        ..Default::default()
+    };
+    let mut s = Session::new(samples::divider());
+    symlink(&outer, inner.join("p/sheets")).unwrap();
+    let q = json!({"path": inner.join("p")});
+    let e = s.execute_with("project.save", &q, &access).unwrap_err();
+    assert_eq!(e.code, "outside_allowed");
+    // A link that leads nowhere yet must not be written through.
+    std::fs::create_dir(inner.join("g")).unwrap();
+    symlink(outer.join("new.gbr"), inner.join("g/edge.gbr")).unwrap();
+    let q = json!({"path": inner.join("g"), "overwrite": true});
+    s.execute_with("export.gerber", &q, &access).unwrap();
+    assert_eq!(std::fs::read_dir(&outer).unwrap().count(), 0);
+    // A board file without a manifest belongs to someone else.
+    let q = json!({"path": inner.join("other")});
+    std::fs::create_dir(inner.join("other")).unwrap();
+    std::fs::write(inner.join("other/board.json"), "mine").unwrap();
+    assert_eq!(s.execute("project.save", &q).unwrap_err().code, "exists");
+    assert_eq!(
+        std::fs::read_to_string(inner.join("other/board.json")).unwrap(),
+        "mine"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
 }

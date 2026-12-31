@@ -1,7 +1,7 @@
 //! Board commands: shapes, holes, zones, keepouts, stackup, stitching and teardrops.
 use crate::run::{MAX_POINT, Res, bad, board, board_mut, copper, err, missing, params, parse};
 use crate::{Access, CommandError, CommandSpec, Effect};
-use cc_drc::{Drc, TEARDROP, flatten, impedance};
+use cc_drc::{Drc, TEARDROP, impedance};
 use cc_geom::{cross, dist_pt_seg, in_ring, segments_touch, strictly_inside};
 use cc_model::*;
 use serde_json::{Value, json};
@@ -144,7 +144,7 @@ fn kind_of(b: &Board, layer: LayerId) -> Option<LayerKind> {
     b.layers.iter().find(|l| l.id == layer).map(|l| l.kind)
 }
 /// Every net name on the board belongs to a pad; a misspelled one would silently do nothing.
-fn known(b: &Board, net: &NetName, field: &str) -> Res<()> {
+pub(crate) fn known(b: &Board, net: &NetName, field: &str) -> Res<()> {
     let mut pads = b.footprints.values().flat_map(|f| f.nets.values());
     pads.any(|n| n == net).then_some(()).ok_or_else(|| {
         bad(
@@ -585,9 +585,10 @@ fn stackup(next: &mut Arc<Project>, q: StackP) -> Res<Value> {
         .filter(|l| l.kind == LayerKind::Copper)
         .map(|l| l.id)
         .collect();
-    if !(2..=8).contains(&cu.len()) {
+    // Boards are made from two-sided cores, and KiCad cannot open an odd count.
+    if ![2, 4, 6, 8].contains(&cu.len()) {
         return no(format!(
-            "The board needs 2 to 8 copper layers, not {}",
+            "The board needs 2, 4, 6 or 8 copper layers, not {}",
             cu.len()
         ));
     }
@@ -1074,13 +1075,16 @@ mod tests {
 
         // Inner copper protects its layer, with a count.
         let mut two = four();
-        two.drain(4..6);
+        two.drain(2..6);
         let m = no(&mut s, "board.stackup", json!({"layers": two}), "layers");
         assert!(
-            m.starts_with("In2.Cu still has ") && m.contains("track"),
+            m.contains("In2.Cu still has ") && m.contains("track"),
             "{m}"
         );
         ok(&mut s, "route.unroute", json!({}));
+        let plane = board(&s).zones.iter().find(|z| z.1.layers.contains(&IN1));
+        let plane = json!({"items": [{"Zone": plane.unwrap().0}]});
+        ok(&mut s, "edit.delete", plane);
         ok(&mut s, "board.stackup", json!({"layers": two}));
         assert!(cc_fab::gerbers(s.project()).unwrap_err().contains("stale"));
     }
@@ -1100,7 +1104,7 @@ mod tests {
                 json!({"layers": without}),
                 "no dielectric between F.Cu and In1.Cu",
             ),
-            (json!({"layers": &four()[..2]}), "2 to 8 copper"),
+            (json!({"layers": &four()[..2]}), "2, 4, 6 or 8 copper"),
             (change(2, "id", json!(5)), "rising order"),
             (change(0, "id", json!(1)), "twice"),
             (change(1, "epsilon_r", json!(null)), "epsilon_r"),

@@ -1,5 +1,6 @@
 //! Command dispatch and shared helpers. `next` changes only through `Arc::make_mut`; on error the caller discards it.
-use crate::{Access, CommandError, library, rules, sheets, tracks};
+use crate::edit_ops::shift;
+use crate::{Access, CommandError, board_ops, library, outputs, rules, sheets, tracks};
 use cc_model::*;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -258,17 +259,35 @@ pub(crate) fn elbow(
     for path in &mut c {
         path.dedup();
     }
+    // Only what lies in the box around all candidates can touch one of them.
+    let span = |f: fn(&Pt) -> Nm| {
+        let v = || c.iter().flatten().map(f);
+        (v().min(), v().max())
+    };
+    let ((x0, x1), (y0, y1)) = (span(|q| q.x), span(|q| q.y));
+    let near = |lo: Pt, hi: Pt| {
+        Some(hi.x) >= x0 && Some(lo.x) <= x1 && Some(hi.y) >= y0 && Some(lo.y) <= y1
+    };
+    let crosses = |w: &&Vec<Pt>| {
+        w.windows(2).any(|s| {
+            near(
+                pt(s[0].x.min(s[1].x), s[0].y.min(s[1].y)),
+                pt(s[0].x.max(s[1].x), s[0].y.max(s[1].y)),
+            )
+        })
+    };
     let s = p.sheets.get(&sheet);
     let wires: Vec<&Vec<Pt>> = s
         .iter()
         .flat_map(|s| &s.wires)
         .filter(|(k, _)| Some(**k) != old.map(|o| o.0))
         .map(|(_, w)| &w.path)
+        .filter(crosses)
         .collect();
     let mut foreign: Vec<Pt> = pins(p, sheet).into_iter().map(|x| x.1).collect();
     foreign.extend(s.iter().flat_map(|s| &s.junctions));
     foreign.extend(wires.iter().copied().flatten());
-    foreign.retain(|q| !ends.contains(q));
+    foreign.retain(|q| near(*q, *q) && !ends.contains(q));
     // Corners of one path that touch another wire, but only where the other path does not pass.
     let corners = |path: &[Pt], other: &[Pt]| {
         path.iter()
@@ -301,11 +320,40 @@ fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol
     }
     follow(p, sheet, before, |r| r.symbol == id);
     let cut = disconnected(p, &nets, sheet, id);
-    Ok(if cut.is_empty() {
-        json!({})
-    } else {
-        json!({ "disconnected": cut })
-    })
+    let mut out = json!({});
+    if !cut.is_empty() {
+        out["disconnected"] = json!(cut);
+    }
+    if let Some(names) = joined(p, &nets) {
+        out["joined"] = json!(names);
+    }
+    Ok(out)
+}
+/// Nets that became one, by name.
+fn joined(p: &Project, before: &[cc_net::Net]) -> Option<Vec<NetName>> {
+    let (_, nets) = shift::mixed(before, &cc_net::extract(p).0)?;
+    Some(nets.into_iter().map(|i| before[i].name.clone()).collect())
+}
+/// Moves the symbol. If the short new wires would join nets, it tries the longer ones that keep the nets as they are.
+fn move_symbol(next: &mut Arc<Project>, q: MoveSymbol) -> Res<Value> {
+    let sheet = sheet_of(next, q.id)?;
+    let mut careful = next.clone();
+    let from = next.sheets[&sheet].symbols[&q.id].at;
+    let out = edit_symbol(next, q.id, |s| s.at = q.to)?;
+    let by = q.to - from;
+    if !out["joined"].is_null()
+        && shift::shift(&mut careful, &[(vec![Item::Symbol(sheet, q.id)], by)]).is_ok()
+    {
+        *next = careful;
+        return Ok(json!({}));
+    }
+    Ok(out)
+}
+/// The model knows these fields in lower case; KiCad and people also write "Value" and "Footprint".
+pub(crate) fn field_key(key: String) -> String {
+    const KNOWN: [&str; 5] = ["designator", "dnp", "footprint", "library", "value"];
+    let known = KNOWN.iter().find(|k| k.eq_ignore_ascii_case(&key));
+    known.map_or(key, |k| k.to_string())
 }
 /// Pins of the symbol that lost a pin they were connected to, such as "R1.2 from net out". Moving a part off a pin or
 /// the middle of a wire is allowed, but it is never silent.
@@ -580,14 +628,14 @@ fn outline_ring(b: &Board) -> Option<Vec<Pt>> {
     for d in &b.outline {
         match &d.kind {
             DrawingKind::Poly(p) => return Some(p.outer.clone()),
-            DrawingKind::Seg(s) => open.push(cc_drc::flatten(s)),
+            DrawingKind::Seg(s) => open.push(flatten(s)),
             DrawingKind::Circle { c, r } => {
                 let at = |x: i64, y: i64| *c + Pt::new(x * r.0, y * r.0);
                 for (a, mid, b) in [
                     (at(1, 0), at(0, 1), at(-1, 0)),
                     (at(-1, 0), at(0, -1), at(1, 0)),
                 ] {
-                    open.push(cc_drc::flatten(&Seg::Arc { a, mid, b }));
+                    open.push(flatten(&Seg::Arc { a, mid, b }));
                 }
             }
             DrawingKind::Text { .. } => {}
@@ -682,11 +730,16 @@ fn inspect(p: &Project) -> Value {
 }
 /// `rev`: the revision the session gets if this command succeeds.
 pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Access) -> Res<Value> {
+    if let Some(mut shown) = crate::variants::output(id, next) {
+        return run(id, v, &mut shown, rev, access);
+    }
     for module in [
         crate::edit_ops::run,
         crate::board_ops::run,
         crate::parts::run,
         crate::outputs::run,
+        crate::import::run,
+        crate::variants::run,
     ] {
         if let Some(r) = module(id, v, next, access) {
             return r;
@@ -712,7 +765,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             *next = Arc::new(samples::divider());
         }
         "project.open" => {
-            let path = access.check(&parse::<PathP>(v)?.path)?;
+            let path = access.check_project(&parse::<PathP>(v)?.path)?;
             *next = Arc::new(io::load(&path).map_err(failed)?);
             // Fills are not saved.
             if next.board.as_ref().is_some_and(|b| !b.zones.is_empty()) {
@@ -721,8 +774,11 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         }
         "project.save" => {
             let q: WriteP = parse(v)?;
-            let path = access.check(&q.path)?;
-            may_write(&path.join("project.ccraft"), q.overwrite)?;
+            let path = access.check_project(&q.path)?;
+            // A board file without a manifest is not ours either.
+            for name in ["project.ccraft", "board.json"] {
+                may_write(&path.join(name), q.overwrite)?;
+            }
             // A project that was never named takes the name of its folder.
             if next.name == UNTITLED
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
@@ -735,11 +791,14 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             none()?;
             out = inspect(next);
         }
-        "edit.delete" => out = delete(next, parse::<Delete>(v)?.items)?,
+        "edit.delete" => {
+            let items = parse::<Delete>(v)?.items;
+            shift::check_locked(next, &items)?;
+            out = delete(next, items)?;
+        }
         "schematic.place" => out = place(next, parse(v)?)?,
         "schematic.move" => {
-            let q: MoveSymbol = parse(v)?;
-            out = edit_symbol(next, q.id, |s| s.at = q.to)?;
+            out = move_symbol(next, parse(v)?)?;
         }
         "schematic.rotate" => {
             let q: SymbolP = parse(v)?;
@@ -816,7 +875,8 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             out = json!({"id": id});
         }
         "schematic.set_field" => {
-            let q: SetField = parse(v)?;
+            let mut q: SetField = parse(v)?;
+            q.key = field_key(q.key);
             let sheet = sheet_of(next, q.id)?;
             let p = Arc::make_mut(next);
             let same = p.sheets[&sheet].symbols[&q.id].designator == q.value;
@@ -1006,6 +1066,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         "pour.create" => {
             let q: Pour = parse(v)?;
             copper(next, q.layer)?;
+            board_ops::known(board(next)?, &q.net, "net")?;
             let outline = outline_ring(board(next)?).ok_or_else(|| {
                 err(
                     "no_outline",
@@ -1045,15 +1106,11 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             let q: WriteP = parse(v)?;
             let dir = access.check(&q.path)?;
             let files = cc_fab::gerbers(next).map_err(failed)?;
-            for (name, _) in &files {
-                may_write(&dir.join(name), q.overwrite)?;
-            }
-            std::fs::create_dir_all(&dir).map_err(failed)?;
-            let mut names = Vec::new();
-            for (name, bytes) in files {
-                std::fs::write(dir.join(&name), bytes).map_err(failed)?;
-                names.push(name);
-            }
+            let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+            let files = files
+                .into_iter()
+                .map(|(name, bytes)| (dir.join(name), bytes));
+            outputs::write_all(&files.collect::<Vec<_>>(), q.overwrite)?;
             out = json!({"files": names});
         }
         "export.kicad_pcb" => {

@@ -1,4 +1,5 @@
 //! Child sheets, their ports and net names.
+use crate::edit_ops::shift;
 use crate::rules::free_name;
 use crate::run::{GRID, Res, bad, missing, params, sheet_mut};
 use cc_model::*;
@@ -95,8 +96,20 @@ pub fn set(next: &mut Arc<Project>, q: SheetSet) -> Res<Value> {
     if q.at.is_none() && q.size.is_none() {
         return Ok(json!({}));
     }
+    // Moving the box takes its wires along, like any other move.
+    let at = box_of(p, q.sheet)?.at;
+    let by = q.at.map(|to| to - at).filter(|by| *by != Pt::default());
+    let parent = p
+        .sheets
+        .iter()
+        .find(|(_, s)| s.children.iter().any(|c| c.sheet == q.sheet));
+    if let (Some(by), Some(parent)) = (by, parent.map(|x| *x.0)) {
+        shift::shift(next, &[(vec![Item::Sheet(parent, q.sheet)], by)])?;
+    }
+    let nets = cc_net::extract(next).0;
+    let p = Arc::make_mut(next);
     let r = box_of(p, q.sheet)?;
-    let (at, size) = (q.at.unwrap_or(r.at), q.size.unwrap_or(r.size));
+    let (at, size) = (r.at, q.size.unwrap_or(r.size));
     if size.x.0 <= 0 || size.y.0 <= 0 {
         return Err(bad("size", "Width and height must be greater than zero"));
     }
@@ -110,8 +123,14 @@ pub fn set(next: &mut Arc<Project>, q: SheetSet) -> Res<Value> {
         }
         *port = at + Pt { x, y };
     }
-    (r.at, r.size) = (at, size);
-    Ok(json!({}))
+    r.size = size;
+    // A port that followed an edge may have left its wire.
+    Ok(match shift::mixed(&cc_net::extract(p).0, &nets) {
+        Some((i, _)) => {
+            json!({ "disconnected": [format!("sheet box from net {}", nets[i].name.0)] })
+        }
+        None => json!({}),
+    })
 }
 pub fn delete_port(next: &mut Arc<Project>, q: PortDelete) -> Res<Value> {
     let r = box_of(Arc::make_mut(next), q.sheet)?;

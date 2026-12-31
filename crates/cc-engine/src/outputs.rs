@@ -33,6 +33,30 @@ pub const COMMANDS: &[CommandSpec] = &[
         input: r#"{"type":"object","properties":{"path":{"type":"string"},"overwrite":{"type":"boolean"}},"required":["path"],"additionalProperties":false}"#,
     },
     CommandSpec {
+        id: "export.ipc356",
+        label: "Export test netlist",
+        icon: "gerber",
+        shortcut: None,
+        effect: Effect::File,
+        input: r#"{"type":"object","properties":{"path":{"type":"string","description":"IPC-D-356A file for the electrical test of the bare board"},"overwrite":{"type":"boolean"}},"required":["path"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "export.ipc2581",
+        label: "Export IPC-2581",
+        icon: "gerber",
+        shortcut: None,
+        effect: Effect::File,
+        input: r#"{"type":"object","properties":{"path":{"type":"string","description":"One IPC-2581 revision C XML file with the whole board"},"overwrite":{"type":"boolean"}},"required":["path"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "export.odb",
+        label: "Export ODB++",
+        icon: "gerber",
+        shortcut: None,
+        effect: Effect::File,
+        input: r#"{"type":"object","properties":{"path":{"type":"string","description":"A folder for the ODB++ job, or a file name that ends in .tgz for one archive"},"overwrite":{"type":"boolean"}},"required":["path"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
         id: "export.all",
         label: "Export everything",
         icon: "gerber",
@@ -71,6 +95,17 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
             let text = cc_fab::pick_place_csv(next);
             one(access, &q.path, text.into_bytes(), q.overwrite)
         }),
+        "export.ipc356" => parse(v).and_then(|q: PickP| {
+            board(next)?;
+            let text = cc_fab::ipc356(next).map_err(failed)?;
+            one(access, &q.path, text.into_bytes(), q.overwrite)
+        }),
+        "export.ipc2581" => parse(v).and_then(|q: PickP| {
+            board(next)?;
+            let text = cc_fab::ipc2581(next).map_err(failed)?;
+            one(access, &q.path, text.into_bytes(), q.overwrite)
+        }),
+        "export.odb" => parse(v).and_then(|q: PickP| odb(q, next, access)),
         "export.all" => parse(v).and_then(|q| all(q, next, access)),
         _ => return None,
     })
@@ -109,8 +144,54 @@ fn one(access: &Access, path: &Path, bytes: Vec<u8>, overwrite: bool) -> Res<Val
     write_all(&[(path.clone(), bytes)], overwrite)?;
     Ok(json!({"file": path}))
 }
+fn odb(q: PickP, p: &Project, access: &Access) -> Res<Value> {
+    board(p)?;
+    let archive = |e: &std::ffi::OsStr| e.eq_ignore_ascii_case("tgz");
+    if q.path.extension().is_some_and(archive) {
+        let bytes = cc_fab::odb_tgz(p).map_err(failed)?;
+        return one(access, &q.path, bytes, q.overwrite);
+    }
+    let files = cc_fab::odb(p).map_err(failed)?;
+    let dir = access.check(&q.path)?;
+    let folders = ["fonts", "matrix", "misc", "steps", "symbols"];
+    write_folder(access, &dir, files, &folders, q.overwrite)
+}
+/// Writes the files below the folder and names the others that are already in its `folders`: an old layer file next to
+/// the new ones would be sent to the manufacturer with them.
+fn write_folder(
+    access: &Access,
+    dir: &Path,
+    files: Vec<(String, Vec<u8>)>,
+    folders: &[&str],
+    overwrite: bool,
+) -> Res<Value> {
+    let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+    let files: Vec<(PathBuf, Vec<u8>)> = files
+        .into_iter()
+        // Each one again: a folder inside may be a link to somewhere else.
+        .map(|(name, bytes)| Ok((access.check(&dir.join(name))?, bytes)))
+        .collect::<Res<_>>()?;
+    write_all(&files, overwrite)?;
+    let known: std::collections::HashSet<&String> = names.iter().collect();
+    let mut other = Vec::new();
+    let mut open: Vec<(String, u8)> = folders.iter().map(|f| (f.to_string(), 0)).collect();
+    while let Some((folder, depth)) = open.pop() {
+        let found = std::fs::read_dir(dir.join(&folder)).into_iter().flatten();
+        for f in found.flatten() {
+            let name = format!("{folder}/{}", f.file_name().to_string_lossy());
+            // The type of a link is not that of a folder, so links are not followed.
+            if depth < 8 && f.file_type().is_ok_and(|t| t.is_dir()) {
+                open.push((name, depth + 1));
+            } else if !known.contains(&name) {
+                other.push(name);
+            }
+        }
+    }
+    other.sort();
+    Ok(json!({"files": names, "other_files": other}))
+}
 /// Writes every file or none: all are written under another name first, then renamed.
-fn write_all(files: &[(PathBuf, Vec<u8>)], overwrite: bool) -> Res<()> {
+pub(crate) fn write_all(files: &[(PathBuf, Vec<u8>)], overwrite: bool) -> Res<()> {
     let there: Vec<String> = files
         .iter()
         .filter(|(f, _)| f.is_dir() || (!overwrite && f.symlink_metadata().is_ok()))
@@ -169,11 +250,48 @@ fn file_name(p: &Project) -> String {
             '_'
         }
     };
-    let name: String = p.name.chars().take(80).map(safe).collect();
+    let name: String = cc_fab::title(p).chars().take(80).map(safe).collect();
     match name.trim() {
         "" => "board".into(),
         n => n.into(),
     }
+}
+/// What speaks against sending the board out.
+struct State {
+    errors: usize,
+    open: usize,
+    differences: Vec<String>,
+    empty: Vec<String>,
+}
+impl State {
+    fn clean(&self) -> bool {
+        self.errors + self.open + self.differences.len() + self.empty.len() == 0
+    }
+}
+/// What `board.update_from_schematic` would change. A board that was drawn without a schematic has nothing to compare.
+fn differences(p: &Project) -> Vec<String> {
+    let drawn = p.sheets.values().any(|s| !s.symbols.is_empty());
+    let boards = p.board.iter().flat_map(|b| b.footprints.values());
+    if !drawn && boards.clone().all(|f| f.symbol.is_none()) {
+        return Vec::new();
+    }
+    cc_net::update_board(&mut p.clone())
+}
+/// Pours that were filled and got no copper, because nothing of their net is there.
+fn empty_pours(b: &Board) -> Vec<String> {
+    let name = |l: &LayerId| {
+        let own = b.layers.iter().find(|x| x.id == *l);
+        own.map_or(l.0.to_string(), |l| l.name.clone())
+    };
+    let pours = b.zones.values().filter(|z| !z.keepout);
+    pours
+        .filter(|z| z.fill.values().all(Vec::is_empty))
+        .map(|z| {
+            let layers: Vec<String> = z.layers.iter().map(name).collect();
+            let net = z.net.as_ref().map_or("no net", |n| &n.0);
+            format!("{net} on {}", layers.join(" and "))
+        })
+        .collect()
 }
 fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
     let b = board(p)?;
@@ -183,15 +301,40 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
     let mut errors = drc.check(&access.cancel);
     stop(access)?;
     errors.retain(|f| f.severity == Severity::Error);
-    let open = cc_net::ratsnest(b).len();
-    if !q.force && (!errors.is_empty() || open > 0) {
-        let first = errors.first().map(|f| format!(" (first: {})", f.message));
+    let state = State {
+        errors: errors.len(),
+        open: cc_net::ratsnest(b).len(),
+        differences: differences(p),
+        empty: empty_pours(b),
+    };
+    if !q.force && !state.clean() {
+        let mut why = Vec::new();
+        if let Some(first) = state.differences.first() {
+            why.push(format!(
+                "{} differences from the schematic (first: {first}); run board.update_from_schematic",
+                state.differences.len()
+            ));
+        }
+        if !state.empty.is_empty() {
+            why.push(format!(
+                "pours without any copper: {}; connect their net there or delete them",
+                state.empty.join(", ")
+            ));
+        }
+        if state.errors + state.open > 0 {
+            let first = errors.first().map(|f| format!(" (first: {})", f.message));
+            why.push(format!(
+                "{} DRC errors{} and {} unrouted connections; run drc.run and fix them",
+                state.errors,
+                first.unwrap_or_default(),
+                state.open
+            ));
+        }
         return Err(err(
             "not_ready",
             format!(
-                "The board is not ready: {} DRC errors{} and {open} unrouted connections. Run drc.run and fix them, or pass force: true to export anyway",
-                errors.len(),
-                first.unwrap_or_default()
+                "The board is not ready: {}. Or pass force: true to export anyway",
+                why.join(". ")
             ),
         ));
     }
@@ -212,36 +355,36 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
     }
     let bytes = cc_fab::pdf(p, false, Some(&layers)).map_err(failed)?;
     add("docs/board.pdf", bytes);
+    // An unfinished board can be too broken for these, for example with an open edge; the rest is still useful.
+    let mut left_out = Vec::new();
+    for (name, made) in [
+        (
+            "fab/ipc-d-356a.ipc",
+            cc_fab::ipc356(p).map(String::into_bytes),
+        ),
+        (
+            "fab/ipc-2581.xml",
+            cc_fab::ipc2581(p).map(String::into_bytes),
+        ),
+        ("fab/odb.tgz", cc_fab::odb_tgz(p)),
+    ] {
+        match made {
+            Ok(bytes) => add(name, bytes),
+            Err(e) if q.force => left_out.push(format!("{name}: {e}")),
+            Err(e) => return Err(failed(e)),
+        }
+    }
     let pcb = cc_kicad::write_pcb(p).map_err(failed)?;
     add(&format!("{}.kicad_pcb", file_name(p)), pcb.into_bytes());
-    let text = readme(p, &drc, &files, errors.len(), open)?;
+    let text = readme(p, &drc, &files, &left_out, &state)?;
     files.push(("README.txt".into(), text.into_bytes()));
     stop(access)?;
 
     let dir = access.check(&q.path)?;
-    let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
-    let files: Vec<(PathBuf, Vec<u8>)> = files
-        .into_iter()
-        // Each one again: a folder inside may be a link to somewhere else.
-        .map(|(name, bytes)| Ok((access.check(&dir.join(name))?, bytes)))
-        .collect::<Res<_>>()?;
-    write_all(&files, q.overwrite)?;
-    // An old layer file next to the new ones would be sent to the manufacturer with them.
-    let mut other = Vec::new();
-    for folder in ["gerber", "assembly", "docs"] {
-        for f in std::fs::read_dir(dir.join(folder))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let name = format!("{folder}/{}", f.file_name().to_string_lossy());
-            if !names.contains(&name) {
-                other.push(name);
-            }
-        }
-    }
-    other.sort();
-    Ok(json!({"files": names, "other_files": other}))
+    let folders = ["gerber", "assembly", "docs", "fab"];
+    let mut out = write_folder(access, &dir, files, &folders, q.overwrite)?;
+    out["left_out"] = json!(left_out);
+    Ok(out)
 }
 fn about(name: &str) -> String {
     let layer = |rest: &str| rest.trim_end_matches(".gbr").replace('-', " ");
@@ -249,10 +392,17 @@ fn about(name: &str) -> String {
         "assembly/bom.csv" => "Bill of materials for spreadsheets".into(),
         "assembly/bom.html" => "Bill of materials for reading and printing".into(),
         "assembly/pick-and-place.csv" => {
-            "Part positions, mm, same origin as the Gerber files".into()
+            "Part positions, mm, same origin as the Gerber files; angles counterclockwise, seen from the top".into()
         }
+        "fab/ipc-d-356a.ipc" => {
+            "Netlist for the electrical test of the bare board, IPC-D-356A, mm".into()
+        }
+        "fab/ipc-2581.xml" => {
+            "Complete board with stackup, parts and nets, IPC-2581 revision C".into()
+        }
+        "fab/odb.tgz" => "Complete board with stackup, parts and nets, ODB++ 8.1".into(),
         "docs/schematic.pdf" => "Schematic".into(),
-        "docs/board.pdf" => "Board layers and assembly drawings".into(),
+        "docs/board.pdf" => "Assembly drawings, board layers and drill drawing".into(),
         "gerber/edge.gbr" => "Board edge".into(),
         "gerber/drill-npth.drl" => "Holes without plating".into(),
         "gerber/drill-pth.drl" => "Plated holes through the whole board".into(),
@@ -277,8 +427,8 @@ fn readme(
     p: &Project,
     drc: &cc_drc::Drc,
     files: &[(String, Vec<u8>)],
-    errors: usize,
-    open: usize,
+    left_out: &[String],
+    state: &State,
 ) -> Res<String> {
     let f = cc_fab::facts(p).map_err(failed)?;
     let mm = |v: Option<Nm>| v.map_or("none".into(), |v| format!("{} mm", v.to_mm()));
@@ -289,10 +439,20 @@ fn readme(
         .filter_map(|l| l.clearance)
         .chain(drc.limits_for(None, F_CU, Pt::default()).clearance)
         .min();
-    let checked = if errors + open == 0 {
+    let checked = if state.clean() {
         "no errors, everything routed".into()
     } else {
-        format!("NOT CLEAN: {errors} errors, {open} unrouted connections; exported anyway")
+        let mut text = format!(
+            "NOT CLEAN: {} errors, {} unrouted connections",
+            state.errors, state.open
+        );
+        if !state.differences.is_empty() {
+            text += ", differs from the schematic";
+        }
+        if !state.empty.is_empty() {
+            text += ", pours without copper";
+        }
+        text + "; exported anyway"
     };
     let mut rows = vec![
         ("Copper layers", f.copper_layers.to_string()),
@@ -300,6 +460,7 @@ fn readme(
             "Board size",
             format!("{} x {} mm", f.size.x.to_mm(), f.size.y.to_mm()),
         ),
+        ("Board thickness", mm(thickness(p))),
         ("Minimum track", mm(f.track)),
         ("Minimum gap", format!("{} (design rule)", mm(gap))),
         ("Minimum drill", mm(f.drill)),
@@ -311,17 +472,61 @@ fn readme(
             rows.insert(0, (title, v.trim().replace(char::is_control, " ")));
         }
     }
-    let name = p.name.replace(char::is_control, " ");
+    let name = cc_fab::title(p).replace(char::is_control, " ");
     let mut out = format!("{name}\r\nMade with CircuitCraft\r\n\r\n");
     for (k, v) in rows {
         out += &format!("{:<20}{v}\r\n", format!("{k}:"));
     }
+    out += "\r\nStackup, from the top\r\n";
+    for l in p
+        .board
+        .iter()
+        .flat_map(|b| &b.layers)
+        .filter(|l| in_stack(l))
+    {
+        let name = l.name.replace(char::is_control, " ");
+        let kind = match (l.kind, l.epsilon_r) {
+            (LayerKind::Copper, _) => "copper".into(),
+            (LayerKind::Mask, _) => "solder mask".into(),
+            (_, Some(e)) => format!("dielectric, relative permittivity {e}"),
+            _ => "dielectric".into(),
+        };
+        let thick = format!("{} mm", l.thickness.to_mm());
+        out += &format!("  {name:<18}{thick:<10}{kind}\r\n");
+    }
+    out += "\r\nThe files in gerber/ are enough to make the board. fab/ipc-2581.xml and fab/odb.tgz each hold the same board in\r\none file; use one of the three.\r\n";
     out += "\r\nFiles\r\n";
     let wide = files.iter().map(|f| f.0.chars().count()).max().unwrap_or(0);
     for (name, _) in files {
         out += &format!("  {name:<wide$}  {}\r\n", about(name));
     }
+    for (title, lines) in [
+        ("Differences from the schematic", &state.differences[..]),
+        ("Pours without copper", &state.empty),
+        ("Left out", left_out),
+    ] {
+        if lines.is_empty() {
+            continue;
+        }
+        out += &format!("\r\n{title}\r\n");
+        for l in lines {
+            out += &format!("  {}\r\n", l.replace(char::is_control, " "));
+        }
+    }
     Ok(out)
+}
+fn in_stack(l: &Layer) -> bool {
+    matches!(
+        l.kind,
+        LayerKind::Copper | LayerKind::Dielectric | LayerKind::Mask
+    )
+}
+/// Copper, dielectric and mask; `None` when the stack is not described.
+fn thickness(p: &Project) -> Option<Nm> {
+    let layers = p.board.iter().flat_map(|b| &b.layers);
+    let layers = layers.filter(|l| in_stack(l));
+    let all = layers.fold(Nm(0), |n, l| n + l.thickness);
+    Some(all).filter(|n| n.0 > 0)
 }
 
 #[cfg(test)]
@@ -386,6 +591,9 @@ mod tests {
             "assembly/bom.html",
             "docs/schematic.pdf",
             "divider.kicad_pcb",
+            "fab/ipc-d-356a.ipc",
+            "fab/ipc-2581.xml",
+            "fab/odb.tgz",
         ] {
             assert!(wanted.iter().any(|w| w == f), "{f}");
         }
@@ -394,9 +602,27 @@ mod tests {
             "40 x 30 mm",
             "no errors",
             "Copper layer 1,",
+            "Board thickness:    1.6 mm",
+            "  FR4               1.51 mm   dielectric, relative permittivity 4.5\r\n",
         ] {
             assert!(readme.contains(text), "{text}\n{readme}");
         }
+        // The title names the files; an open edge leaves out what cannot be written, and says so.
+        let mut p = (**s.project()).clone();
+        p.info.insert("title".into(), "Front/end".into());
+        p.board.as_mut().unwrap().outline.pop();
+        let mut open = Session::new(p);
+        let e = go(&mut open, json!({"overwrite": true}));
+        assert!(e.is_err(), "{e:?}");
+        let r = go(&mut open, json!({"overwrite": true, "force": true})).unwrap();
+        let left = r["left_out"].as_array().unwrap();
+        assert!(left.len() == 2 && left[0].as_str().unwrap().contains("not closed"));
+        assert!(out.join("Front_end.kicad_pcb").exists());
+        let readme = std::fs::read_to_string(out.join("README.txt")).unwrap();
+        assert!(
+            readme.starts_with("Front/end\r\n")
+                && readme.contains("Left out\r\n  fab/ipc-2581.xml: ")
+        );
         // No drafts are left behind.
         let left = std::fs::read_dir(out.join("gerber")).unwrap();
         assert!(
@@ -417,6 +643,65 @@ mod tests {
         let readme = std::fs::read_to_string(out.join("README.txt")).unwrap();
         assert!(readme.contains("NOT CLEAN"), "{readme}");
     }
+    #[test]
+    fn a_board_that_left_its_schematic_needs_force() {
+        let d = dir("stale");
+        let out = d.0.join("out");
+        let mut good = routed();
+        good.execute("pour.fill", &json!({})).unwrap();
+        let p = (**good.project()).clone();
+        // Refused with the word in it; forced, the README has the line. Returns the README.
+        let check = |p: Project, word: &str, line: &str| {
+            let _ = std::fs::remove_dir_all(&out);
+            let mut s = Session::new(p);
+            let e = s.execute("export.all", &json!({"path": out})).unwrap_err();
+            assert!(e.code == "not_ready" && e.message.contains(word), "{e:?}");
+            assert!(!out.exists());
+            s.execute("export.all", &json!({"path": out, "force": true}))
+                .unwrap();
+            let readme = std::fs::read_to_string(out.join("README.txt")).unwrap();
+            assert!(readme.contains(line), "{readme}");
+            assert!(readme.contains("NOT CLEAN") && !readme.contains("no errors"));
+        };
+        let update = "board.update_from_schematic";
+        let mut cut = p.clone();
+        for s in cut.sheets.values_mut() {
+            s.wires.clear();
+        }
+        check(cut, update, "\r\nDifferences from the schematic\r\n  ");
+        let mut gone = p.clone();
+        for s in gone.sheets.values_mut() {
+            s.symbols.retain(|_, y| y.designator != "R2");
+        }
+        check(gone, update, "  R2 removed\r\n");
+        // The whole schematic is gone, but the parts still come from one.
+        let mut empty = p.clone();
+        empty.sheets.values_mut().for_each(|s| s.symbols.clear());
+        check(empty, update, "  R1 removed\r\n");
+        // A net without copper gets no polygon.
+        let mut pour = p.clone();
+        let b = pour.board.as_mut().unwrap();
+        let mut zone = b.zones.values().next().unwrap().clone();
+        zone.net = Some(NetName("ghost".into()));
+        zone.fill.values_mut().for_each(Vec::clear);
+        b.zones.insert(ZoneId(1), zone);
+        check(
+            pour,
+            "ghost on B.Cu",
+            "\r\nPours without copper\r\n  ghost on B.Cu\r\n",
+        );
+        // Drawn without a schematic there is nothing to compare.
+        let mut alone = p;
+        alone.sheets.clear();
+        let b = alone.board.as_mut().unwrap();
+        b.footprints.values_mut().for_each(|f| f.symbol = None);
+        let _ = std::fs::remove_dir_all(&out);
+        Session::new(alone)
+            .execute("export.all", &json!({"path": out}))
+            .unwrap();
+        let readme = std::fs::read_to_string(out.join("README.txt")).unwrap();
+        assert!(readme.contains("no errors, everything routed"), "{readme}");
+    }
     #[cfg(unix)]
     #[test]
     fn a_linked_folder_does_not_lead_out() {
@@ -436,7 +721,14 @@ mod tests {
         assert_eq!(e.code, "outside_allowed");
         assert!(!inside.join("README.txt").exists());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
-        for id in ["export.pdf", "export.bom", "export.pick_place"] {
+        for id in [
+            "export.pdf",
+            "export.bom",
+            "export.pick_place",
+            "export.ipc356",
+            "export.ipc2581",
+            "export.odb",
+        ] {
             let mut v = json!({"path": outside.join("x")});
             if id == "export.pdf" {
                 v["what"] = json!("both");
@@ -468,6 +760,10 @@ mod tests {
             let r = run(&mut s, "export.bom", wrong.clone());
             assert_eq!(r, Err("invalid_params".into()), "{wrong}");
         }
+        for id in ["export.ipc2581", "export.odb"] {
+            let r = run(&mut s, id, json!({"path": d.0.join("early")}));
+            assert_eq!(r, Err("failed".into()), "{id}: the pour is not filled");
+        }
         let path = d.0.join("a.pdf");
         let r = run(&mut s, "export.pdf", json!({"path": path, "what": "both"}));
         assert_eq!(r, Err("failed".into()), "the pour is not filled");
@@ -486,6 +782,23 @@ mod tests {
             json!({"path": d.0.join("p.csv")}),
         )
         .unwrap();
+        for (id, name, start) in [
+            ("export.ipc356", "b.ipc", &b"P  JOB   divider"[..]),
+            ("export.ipc2581", "b.xml", b"<?xml"),
+            ("export.odb", "b.TGZ", &[0x1f, 0x8b]),
+        ] {
+            let v = json!({"path": d.0.join(name)});
+            run(&mut s, id, v.clone()).unwrap();
+            assert!(std::fs::read(d.0.join(name)).unwrap().starts_with(start));
+            assert_eq!(run(&mut s, id, v), Err("exists".into()), "{id}");
+        }
+        let job = d.0.join("job");
+        let old = job.join("steps/pcb/layers/old/features");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "").unwrap();
+        let r = run(&mut s, "export.odb", json!({"path": job})).unwrap();
+        assert_eq!(r["other_files"], json!(["steps/pcb/layers/old/features"]));
+        assert!(job.join("matrix/matrix").exists());
         let depth = s.undo_depth();
         run(&mut s, "export.bom", json!({})).unwrap();
         assert_eq!(s.undo_depth(), depth);

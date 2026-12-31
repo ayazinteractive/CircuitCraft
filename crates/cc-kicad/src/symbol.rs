@@ -47,20 +47,20 @@ impl<'a, 't> Library<'a, 't> {
         Ok(chain)
     }
 }
-fn properties<'a>(chain: &[&'a S]) -> BTreeMap<&'a str, &'a str> {
+pub(crate) fn properties<'a>(chain: &[&'a S]) -> BTreeMap<&'a str, &'a str> {
     let all = chain.iter().rev().flat_map(|s| s.all("property"));
     all.map(|p| (p.arg(1), p.arg(2)))
         .map(|(k, v)| (k, if v == "~" { "" } else { v }))
         .collect()
 }
-/// The bodies of the normal view with their unit; other styles are alternative drawings of the same pins.
-fn bodies<'a, 't>(sym: &'a S<'t>) -> impl Iterator<Item = (u32, &'a S<'t>)> {
-    sym.all("symbol").filter_map(|body| {
+/// The bodies of one view with their unit; the styles are alternative drawings of the same pins, 1 is the normal one.
+pub(crate) fn bodies<'a, 't>(sym: &'a S<'t>, view: u32) -> impl Iterator<Item = (u32, &'a S<'t>)> {
+    sym.all("symbol").filter_map(move |body| {
         // Name: <symbol>_<unit>_<style>
         let mut tail = body.arg(1).rsplit('_');
         let style = tail.next().unwrap_or("");
         let unit = tail.next().and_then(|u| u.parse().ok()).unwrap_or(0);
-        matches!(style, "0" | "1").then_some((unit, body))
+        (style == "0" || style.parse() == Ok(view)).then_some((unit, body))
     })
 }
 /// "[1,3-5]" stands for the stacked pins 1, 3, 4 and 5. A pin without a number goes by its name.
@@ -109,7 +109,7 @@ pub fn symbol_headers(s: &str) -> Result<(Vec<SymbolHeader>, Vec<String>), Strin
         let pins: BTreeSet<String> = chain
             .last()
             .into_iter()
-            .flat_map(|b| bodies(b))
+            .flat_map(|b| bodies(b, 1))
             .flat_map(|(_, b)| b.all("pin"))
             .flat_map(numbers)
             .collect();
@@ -151,28 +151,34 @@ fn part<'a, 't>(library: &Library<'a, 't>, sym: &'a S<'t>) -> Result<Part, Strin
         prefix: get("Reference").into(),
         ..Part::default()
     };
-    for (k, v) in &fields {
+    part.fields = own_fields(&fields, false);
+    let base = chain.last().copied().unwrap_or(sym);
+    body(base, &mut part).map_err(|e| format!("{}: {e}", part.name))?;
+    usable(&mut part, base.get("power").is_some(), &get);
+    Ok(part)
+}
+/// Fields under our names; empty ones and search data are left out, and so are the settings of KiCad's own
+/// simulator unless `sim` is set.
+pub(crate) fn own_fields(fields: &BTreeMap<&str, &str>, sim: bool) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in fields {
         let key = match *k {
             "Value" => "value",
             "Description" => "description",
             "Datasheet" => "datasheet",
             "Footprint" => "footprint",
             "Reference" => continue,
-            // Search data and settings of KiCad's own simulator.
-            k if k.starts_with("ki_") || k.starts_with("Sim.") => continue,
+            k if k.starts_with("ki_") || (!sim && k.starts_with("Sim.")) => continue,
             k => k,
         };
         if !v.is_empty() {
-            part.fields.insert(key.into(), (*v).into());
+            out.insert(key.into(), (*v).into());
         }
     }
-    let base = chain.last().copied().unwrap_or(sym);
-    body(base, &mut part).map_err(|e| format!("{}: {e}", part.name))?;
-    usable(&mut part, base.get("power").is_some(), &get);
-    Ok(part)
+    out
 }
 /// Gives generic parts what the simulator and the netlist need from them.
-fn usable<'a>(part: &mut Part, power: bool, sim: &dyn Fn(&str) -> &'a str) {
+pub(crate) fn usable<'a>(part: &mut Part, power: bool, sim: &dyn Fn(&str) -> &'a str) {
     let model = |element, nodes: [&str; 2], card: Option<&str>| {
         Some(SpiceModel {
             element,
@@ -238,15 +244,17 @@ fn usable<'a>(part: &mut Part, power: bool, sim: &dyn Fn(&str) -> &'a str) {
 }
 
 #[derive(Default)]
-struct Unit {
-    name: String,
-    pins: Vec<Pin>,
-    drawings: Vec<Drawing>,
+pub(crate) struct Unit {
+    pub name: String,
+    pub pins: Vec<Pin>,
+    pub drawings: Vec<Drawing>,
 }
-fn body(sym: &S, part: &mut Part) -> Result<(), String> {
+/// Upright units by number; 0 holds what all of them share. `placed`: a pin number that stands in several places
+/// keeps all of them, because wires may end on each.
+pub(crate) fn units(sym: &S, view: u32, placed: bool) -> Result<BTreeMap<u32, Unit>, String> {
     let mut units: BTreeMap<u32, Unit> = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    for (unit, body) in bodies(sym) {
+    for (unit, body) in bodies(sym, view) {
         let u = units.entry(unit).or_default();
         if let Some(n) = body.get("unit_name") {
             u.name = n.arg(1).into();
@@ -258,8 +266,10 @@ fn body(sym: &S, part: &mut Part) -> Result<(), String> {
                     let (new, shape) = pins(item)?;
                     let before = u.pins.len();
                     // The same number in several units is one pin of the part; it is drawn once.
-                    u.pins
-                        .extend(new.into_iter().filter(|p| seen.insert(p.number.clone())));
+                    u.pins.extend(new.into_iter().filter(|p| {
+                        let spot = placed.then_some((unit, p.at));
+                        seen.insert((p.number.clone(), spot))
+                    }));
                     if u.pins.len() > before {
                         kinds = shape;
                     }
@@ -299,6 +309,10 @@ fn body(sym: &S, part: &mut Part) -> Result<(), String> {
             p.at.y = Nm(-p.at.y.0);
         }
     }
+    Ok(units)
+}
+fn body(sym: &S, part: &mut Part) -> Result<(), String> {
+    let mut units = units(sym, 1, false)?;
     let common = units.remove(&0).unwrap_or_default();
     let count = units.len();
     let mut shared = Some(common.pins);
@@ -321,7 +335,7 @@ fn body(sym: &S, part: &mut Part) -> Result<(), String> {
     side_by_side(units.into_values().collect(), part);
     Ok(())
 }
-fn unit_letter(i: usize) -> String {
+pub(crate) fn unit_letter(i: usize) -> String {
     let c = |n: usize| char::from(b'A' + (n % 26) as u8);
     match i / 26 {
         0 => c(i).into(),

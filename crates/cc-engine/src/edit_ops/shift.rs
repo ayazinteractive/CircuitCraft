@@ -458,25 +458,24 @@ fn shift_sheet(p: &mut Project, sheet: SheetId, on: &Picked, by: Pt, tidy: bool)
     }
     Ok(())
 }
+fn members(n: &cc_net::Net) -> impl Iterator<Item = (SheetId, Result<&PinRef, WireId>)> {
+    let pins = n.pins.iter().map(|(s, r)| (*s, Ok(r)));
+    pins.chain(n.wires.iter().map(|(s, w)| (*s, Err(*w))))
+}
+/// The first net of `to` whose members come from several nets of `from`.
+pub fn mixed(from: &[cc_net::Net], to: &[cc_net::Net]) -> Option<(usize, BTreeSet<usize>)> {
+    let all = from.iter().enumerate();
+    let net_of: HashMap<_, usize> = all
+        .flat_map(|(i, n)| members(n).map(move |m| (m, i)))
+        .collect();
+    to.iter().enumerate().find_map(|(i, n)| {
+        let nets: BTreeSet<usize> = members(n).filter_map(|m| net_of.get(&m)).copied().collect();
+        (nets.len() > 1).then_some((i, nets))
+    })
+}
 /// Are the same pins, wires and ports connected? New wires do not count.
 pub fn same_nets(old: &Project, new: &Project) -> Res<()> {
     let ((was, lost_a), (is, lost_b)) = (cc_net::extract(old), cc_net::extract(new));
-    fn members(n: &cc_net::Net) -> impl Iterator<Item = (SheetId, Result<&PinRef, WireId>)> {
-        let pins = n.pins.iter().map(|(s, r)| (*s, Ok(r)));
-        pins.chain(n.wires.iter().map(|(s, w)| (*s, Err(*w))))
-    }
-    /// The first net of `to` whose members come from several nets of `from`.
-    fn mixed(from: &[cc_net::Net], to: &[cc_net::Net]) -> Option<(usize, BTreeSet<usize>)> {
-        let all = from.iter().enumerate();
-        let net_of: HashMap<_, usize> = all
-            .flat_map(|(i, n)| members(n).map(move |m| (m, i)))
-            .collect();
-        to.iter().enumerate().find_map(|(i, n)| {
-            let nets: BTreeSet<usize> =
-                members(n).filter_map(|m| net_of.get(&m)).copied().collect();
-            (nets.len() > 1).then_some((i, nets))
-        })
-    }
     if let Some((_, nets)) = mixed(&was, &is) {
         let names: Vec<&str> = nets.iter().map(|i| was[*i].name.0.as_str()).collect();
         return Err(err(
@@ -515,7 +514,7 @@ pub fn bounds(p: &Project, item: &Item) -> Option<(Pt, Pt)> {
     let mut out: Vec<(Pt, i64)> = Vec::new();
     let drawn = |kind: &DrawingKind| -> Vec<(Pt, i64)> {
         if let DrawingKind::Seg(s) = kind {
-            return cc_drc::flatten(s).into_iter().map(|q| (q, 0)).collect();
+            return flatten(s).into_iter().map(|q| (q, 0)).collect();
         }
         let r = match kind {
             DrawingKind::Circle { r, .. } => r.0,
@@ -580,7 +579,7 @@ pub fn bounds(p: &Project, item: &Item) -> Option<(Pt, Pt)> {
         }
         Item::Track(id) => {
             let t = b?.tracks.get(id)?;
-            let path = cc_drc::flatten(&t.seg).into_iter();
+            let path = flatten(&t.seg).into_iter();
             out.extend(path.map(|q| (q, t.width.0 / 2)));
         }
         Item::Via(id) => {
