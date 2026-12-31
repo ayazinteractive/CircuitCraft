@@ -496,7 +496,9 @@ impl AppState {
     }
     /// The program ends: stops the running job, so that nothing of it stays behind.
     pub fn stop_work(&mut self) {
-        for _ in 0..100 {
+        // By the clock: short sleeps take much longer on a busy computer.
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 1 {
             self.poll_work();
             let Some(w) = &self.work else { return };
             w.cancel.cancel();
