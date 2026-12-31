@@ -347,6 +347,80 @@ pub fn slide_track(b: &Board, id: TrackId, at: Pt, by: Pt) -> Option<Slide> {
     })
 }
 
+/// The nets of a differential pair by name: `USB_P` and `USB_N`, `D+` and `D-`.
+fn mates(a: &NetName, b: &NetName) -> bool {
+    let split = |n: &NetName| {
+        let mut c = n.0.chars();
+        let last = c.next_back()?;
+        // A letter counts only on its own, not at the end of a word such as `AMP`.
+        let own = !last.is_alphabetic() || !c.as_str().ends_with(char::is_alphabetic);
+        own.then(|| (c.as_str().to_owned(), last.to_ascii_uppercase()))
+    };
+    let (Some((x, i)), Some((y, k))) = (split(a), split(b)) else {
+        return false;
+    };
+    x == y && matches!((i, k), ('P', 'N') | ('N', 'P') | ('+', '-') | ('-', '+'))
+}
+/// As `slide_track`; the track of the other net of a differential pair that runs beside it moves as far.
+/// `pairs`: the pairs the design rules name.
+pub fn slide_pair(
+    b: &Board,
+    id: TrackId,
+    at: Pt,
+    by: Pt,
+    pairs: &[(NetName, NetName)],
+) -> Option<Slide> {
+    let first = slide_track(b, id, at, by)?;
+    let beside = || -> Option<(TrackId, Pt)> {
+        let t = b.tracks.get(&id)?;
+        let (net, (a, z)) = (t.net.as_ref()?, line(t)?);
+        let d = vec(a, z);
+        let long = d.0.hypot(d.1);
+        let near = |(i, o): (&TrackId, &Track)| {
+            let other = o.net.as_ref()?;
+            let named = pairs
+                .iter()
+                .any(|p| (&p.0, &p.1) == (net, other) || (&p.0, &p.1) == (other, net));
+            if o.layer != t.layer || o.locked || !(named || mates(net, other)) {
+                return None;
+            }
+            let (c, e) = line(o)?;
+            let w = vec(c, e);
+            let foot = nearest((c, e), (at, at)).1;
+            let v = vec(at, foot);
+            // Parallel, and beside this place.
+            let level = cross(d, w).abs() <= 1e-3 * long * w.0.hypot(w.1);
+            let square = dot(d, v).abs() <= 1e-2 * long * v.0.hypot(v.1) + long * NEAR;
+            let gap = dist(at, foot) - half(t) - half(o);
+            (level && square && gap <= half(t).max(half(o)) * 6.0).then_some((gap, *i, foot))
+        };
+        let all = b.tracks.iter().filter_map(near);
+        all.min_by(|x, y| x.0.total_cmp(&y.0)).map(|x| (x.1, x.2))
+    };
+    let Some((mate, there)) = beside() else {
+        return Some(first);
+    };
+    // A track may stop early between its neighbours: both go as far as the one that stops first.
+    let went = |s: &Slide, id: TrackId| {
+        let (a, z) = b.tracks.get(&id).and_then(line)?;
+        let (d, v) = (vec(a, z), vec(a, s.main?.0));
+        let k = cross(d, v) / dot(d, d);
+        Some(Pt::new((-d.1 * k).round() as i64, (d.0 * k).round() as i64))
+    };
+    let mut one = first;
+    let far = went(&one, id)?;
+    let mut two = slide_track(b, mate, there, far)?;
+    let less = went(&two, mate)?;
+    if dist(less, far) > 2.0 * NEAR {
+        one = slide_track(b, id, at, less)?;
+        let last = went(&one, id)?;
+        two = slide_track(b, mate, there, last)?;
+    }
+    one.remove.append(&mut two.remove);
+    one.pieces.append(&mut two.pieces);
+    Some(one)
+}
+
 /// Moves a via; the tracks on it follow with their first direction kept. What cannot follow gets a piece to the new place.
 pub fn slide_via(b: &Board, id: ViaId, by: Pt) -> Option<Slide> {
     let v = b.vias.get(&id).filter(|v| !v.locked)?;
@@ -812,6 +886,62 @@ mod tests {
         slide_track(b, TrackId(id), p(at), p(by)).unwrap()
     }
     #[test]
+    fn both_tracks_of_a_pair_are_dragged() {
+        let net = |t: &str| NetName(t.into());
+        for (a, b, yes) in [
+            ("USB_P", "USB_N", true),
+            ("D-", "D+", true),
+            ("USB_P", "USB_P", false),
+            ("AMP", "AMN", false),
+            ("A_P", "B_N", false),
+        ] {
+            assert_eq!(mates(&net(a), &net(b)), yes, "{a} {b}");
+        }
+        // Two tracks 0.4 mm apart with a corner at both ends.
+        let lay = |b: &mut Board, name: &str, id: u128, y: f64| {
+            let all = [(0., y - 5.), (0., y), (20., y), (20., y - 5.)];
+            // The inner one turns earlier.
+            let x = 0.4 - y;
+            let all = [(x, 0.), (x, all[1].1), (20. - x, y), (20. - x, 0.)];
+            for (i, w) in all.windows(2).enumerate() {
+                b.tracks
+                    .insert(TrackId(id + i as u128), track(name, w[0], w[1]));
+            }
+        };
+        let mut b = Board::default();
+        lay(&mut b, "D+", 0, 10.4);
+        lay(&mut b, "D-", 10, 10.0);
+        let gap = |s: &Slide| {
+            let y = |net: &str| {
+                let q = s.pieces.iter().find(|q| q.net == n(net)).unwrap();
+                let legs = q.path.windows(2).filter(|w| w[0].y == w[1].y);
+                legs.max_by_key(|w| (w[1].x.0 - w[0].x.0).abs()).unwrap()[0].y
+            };
+            (y("D+") - y("D-")).to_mm()
+        };
+        let drag = |id: u128, y: f64, by: f64, pairs: &[(NetName, NetName)]| {
+            slide_pair(&b, TrackId(id), p((8., y)), p((0., by)), pairs).unwrap()
+        };
+        for (id, y) in [(1, 10.4), (11, 10.0)] {
+            for by in [-2.0, 3.0] {
+                let s = drag(id, y, by, &[]);
+                assert!((gap(&s) - 0.4).abs() < 1e-5, "{s:?}");
+                assert_eq!(s.pieces.len(), 2);
+            }
+        }
+        // Other names need a rule; and a track that is far away stays.
+        b.tracks
+            .values_mut()
+            .filter(|t| t.net == n("D-"))
+            .for_each(|t| t.net = n("X"));
+        let alone = |pairs: &[(NetName, NetName)]| {
+            let s = slide_pair(&b, TrackId(1), p((8., 10.4)), p((0., 1.)), pairs).unwrap();
+            s.pieces.iter().all(|q| q.net == n("D+"))
+        };
+        assert!(alone(&[]));
+        assert!(!alone(&[(net("X"), net("D+"))]));
+    }
+    #[test]
     fn a_track_between_pads_gets_two_sloping_ends() {
         let b = board(&[(0., 0.), (10., 0.)], &[(0., 0.), (10., 0.)]);
         // Only the part of the drag across the track counts.
@@ -879,6 +1009,7 @@ mod tests {
             from: F_CU,
             to: B_CU,
             locked: false,
+            finish: Default::default(),
         };
         b.vias.insert(ViaId(1), via);
         let s = slide_via(&b, ViaId(1), p((1., 1.))).unwrap();
@@ -924,6 +1055,7 @@ mod tests {
             from: F_CU,
             to: B_CU,
             locked: false,
+            finish: Default::default(),
         }
     }
     /// The board after the drag, as the commands leave it.

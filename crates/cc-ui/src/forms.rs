@@ -314,6 +314,14 @@ pub fn number_row(ui: &mut Ui, label: &str, value: &mut Option<f64>, unit: &str)
         }
     })
 }
+/// A field without a label is called by its hint.
+fn named(r: &Response, hint: &str, text: &str) {
+    r.widget_info(|| {
+        let mut info = WidgetInfo::labeled(Role::TextInput, true, hint);
+        info.current_text_value = Some(text.to_owned());
+        info
+    });
+}
 /// A field without a label that changes on every keystroke. With `take` it gets the keyboard and its text is
 /// selected, so typing replaces it.
 pub fn live_field(ui: &mut Ui, hint: &str, text: &mut String, take: bool) -> Response {
@@ -325,6 +333,7 @@ pub fn live_field(ui: &mut Ui, hint: &str, text: &mut String, take: bool) -> Res
         mono: false,
     };
     let r = field(ui, id, &look, text, 8);
+    named(&r, hint, text);
     if take {
         r.request_focus();
         select_all(ui, id, text);
@@ -342,6 +351,7 @@ pub fn search_field(ui: &mut Ui, hint: &str, text: &mut String) -> Response {
         mono: false,
     };
     let mut r = field(ui, id, &look, text, 28);
+    named(&r, hint, text);
     let y = r.rect.center().y;
     icon_at(ui, pos2(r.rect.left() + 15.0, y), "search", tk.text_dim);
     if !text.is_empty() {
@@ -407,6 +417,29 @@ pub fn choice_row(ui: &mut Ui, label: &str, options: &[&str], index: &mut usize)
         });
         *index != before
     })
+}
+/// A standard button that opens a menu.
+pub fn menu_button(ui: &mut Ui, text: &str, body: impl FnOnce(&mut Ui)) {
+    let tk = Tokens::get(ui.ctx());
+    // Room for the arrow.
+    let r = button(ui, &tk, &format!("{text}\u{2003}"), false);
+    let enabled = ui.is_enabled();
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
+    let at =
+        egui::Rect::from_center_size(r.rect.right_center() - vec2(13.0, 0.0), vec2(12.0, 12.0));
+    cc_look::icons::paint(ui, at, "chevron_down", tk.text_dim);
+    egui::Popup::menu(&r).show(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        body(ui);
+    });
+}
+/// A row in the menu of `menu_button`; it closes the menu.
+pub fn menu_item(ui: &mut Ui, text: &str) -> bool {
+    let hit = menu_row(ui, text, "", false).clicked();
+    if hit {
+        ui.close();
+    }
+    hit
 }
 /// A row of a menu with an optional shortcut; the chosen one has a check mark.
 pub(crate) fn menu_row(ui: &mut Ui, text: &str, key: &str, chosen: bool) -> Response {

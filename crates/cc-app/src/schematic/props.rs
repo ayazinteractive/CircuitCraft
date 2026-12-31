@@ -52,6 +52,10 @@ pub(super) struct Props {
     replace: (String, String, usize),
     /// Renumber everything, not only what has no number; and row by row instead of column by column.
     annotate: (bool, bool),
+    /// Edits of parts are for the channel on view only.
+    only: bool,
+    /// Name and members of the harness about to be added.
+    harness: (String, String),
     /// What the entries above belong to.
     owner: Vec<Item>,
 }
@@ -254,9 +258,30 @@ fn selection(ui: &mut Ui, s: &mut AppState, c: &mut Props, d: &Derived, mil: boo
     let own = own.count();
     if own > 1 && !items.is_empty() {
         let name = p.sheets.get(&s.schematic.sheet).map_or("", |x| &x.name);
-        let text = format!(
-            "{name} is used {own} times. What you change here changes in every channel; use a variant in the parts table for one that differs."
-        );
+        let text =
+            format!("{name} is used {own} times. What you change here changes in every channel.");
+        let here = super::channel(&d.uses, s.schematic.sheet, s.schematic.channel);
+        let parts = |i: &Item| match i {
+            Item::Symbol(_, id) => {
+                let y = p
+                    .sheets
+                    .get(&s.schematic.sheet)
+                    .and_then(|x| x.symbols.get(id));
+                y.is_some_and(|y| is_component(p, y))
+            }
+            _ => false,
+        };
+        if let (Some(u), true) = (here, items.iter().all(parts)) {
+            let (all, one) = ("All", format!("Only {}", u.name));
+            let mut now = usize::from(c.only);
+            dock::rows(ui, |ui| {
+                forms::segmented_row(ui, "Edits change", &[all, &one], &mut now);
+            });
+            c.only = now == 1;
+            if c.only {
+                return in_one(ui, s, d, u, &items);
+            }
+        }
         dock::note(ui, Tone::Plain, &text);
     }
     let of = |i: &Item| match i {
@@ -268,7 +293,7 @@ fn selection(ui: &mut Ui, s: &mut AppState, c: &mut Props, d: &Derived, mil: boo
         return wire(ui, s, d, net, &items);
     }
     match &items[..] {
-        [] => document(ui, s, d),
+        [] => document(ui, s, c, d),
         [Item::Sheet(sheet, id)] => child(ui, s, d, *sheet, *id),
         [Item::Shape(sheet, id)] => shape(ui, s, p, *sheet, *id),
         _ => {
@@ -280,6 +305,92 @@ fn selection(ui: &mut Ui, s: &mut AppState, c: &mut Props, d: &Derived, mil: boo
             }
         }
     }
+}
+/// The selected parts as one channel has them; edits stay in that channel.
+fn in_one(ui: &mut Ui, s: &mut AppState, d: &Derived, u: &Use, items: &[Item]) {
+    let on = d.flat.sheets.get(&u.id);
+    let all: Vec<(SymbolId, &Symbol)> = (super::symbols(items).iter())
+        .filter_map(|k| Some((u.symbol(*k), on?.symbols.get(&u.symbol(*k))?)))
+        .collect();
+    let ids: Vec<SymbolId> = all.iter().map(|x| x.0).collect();
+    match all[..] {
+        [(_, y)] => dock::title(ui, &y.label(), None),
+        _ => dock::title(ui, "Components", Some(all.len())),
+    }
+    let mut set: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut fitted_now = None;
+    ui.push_id(u.id.0, |ui| {
+        dock::rows(ui, |ui| {
+            let keys: BTreeSet<&str> = (all.iter())
+                .flat_map(|x| x.1.fields.keys().map(String::as_str))
+                .chain(["value"])
+                .filter(|k| !k.starts_with("ki_"))
+                .filter(|k| !["dnp", "footprint", "library", "description"].contains(k))
+                .collect();
+            let first = |k: &&str| *k != "value";
+            let mut keys: Vec<&str> = keys.into_iter().collect();
+            keys.sort_by_key(first);
+            for k in keys {
+                let mut now = shared(
+                    all.iter()
+                        .map(|x| x.1.fields.get(k).cloned().unwrap_or_default()),
+                );
+                let label = if k == "value" { "Value" } else { k };
+                if forms::mixed_row(ui, label, &mut now) {
+                    set.insert(k.into(), Some(now.unwrap_or_default()));
+                }
+            }
+            let mut on = shared(all.iter().map(|x| fitted(x.1))).unwrap_or(false);
+            if forms::check_row(ui, "Fitted", &mut on) {
+                fitted_now = Some(on);
+            }
+        });
+    });
+    let own = |id: &SymbolId| d.project.channels.get(id);
+    let differ: BTreeSet<&str> = ids
+        .iter()
+        .filter_map(own)
+        .flatten()
+        .map(|x| match x.0.as_str() {
+            "dnp" => "fitted",
+            k => k,
+        })
+        .collect();
+    if differ.is_empty() {
+        dock::note(
+            ui,
+            Tone::Plain,
+            "Nothing differs from the drawing in this channel yet.",
+        );
+    } else {
+        let differ: Vec<&str> = differ.into_iter().collect();
+        let text = format!("Different in {}: {}.", u.name, differ.join(", "));
+        dock::note(ui, Tone::Plain, &text);
+        let back = dock_button(ui, "Use the values of the drawing");
+        if back {
+            let base: BTreeMap<&String, Option<String>> = (ids.iter().filter_map(own).flatten())
+                .filter(|x| x.0 != "dnp")
+                .map(|x| (x.0, None))
+                .collect();
+            let drawn = d.project.sheets.get(&u.drawing);
+            let mut cmds = Vec::new();
+            for (k, id) in super::symbols(items).iter().zip(&ids) {
+                let on = drawn.and_then(|x| x.symbols.get(k)).is_none_or(fitted);
+                let q = json!({"symbols": [id], "fields": base, "fitted": on});
+                cmds.push(("channel.assign".to_string(), q));
+            }
+            s.batch(&cmds);
+        }
+    }
+    if !set.is_empty() || fitted_now.is_some() {
+        let q = json!({"symbols": ids, "fields": set, "fitted": fitted_now});
+        s.run("channel.assign", q);
+    }
+}
+fn dock_button(ui: &mut Ui, text: &str) -> bool {
+    let mut hit = false;
+    dock::rows(ui, |ui| hit = forms::push_button(ui, text, false));
+    hit
 }
 /// The net if the selection is one wire, or a net with its wires.
 fn net_of<'a>(s: &AppState, d: &'a Derived, items: &[Item]) -> Option<&'a cc_net::Net> {
@@ -740,7 +851,8 @@ fn wire(ui: &mut Ui, s: &mut AppState, d: &Derived, net: &cc_net::Net, items: &[
                 let mut now = old.clone();
                 if forms::text_row(ui, "Name", &mut now) && now.trim() != old {
                     let q = json!({"sheet": sheet, "wire": wire, "name": now.trim()});
-                    s.run("net.rename", q);
+                    let reply = s.run("net.rename", q);
+                    super::report_cut(s, reply.as_slice());
                 }
                 if old.is_empty() {
                     forms::info_row(ui, "Known as", cc_canvas::net_label(&net.name));
@@ -809,7 +921,8 @@ fn child(ui: &mut Ui, s: &mut AppState, d: &Derived, on: SheetId, id: SheetId) {
             && let Some(n) = channels
         {
             let n = n.round().clamp(1.0, f64::from(MAX_REPEAT)) as u16;
-            s.run("schematic.sheet_set", json!({"sheet": id, "channels": n}));
+            let reply = s.run("schematic.sheet_set", json!({"sheet": id, "channels": n}));
+            super::report_cut(s, reply.as_slice());
         }
         forms::info_row(ui, "Components", &count(p, drawing));
         if forms::push_button(ui, "Open sheet", false) {
@@ -857,6 +970,21 @@ fn child(ui: &mut Ui, s: &mut AppState, d: &Derived, on: SheetId, id: SheetId) {
         }
     });
 }
+pub(super) fn separate(s: &mut AppState, channel: &str) {
+    let Some(v) = s.run("channel.separate", json!({"channel": channel})) else {
+        return;
+    };
+    s.schematic.channel = None;
+    let made = serde_json::from_value(v["sheet"].clone()).ok();
+    let parent = made.and_then(|id| super::parent(s.session.project(), id));
+    if let (Some(id), Some(up)) = (made, parent) {
+        go_to(s, up);
+        s.schematic.selected = vec![Item::Sheet(up, id)];
+    }
+    s.notice = Some(format!(
+        "{channel} has a sheet of its own now. Its parts keep their names and their place on the board."
+    ));
+}
 /// One finished channel is the pattern for the others.
 fn layout(ui: &mut Ui, s: &mut AppState, d: &Derived, drawing: SheetId) {
     let own: Vec<&Use> = d.uses.iter().filter(|u| u.drawing == drawing).collect();
@@ -872,6 +1000,11 @@ fn layout(ui: &mut Ui, s: &mut AppState, d: &Derived, drawing: SheetId) {
                 && let Some(from) = own.get(now)
             {
                 super::copy_layout(s, &from.name);
+            }
+            if let Some(u) = own.get(now)
+                && forms::push_button(ui, &format!("Give {} a sheet of its own", u.name), false)
+            {
+                separate(s, &u.name);
             }
         });
     });
@@ -926,8 +1059,44 @@ fn count(p: &Project, sheet: &Sheet) -> String {
     let own: BTreeSet<_> = all.map(|(id, y)| y.group().ok_or(*id)).collect();
     own.len().to_string()
 }
+/// The signals that go together under one name.
+fn harnesses(ui: &mut Ui, s: &mut AppState, p: &Project, c: &mut Props) {
+    let words = |t: &str| -> Vec<String> {
+        let all = t.split([' ', ',']).filter(|x| !x.is_empty());
+        all.map(str::to_owned).collect()
+    };
+    for (name, list) in &p.harnesses {
+        let mut now = list.clone();
+        if forms::text_row(ui, name, &mut now) && now != *list {
+            let members = words(&now);
+            if members.is_empty() {
+                s.run("harness.delete", json!({"name": name}));
+            } else {
+                let q = json!({"name": name, "members": members});
+                let reply = s.run("harness.set", q);
+                super::report_cut(s, reply.as_slice());
+            }
+        }
+    }
+    let (name, list) = &mut c.harness;
+    ui.push_id("new harness", |ui| {
+        forms::live_field(ui, "Harness", name, false);
+        forms::live_field(ui, "Signals", list, false);
+        let ready = !name.trim().is_empty() && !list.trim().is_empty();
+        let add = ui.add_enabled_ui(ready, |ui| forms::push_button(ui, "Add harness", false));
+        if add.inner {
+            let q = json!({"name": name.trim(), "members": words(list)});
+            if s.run("harness.set", q).is_some() {
+                name.clear();
+                list.clear();
+            }
+        }
+    });
+    let text = "With SPI as SCK MOSI MISO CS, a wire or port named FLASH{SPI} carries FLASH.SCK and the others. An empty list deletes a harness.";
+    dock::note(ui, Tone::Plain, text);
+}
 /// Nothing is selected: the sheet and the title block.
-fn document(ui: &mut Ui, s: &mut AppState, d: &Derived) {
+fn document(ui: &mut Ui, s: &mut AppState, c: &mut Props, d: &Derived) {
     let p = &d.project;
     let id = s.schematic.sheet;
     let Some(sheet) = p.sheets.get(&id) else {
@@ -968,6 +1137,12 @@ fn document(ui: &mut Ui, s: &mut AppState, d: &Derived) {
             dock::note(ui, Tone::Plain, text);
         }
     });
+    // Closed until the project has one.
+    let id = ui.scope_id().with(("section", "Harnesses"));
+    ui.data_mut(|d| {
+        d.get_temp_mut_or(id, !p.harnesses.is_empty());
+    });
+    dock::section(ui, "Harnesses", |ui| harnesses(ui, s, p, c));
     dock::section(ui, "Title block", |ui| {
         let own = INFO.map(|x| (x.0.to_string(), x.1.to_string()));
         let known = |k: &&String| !INFO.iter().any(|x| x.0 == *k);

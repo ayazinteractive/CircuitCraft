@@ -1,10 +1,14 @@
 //! The window for design rules and net classes: a table, and the selected entry as a form next to it.
-use super::{Window, local, tools};
+use super::{Window, local, properties, tools};
 use crate::state::AppState;
 use cc_canvas::net_label;
 use cc_look::Tokens;
 use cc_model::*;
-use cc_ui::{dock, forms, shell, table};
+use cc_ui::{
+    dock, forms,
+    shell::{self, Tone},
+    table,
+};
 use egui::{Ui, vec2};
 use serde_json::{Value, json};
 
@@ -50,6 +54,8 @@ pub struct Draft {
     area: Vec<Pt>,
     pair: [Option<NetName>; 2],
     nets: Vec<NetName>,
+    /// Of a class.
+    vias: ViaFinish,
     fields: [String; 11],
 }
 
@@ -125,6 +131,11 @@ fn limits(f: &[String; 11]) -> Result<Limits, String> {
     })
 }
 
+/// Every value, so that one that was taken away goes too.
+fn vias(f: ViaFinish) -> Value {
+    let word = |v: Value| if v.is_null() { json!("default") } else { v };
+    json!({"front": word(json!(f.front)), "back": word(json!(f.back)), "hole": word(json!(f.hole))})
+}
 impl Draft {
     fn new(target: Target) -> Self {
         Draft {
@@ -135,6 +146,7 @@ impl Draft {
             area: Vec::new(),
             pair: [None, None],
             nets: Vec::new(),
+            vias: ViaFinish::default(),
             fields: Default::default(),
         }
     }
@@ -167,6 +179,7 @@ impl Draft {
             Entry::Class(c) => {
                 d.name = c.name.clone();
                 d.nets = c.nets.clone();
+                d.vias = c.vias;
                 d.fields = texts(&c.limits);
             }
         }
@@ -183,7 +196,7 @@ impl Draft {
         let (id, mut v, key) = match self.target {
             Target::Class(id) => (
                 "class.set",
-                json!({"name": name, "nets": self.nets, "limits": limits}),
+                json!({"name": name, "nets": self.nets, "limits": limits, "vias": vias(self.vias)}),
                 id.map(String::from),
             ),
             Target::Rule(id) => {
@@ -249,7 +262,9 @@ fn save(s: &mut AppState, d: &mut Draft) -> bool {
 }
 
 /// One line of the table.
-fn cells(name: &str, scope: String, l: &Limits) -> Vec<String> {
+/// `soft`: the width and the via are only what new copper gets.
+fn cells(name: &str, scope: String, l: &Limits, soft: [bool; 2]) -> Vec<String> {
+    let only = |text: String, soft: bool| if soft { format!("{text} (new)") } else { text };
     let one = |v: Option<Nm>| v.map_or_else(|| "–".into(), |v| v.to_mm().to_string());
     let two = |v: Option<(Nm, Nm)>, sign: &str| {
         v.map_or_else(
@@ -261,8 +276,8 @@ fn cells(name: &str, scope: String, l: &Limits) -> Vec<String> {
         name.into(),
         scope,
         one(l.clearance),
-        one(l.width.map(|w| w.1)),
-        two(l.via, " / "),
+        only(one(l.width.map(|w| w.1)), soft[0]),
+        only(two(l.via, " / "), soft[1]),
         two(l.length, " to "),
     ]
 }
@@ -275,7 +290,10 @@ fn rows(p: &Project, classes: bool) -> Vec<(Target, Vec<String>)> {
             } else {
                 nets.join(", ")
             };
-            (Target::Class(Some(*id)), cells(&c.name, nets, &c.limits))
+            (
+                Target::Class(Some(*id)),
+                cells(&c.name, nets, &c.limits, [c.soft_width, c.soft_via]),
+            )
         };
         return p.classes.iter().map(row).collect();
     }
@@ -286,7 +304,10 @@ fn rows(p: &Project, classes: bool) -> Vec<(Target, Vec<String>)> {
             Scope::Net(n) => net_label(n).into(),
             Scope::Pair(a, b) => format!("{} / {}", net_label(a), net_label(b)),
         };
-        (Target::Rule(Some(*id)), cells(&r.name, scope, &r.limits))
+        (
+            Target::Rule(Some(*id)),
+            cells(&r.name, scope, &r.limits, [false; 2]),
+        )
     };
     let mut out: Vec<_> = p.rules.iter().map(row).collect();
     // What the check uses where nothing else is said. A rule for the whole board takes its place.
@@ -294,6 +315,7 @@ fn rows(p: &Project, classes: bool) -> Vec<(Target, Vec<String>)> {
         "Built-in",
         "Where nothing is set".into(),
         &cc_engine::default_limits(),
+        [false; 2],
     );
     out.push((Target::Rule(None), base));
     out
@@ -304,7 +326,7 @@ fn built_in() -> [String; 11] {
 }
 
 /// The fields of the selected entry. Returns what a button asked for.
-fn form(ui: &mut Ui, d: &mut Draft) -> Option<&'static str> {
+fn form(ui: &mut Ui, d: &mut Draft, board: ViaFinish) -> Option<&'static str> {
     let mut hit = None;
     forms::text_row(ui, "Name", &mut d.name);
     match d.target {
@@ -349,7 +371,40 @@ fn form(ui: &mut Ui, d: &mut Draft) -> Option<&'static str> {
         for (label, text) in FIELDS.iter().zip(&mut d.fields) {
             forms::figure_row(ui, label, text);
         }
+        if let Some(Entry::Class(c)) = &d.base {
+            let what = match (c.soft_width, c.soft_via) {
+                (true, true) => "width and via are",
+                (true, false) => "width is",
+                (false, true) => "via is",
+                _ => return,
+            };
+            let text = format!(
+                "The {what} only what new copper gets, as in KiCad; other sizes are no error. Change a value to make it a limit."
+            );
+            dock::note(ui, Tone::Plain, &text);
+        }
     });
+    if matches!(d.target, Target::Class(_)) {
+        dock::section(ui, "Vias of these nets", |ui| {
+            let own = d.vias;
+            let all = || std::iter::once(own);
+            if let Some(v) = properties::finish_rows(ui, all, Some(board), "Default") {
+                let set = |old, key: &str| match v.get(key) {
+                    Some(v) => serde_json::from_value(v.clone()).unwrap_or(None),
+                    None => old,
+                };
+                d.vias = ViaFinish {
+                    front: set(own.front, "front"),
+                    back: set(own.back, "back"),
+                    hole: match v.get("hole") {
+                        Some(v) => serde_json::from_value(v.clone()).unwrap_or(None),
+                        None => own.hole,
+                    },
+                };
+            }
+            ui.label(d.vias.or(board).done().words());
+        });
+    }
     let base = built_in();
     let left = FIELDS.iter().zip(&d.fields).zip(&base);
     let left: Vec<_> = left
@@ -405,6 +460,7 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
     }
     let mut from_base = false;
     let mut hit = None;
+    let usual = p.board.as_ref().map(|b| b.finish.vias).unwrap_or_default();
     let open = shell::window(ctx, "rule", "Design rules", 880.0, |ui| {
         let was = matches!(&draft, Some(d) if matches!(d.target, Target::Class(_)));
         let mut page = usize::from(was);
@@ -490,7 +546,7 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = Tokens::GAP / 2.0;
                             // A separate scope per entry, so text typed for one never shows up in another.
-                            hit = ui.push_id(format!("{:?}", d.target), |ui| form(ui, d)).inner;
+                            hit = ui.push_id(format!("{:?}", d.target), |ui| form(ui, d, usual)).inner;
                         });
                     ui.add_space(Tokens::GAP);
                     hit = buttons(ui, d).or(hit);

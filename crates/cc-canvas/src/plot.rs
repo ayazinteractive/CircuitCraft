@@ -1,4 +1,5 @@
 //! Line plots over a shared x axis.
+pub mod more;
 use cc_look::tokens::{EdaTokens, Tokens};
 use egui::{
     Align2, Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke,

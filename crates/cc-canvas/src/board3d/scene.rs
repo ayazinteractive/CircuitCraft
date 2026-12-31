@@ -14,6 +14,8 @@ const DEFAULT_HEIGHT: f64 = 1.0;
 const COURTYARD_MARGIN: i64 = 200_000;
 /// Bodies reach this far over the pads, so pad edges do not shine through along the box.
 const COVER: i64 = 50_000;
+/// Copper at the bottom of a blind via: darker, so that the hole shows from above.
+const FLOOR: Color32 = Color32::from_rgb(122, 100, 58);
 const DESIGNATOR: i64 = 1_000_000;
 /// Outline ends closer than this are joined.
 const JOIN: f64 = 10_000.0;
@@ -37,8 +39,11 @@ pub struct Scene {
     pub sheets: Vec<Vec<Area>>,
     /// Width, height and thickness in mm.
     pub size: [f32; 3],
-    /// The closed outline, mm in the scene.
-    outline: Vec<[[f32; 2]; 2]>,
+    /// The closed outline with its cut-outs, mm in the scene. An edge that a part brings along, such as the slot of a
+    /// jack, has its id.
+    outline: Vec<([[f32; 2]; 2], Option<FootprintId>)>,
+    /// The holes: both ends of the tool's way, and its radius.
+    drills: Vec<([[f32; 2]; 2], f32)>,
     /// Centre of the outline in board coordinates, nm.
     mid: (f64, f64),
     /// Length of the board's diagonal in mm; 0 if there is nothing to draw.
@@ -54,6 +59,7 @@ impl Scene {
             sheets: Vec::new(),
             size: [0.0; 3],
             outline: Vec::new(),
+            drills: Vec::new(),
             mid: (0.0, 0.0),
             diagonal: 0.0,
             notes,
@@ -61,16 +67,43 @@ impl Scene {
     }
     /// Is a point of the scene on the board? Its holes count as board.
     pub fn inside(&self, p: [f32; 2]) -> bool {
+        self.inside_for(p, None)
+    }
+    /// The same without what the part itself has cut out of the board.
+    pub fn inside_for(&self, p: [f32; 2], part: Option<FootprintId>) -> bool {
         let hit = |[a, b]: &&[[f32; 2]; 2]| {
             (a[1] > p[1]) != (b[1] > p[1])
                 && p[0] < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1])
         };
-        self.outline.iter().filter(hit).count() % 2 == 1
+        self.edges(part).filter(hit).count() % 2 == 1
+    }
+    fn edges(&self, part: Option<FootprintId>) -> impl Iterator<Item = &[[f32; 2]; 2]> {
+        let own = move |o: &Option<FootprintId>| o.is_some() && *o == part;
+        self.outline
+            .iter()
+            .filter(move |e| !own(&e.1))
+            .map(|e| &e.0)
+    }
+    /// Distance to the nearest edge that the part has not brought along.
+    pub fn edge_gap(&self, p: [f32; 2], part: FootprintId) -> f32 {
+        let all = self.edges(Some(part)).map(|e| away(p, e));
+        all.fold(f32::MAX, f32::min)
+    }
+    /// Is there a hole at this point, or closer than `near`?
+    pub fn drilled(&self, p: [f32; 2], near: f32) -> bool {
+        self.drills.iter().any(|(e, r)| away(p, e) < r + near)
     }
     /// Board coordinates in nm to millimetres in the scene.
     pub fn at(&self, p: (f64, f64)) -> [f64; 2] {
         [(p.0 - self.mid.0) / 1e6, (self.mid.1 - p.1) / 1e6]
     }
+}
+fn away(p: [f32; 2], [a, b]: &[[f32; 2]; 2]) -> f32 {
+    let (d, v) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+    let long = d[0] * d[0] + d[1] * d[1];
+    let t = (d[0] * v[0] + d[1] * v[1]) / long;
+    let t = if long > 0.0 { t.clamp(0.0, 1.0) } else { 0.0 };
+    (v[0] - d[0] * t).hypot(v[1] - d[1] * t)
 }
 /// The parts on a board: simple shapes, and the bodies read from files.
 #[derive(Default)]
@@ -508,17 +541,27 @@ impl Builder {
             None => areas.push(Area { set, clear, quads }),
         }
     }
-    fn hole(&mut self, ring: &[Pt], plated: bool) {
-        for side in 0..2 + self.inner.len() {
+    /// A hole from one copper layer to another; one that ends inside the board has a floor.
+    fn hole(&mut self, ring: &[Pt], plated: bool, (from, to): (LayerId, LayerId)) {
+        let outer = [F_CU, B_CU].into_iter().zip([self.z, -self.z]);
+        let inner = self.inner.iter().copied().zip(self.levels.iter().copied());
+        let all: Vec<(LayerId, f32)> = outer.chain(inner).collect();
+        for (side, _) in all
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| (from..=to).contains(&l.0))
+        {
             self.paint(side, ring_edges(ring), 0, BOARD | COPPER);
         }
+        let z = |l: LayerId, other: f32| all.iter().find(|x| x.0 == l).map_or(other, |x| x.1);
+        let (top, floor) = (z(from, self.z), z(to, -self.z));
         let paint = if plated {
             Paint::Metal
         } else {
             Paint::Laminate
         };
         let level = |z: f32| ring.iter().map(|p| self.at(*p, z)).collect::<Vec<_>>();
-        let (low, high) = (level(-self.z), level(self.z));
+        let (low, high) = (level(floor), level(top));
         let around = directions(&low, &high);
         for i in 0..ring.len() {
             let j = (i + 1) % ring.len();
@@ -528,6 +571,14 @@ impl Builder {
                     [around[i], around[j]],
                     paint,
                 );
+            }
+        }
+        for (end, at) in [(from == F_CU, &low), (to == B_CU, &high)] {
+            // Seen from the side it is open to.
+            if end && (from, to) != (F_CU, B_CU) {
+                for w in at[1..].windows(2) {
+                    self.tri([at[0], w[0], w[1]], Paint::Solid(FLOOR));
+                }
             }
         }
     }
@@ -575,7 +626,7 @@ pub(super) fn to_board(p: Pt, f: &Placed) -> Pt {
     place(p, f.at, f.rot, f.back)
 }
 /// `texels` is the texture size along the longer side of the board; 0 gives areas instead of textures.
-pub fn build(b: &Board, texels: usize) -> Scene {
+pub fn build(b: &Board, vias: &ViaRules, texels: usize) -> Scene {
     let mut edges: Vec<Edge> = b.outline.iter().flat_map(|d| lines(&d.kind)).collect();
     edges.extend(
         b.drawings
@@ -583,12 +634,15 @@ pub fn build(b: &Board, texels: usize) -> Scene {
             .filter(|d| d.layer == EDGE)
             .flat_map(|d| lines(&d.kind)),
     );
-    for f in b.footprints.values() {
+    let mut owners = vec![None; edges.len()];
+    for (id, f) in &b.footprints {
         let own = f.footprint.drawings.iter().filter(|d| d.layer == EDGE);
-        edges.extend(
-            own.flat_map(|d| lines(&d.kind))
-                .map(|(a, b)| (to_board(a, f), to_board(b, f))),
-        );
+        let own = own.flat_map(|d| lines(&d.kind));
+        let own: Vec<Edge> = own.map(|(a, b)| (to_board(a, f), to_board(b, f))).collect();
+        // Lines that are only a piece of the board's edge belong to the board.
+        let whole = close(own.clone()).is_some_and(|all| all.len() == own.len());
+        owners.resize(owners.len() + own.len(), whole.then_some(*id));
+        edges.extend(own);
     }
     let Some((lo, hi)) = bounds(edges.iter().flat_map(|e| [e.0, e.1])) else {
         return Scene::empty(vec!["No board outline"]);
@@ -647,6 +701,7 @@ pub fn build(b: &Board, texels: usize) -> Scene {
     s.out.outline = edges
         .iter()
         .map(|e| [flat(e.0, &s), flat(e.1, &s)])
+        .zip(owners.into_iter().chain(std::iter::repeat(None)))
         .collect();
     for e in edges {
         s.side(e, (-z, z), Paint::Laminate);
@@ -691,18 +746,22 @@ pub fn build(b: &Board, texels: usize) -> Scene {
             k => s.drawing(d.layer, d.width.0, k, |p| p),
         }
     }
-    let mut holes = Vec::new();
+    let (mut holes, mut resin) = (Vec::new(), Vec::new());
     for v in b.vias.values() {
         let ring = circle(v.at, v.size.0);
-        let through = [F_CU, B_CU].map(|l| v.from.min(v.to) <= l && l <= v.from.max(v.to));
         let (from, to) = (v.from.min(v.to), v.from.max(v.to));
         for (side, _) in copper.iter().filter(|c| from <= c.1 && c.1 <= to) {
             s.paint(*side, ring_edges(&ring), COPPER, 0);
         }
-        // shortcut: a blind or buried via shows no hole, add a pit when such boards are supported
-        if through == [true, true] {
-            holes.push((circle(v.at, v.drill.0), true));
+        match vias.of(v).hole {
+            Hole::Empty => holes.push((circle(v.at, v.drill.0), true, (from, to))),
+            // Resin in the middle of the ring.
+            Hole::Plugged | Hole::Filled => resin.push((circle(v.at, v.drill.0), from, to)),
+            // Copper lies over it.
+            Hole::Capped => {}
         }
+        let at = flat(v.at, &s);
+        s.out.drills.push(([at, at], v.drill.to_mm() as f32 / 2.0));
     }
     for f in b.footprints.values() {
         let mut art = Vec::new();
@@ -762,17 +821,44 @@ pub fn build(b: &Board, texels: usize) -> Scene {
                 s.paint(*side, ring_edges(&ring), COPPER, 0);
             }
             if let Some(d) = &pad.drill {
-                holes.push((on_pad(f, pad, rounded(d.size, i64::MAX)), d.plated));
+                let ring = on_pad(f, pad, rounded(d.size, i64::MAX));
+                holes.push((ring, d.plated, (F_CU, B_CU)));
+                let r = d.size.x.0.min(d.size.y.0) / 2;
+                let end = Pt::new(d.size.x.0 / 2 - r, d.size.y.0 / 2 - r);
+                let ends = on_pad(f, pad, vec![Pt::default() - end, end]);
+                let ends = [ends[0], ends[1]].map(|p| flat(p, &s));
+                s.out.drills.push((ends, Nm(r).to_mm() as f32));
             }
         }
     }
-    for (ring, plated) in holes {
-        s.hole(&ring, plated);
+    for v in b.vias.values() {
+        let open = vias.of(v).open;
+        for side in [0, 1].into_iter().filter(|side| open[*side]) {
+            s.paint(side, ring_edges(&circle(v.at, v.size.0)), OPEN, SILK);
+        }
+    }
+    for (ring, from, to) in resin {
+        for (side, _) in [from == F_CU, to == B_CU]
+            .iter()
+            .enumerate()
+            .filter(|x| *x.1)
+        {
+            s.paint(side, ring_edges(&ring), 0, COPPER);
+        }
+    }
+    for (ring, plated, span) in holes {
+        s.hole(&ring, plated, span);
     }
     s.out
 }
 /// Real bodies where their files are read, simple ones for the others. Without a tolerance all are simple.
-pub fn bodies(b: &Board, scene: &Scene, tolerance: Option<f64>) -> Bodies {
+/// The parts in `skip` have none.
+pub fn bodies(
+    b: &Board,
+    scene: &Scene,
+    tolerance: Option<f64>,
+    skip: &BTreeSet<FootprintId>,
+) -> Bodies {
     let mut out = Bodies::default();
     let mut items = Vec::new();
     let mut s = Builder {
@@ -786,18 +872,22 @@ pub fn bodies(b: &Board, scene: &Scene, tolerance: Option<f64>) -> Bodies {
             ..Scene::empty(Vec::new())
         },
     };
-    let yard = |l: LayerId| {
-        b.layers
-            .iter()
-            .any(|x| x.id == l && x.kind == LayerKind::Courtyard)
+    let kind = |l: LayerId| {
+        let listed = b.layers.iter().find(|x| x.id == l).map(|x| x.kind);
+        // The board of a preview lists no layers.
+        listed.or(match l.0 {
+            46 | 47 => Some(LayerKind::Courtyard),
+            48 | 49 => Some(LayerKind::Fab),
+            _ => None,
+        })
     };
-    for (id, f) in &b.footprints {
+    for (id, f) in b.footprints.iter().filter(|x| !skip.contains(x.0)) {
         let first = (s.out.tris.len(), out.real.len());
         let found = tolerance.map(|t| models::parts(f, scene, t, &mut out.real));
         let (real, note) = found.unwrap_or_default();
         out.notes.extend(note.filter(|n| !out.notes.contains(n)));
         if !real {
-            body(&mut s, f, yard);
+            body(&mut s, f, kind);
         }
         items.push((*id, first.0..s.out.tris.len(), first.1..out.real.len(), f));
     }
@@ -848,7 +938,7 @@ fn inner_layers(b: &Board, half: f32) -> Vec<(LayerId, f32)> {
     out
 }
 /// The shape of its package family, otherwise a box in the footprint's own axes, so it turns with the part.
-fn body(s: &mut Builder, f: &Placed, yard: impl Fn(LayerId) -> bool) {
+fn body(s: &mut Builder, f: &Placed, kind: impl Fn(LayerId) -> Option<LayerKind>) {
     let fp = &f.footprint;
     // Nothing is soldered into a mounting hole: one that is not plated, or one without a part.
     let hole = |p: &Pad| {
@@ -858,13 +948,15 @@ fn body(s: &mut Builder, f: &Placed, yard: impl Fn(LayerId) -> bool) {
     if fp.pads.iter().all(hole) || bodies::body(s, f) {
         return;
     }
-    let art = fp
-        .drawings
-        .iter()
-        .filter(|d| yard(d.layer))
-        .flat_map(|d| lines(&d.kind));
-    let mut inset = COURTYARD_MARGIN;
-    let area = bounds(art.flat_map(|e| [e.0, e.1])).or_else(|| {
+    let drawn = |k: LayerKind| {
+        let on = fp.drawings.iter().filter(|d| kind(d.layer) == Some(k));
+        let lines = on.flat_map(|d| lines(&d.kind));
+        bounds(lines.flat_map(|e| [e.0, e.1])).filter(|(lo, hi)| lo.x < hi.x && lo.y < hi.y)
+    };
+    // The fabrication outline is the part itself.
+    let own = drawn(LayerKind::Fab);
+    let mut inset = if own.is_some() { 0 } else { COURTYARD_MARGIN };
+    let area = own.or_else(|| drawn(LayerKind::Courtyard)).or_else(|| {
         inset = -COVER;
         let ring = |p: &Pad| match &p.shape {
             PadShape::Polygon(r) => r.clone(),
@@ -935,7 +1027,7 @@ mod tests {
             outline: vec![poly(&l, &[&cut])],
             ..Board::default()
         };
-        let s = build(&b, 1000);
+        let s = build(&b, &ViaRules::default(), 1000);
         let area = s.masks[0].data.iter().filter(|v| **v & BOARD != 0).count();
         assert_eq!(area, 600_000); // 100 - 36 - 4 mm² at 10_000 texels per mm²
         assert_eq!(
@@ -991,14 +1083,17 @@ mod tests {
                 ..Board::default()
             }
         };
-        let s = build(&gap(1.0), 100);
+        let s = build(&gap(1.0), &ViaRules::default(), 100);
         assert_eq!(
             (s.tris.len(), s.notes),
             (0, vec!["Board outline is not closed"])
         );
-        let s = build(&gap(0.005), 100);
+        let s = build(&gap(0.005), &ViaRules::default(), 100);
         assert!(s.notes.is_empty() && s.masks[0].data.iter().all(|v| *v == BOARD));
-        assert_eq!(build(&Board::default(), 100).notes, ["No board outline"]);
+        assert_eq!(
+            build(&Board::default(), &ViaRules::default(), 100).notes,
+            ["No board outline"]
+        );
     }
     #[test]
     fn mounting_holes_are_bare_and_shapes_text_and_inner_copper_show() {
@@ -1093,8 +1188,12 @@ mod tests {
             filled_at: Some(1),
         };
         b.zones.insert(ZoneId(1), zone);
-        let s = build(&b, 1000);
-        let none = |b: &Board, s: &Scene| super::bodies(b, s, None).simple.is_empty();
+        let s = build(&b, &ViaRules::default(), 1000);
+        let none = |b: &Board, s: &Scene| {
+            super::bodies(b, s, None, &BTreeSet::new())
+                .simple
+                .is_empty()
+        };
         assert!(none(&b, &s), "a mounting hole has a body");
         let hits = [
             at(&s, 0, 2.0, 1.0),
@@ -1112,7 +1211,7 @@ mod tests {
         // The same footprint with a part in it gets a body.
         let f = b.footprints.get_mut(&FootprintId(1)).unwrap();
         f.symbol = Some(SymbolId(1));
-        let s = build(&b, 1000);
+        let s = build(&b, &ViaRules::default(), 1000);
         assert!(!none(&b, &s));
     }
     #[test]
@@ -1158,7 +1257,7 @@ mod tests {
             footprints: BTreeMap::from([(FootprintId(1), f)]),
             ..Board::default()
         };
-        let s = build(&b, 1000);
+        let s = build(&b, &ViaRules::default(), 1000);
         // Mirrored: the local x = -3 pad is at board x = 8 and only on the back.
         assert_eq!(
             [at(&s, 0, 8.0, 5.0), at(&s, 1, 8.0, 5.0)],
@@ -1171,7 +1270,7 @@ mod tests {
                 [OPEN, BOARD | COPPER | OPEN]
             );
         }
-        let body = super::bodies(&b, &s, None).simple;
+        let body = super::bodies(&b, &s, None, &BTreeSet::new()).simple;
         let low = body
             .iter()
             .flat_map(|t| t.at)

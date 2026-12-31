@@ -97,7 +97,7 @@ fn library_undo_and_save_go_to_the_part_draft() {
     assert_eq!(*app.s.session.project(), before);
 }
 #[test]
-fn unsaved_draft_stops_close_and_new_once() {
+fn unsaved_draft_stops_close_and_new() {
     let ctx = egui::Context::default();
     let mut app = app_with_draft(&ctx);
     assert!(!app.s.dirty());
@@ -111,14 +111,107 @@ fn unsaved_draft_stops_close_and_new_once() {
         sent.contains(&egui::ViewportCommand::CancelClose)
     };
     assert!(close(&mut app));
-    assert!(app.s.notice.take().unwrap().contains("Library"));
-    assert!(!app.s.replace("project.new", json!({})));
-    assert!(app.s.notice.take().unwrap().contains("Library"));
-    assert!(close(&mut app), "another action has its own warning");
-    assert!(!close(&mut app));
-    assert!(!app.s.replace("project.new", json!({})));
-    assert!(app.s.replace("project.new", json!({})));
-    assert!(library::unsaved(&app.s).is_empty());
+    assert_eq!(app.window, Some(Window::Unsaved(Next::Close)));
+    for _ in 0..2 {
+        assert!(!app.s.replace("project.new", json!({})));
+        assert!(app.s.notice.take().unwrap().contains("Library"));
+    }
+    // One answer is enough.
+    frame(&mut app, &ctx, vec![]);
+    let texts = frame(&mut app, &ctx, vec![]);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.0.contains("Not saved in the Library: "))
+    );
+    click(&mut app, &ctx, at(&texts, "Discard changes"));
+    assert!(library::unsaved(&app.s).is_empty() && !close(&mut app));
+}
+/// F1 and the Preferences list a key only if something listens to it.
+#[test]
+fn every_key_that_is_shown_works_in_its_workspace() {
+    let keys = prefs::Prefs::default();
+    let shown = prefs::ids().filter_map(|(id, _)| Some((id, keys.key(id)?)));
+    let mut deaf = Vec::new();
+    for (id, key) in shown {
+        // The window system turns these into events of their own.
+        if ["edit.copy", "edit.paste", "edit.cut"].contains(&id) {
+            continue;
+        }
+        let places: &[usize] = match prefs::workspace(id) {
+            Some(0) => &[0],
+            Some(1) => &[1],
+            _ if id.starts_with("edit.d") => &[0, 1],
+            _ => &[0, 1, 2, 3, 4],
+        };
+        for place in places {
+            let mut u = super::drive::User::new(cc_model::samples::divider());
+            u.app.workspace = *place;
+            u.wait(0.05);
+            u.frame(vec![Event::Key {
+                key: key.logical_key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: key.modifiers,
+            }]);
+            if !u.ignored.is_empty() {
+                deaf.push(format!("{id} in {}", WORKSPACES[*place]));
+            }
+        }
+    }
+    assert!(deaf.is_empty(), "{deaf:?}");
+    let mut u = super::drive::User::new(cc_model::samples::divider());
+    u.press(Key::F8);
+    assert!(u.notice().contains("oard"), "{}", u.notice());
+}
+#[test]
+fn the_window_closes_while_the_search_is_open() {
+    let (mut app, ctx) = (app(), egui::Context::default());
+    frame(&mut app, &ctx, vec![]);
+    app.command("app.search");
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    let mut close = || {
+        let mut input = egui::RawInput::default();
+        let view = input.viewports.entry(input.viewport_id).or_default();
+        view.events.push(egui::ViewportEvent::Close);
+        let mut out = ctx.run_ui(input, |ui| app.draw(ui));
+        out.textures_delta.clear();
+        let sent = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        !sent.contains(&egui::ViewportCommand::CancelClose)
+    };
+    // The first request may still end the typing; the program asks again by itself.
+    assert!(close() || close());
+}
+#[test]
+fn a_letter_as_a_shortcut_does_not_run_while_typing() {
+    let mut u = super::drive::User::new(cc_model::samples::divider());
+    let g = egui::KeyboardShortcut::new(Modifiers::NONE, Key::G);
+    u.app.s.prefs.set_key("app.home", Some(g)).unwrap();
+    u.cmd(Key::F);
+    u.type_text("gg");
+    assert!(u.app.window.is_none(), "{:?}", u.app.window);
+    u.press(Key::Escape);
+    u.press(Key::Escape);
+    u.press(Key::G);
+    assert!(matches!(u.app.window, Some(Window::Start(_))));
+}
+#[test]
+fn typing_in_the_filter_sets_no_shortcut() {
+    let mut u = super::drive::User::new(cc_model::samples::divider());
+    u.app.window = Some(Window::Preferences(preferences::Page::at(3)));
+    u.wait(0.3);
+    u.click_text("Start page");
+    u.see("Press a key");
+    u.click_text("Filter commands");
+    u.type_text("wire");
+    assert!(
+        u.app.s.prefs.shortcuts.is_empty(),
+        "{:?}",
+        u.app.s.prefs.shortcuts
+    );
+    u.see("Draw wire");
 }
 fn at(texts: &[(String, Rect, Rect)], what: &str) -> Pos2 {
     let hit = texts.iter().rev().find(|(t, ..)| t == what);

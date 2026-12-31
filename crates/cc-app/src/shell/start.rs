@@ -34,7 +34,9 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str, setup: &Setup
             column.min.x = full.center().x - width / 2.0;
             column.max.x = full.center().x + width / 2.0;
             column.min.y += (full.height() * 0.07).min(96.0);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+            // Room for the hover marks of the rows, which are wider than the text.
+            let area = egui::UiBuilder::new().max_rect(column.expand2(egui::vec2(12.0, 0.0)));
+            let page = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(Tokens::GAP, 0.0);
                 let font = fonts::semibold(ui.ctx(), Tokens::TITLE);
                 ui.label(RichText::new("CircuitCraft").font(font).color(tk.text));
@@ -100,31 +102,34 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str, setup: &Setup
                 let mut rows = ui
                     .available_rect_before_wrap()
                     .expand2(egui::vec2(12.0, 0.0));
-                rows.max.y = full.bottom();
-                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rows));
-                egui::ScrollArea::vertical().show(&mut ui, |ui| {
-                    for (path, exists) in recent {
-                        if project(ui, path, *exists) {
-                            event = Some(Event::Open(path.clone()));
-                        }
+                rows.max.y = f32::INFINITY;
+                let mut list = ui.new_child(egui::UiBuilder::new().max_rect(rows));
+                for (path, exists) in recent {
+                    if project(&mut list, path, *exists) {
+                        event = Some(Event::Open(path.clone()));
                     }
-                });
+                }
+                ui.add_space(list.min_rect().height() + 20.0);
+            };
+            ui.scope_builder(area, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let margin = egui::Margin::symmetric(12, 0);
+                        Frame::NONE.inner_margin(margin).show(ui, page);
+                    });
             });
         });
     event
 }
 /// What is not installed, what that means and how to get it.
 fn missing(ui: &mut Ui, setup: &Setup) -> Option<Event> {
-    let install = if cfg!(target_os = "macos") {
-        "Install it with \"brew install ngspice\"."
-    } else if cfg!(windows) {
-        "Get it from ngspice.sourceforge.io and set NGSPICE_PATH to its program file."
-    } else {
-        "Install the package ngspice, for example with \"sudo apt install ngspice\"."
-    };
     let parts = "No part libraries were found. The built-in parts work without them; thousands more come with KiCad from \
                  kicad.org.";
-    let sim = format!("ngspice was not found, so circuits cannot be simulated. {install}");
+    let sim = format!(
+        "ngspice was not found, so circuits cannot be simulated. {}",
+        cc_spice::install()
+    );
     let lines = [(setup.libraries, parts), (setup.ngspice, &*sim)];
     let gone = |s: Option<bool>| s == Some(false);
     if !lines.iter().any(|l| gone(l.0)) {
@@ -175,9 +180,12 @@ pub fn project(ui: &mut Ui, path: &str, exists: bool) -> bool {
         .inner
         .clicked()
 }
-/// The path with "~" for the home folder.
+/// The path as people of this system write it: with "~" for the home folder, on Windows in full.
 pub fn short(path: &std::path::Path) -> String {
-    let home = std::env::home_dir().filter(|h| h.as_os_str().len() > 1);
+    if cfg!(windows) {
+        return path.display().to_string();
+    }
+    let home = crate::prefs::home().filter(|h| h.as_os_str().len() > 1);
     match home.and_then(|h| Some(path.strip_prefix(h).ok()?.display().to_string())) {
         Some(rest) if rest.is_empty() => "~".into(),
         Some(rest) => format!("~/{rest}"),

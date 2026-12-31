@@ -56,7 +56,10 @@ pub(crate) fn tip(r: Response, text: &str, key: &str) -> Response {
 }
 /// "Cmd+Shift+Z" as the menus of this system write it: "⇧⌘Z" on macOS, "Ctrl+Shift+Z" elsewhere.
 pub fn keycap(key: &str) -> String {
-    if !cfg!(target_os = "macos") {
+    keycap_on(key, cfg!(target_os = "macos"))
+}
+fn keycap_on(key: &str, mac: bool) -> String {
+    if !mac {
         return key.replace("Cmd+", "Ctrl+");
     }
     let mut parts: Vec<_> = key.split('+').collect();
@@ -150,15 +153,10 @@ mod tests {
     use super::*;
     #[test]
     fn keys_use_the_signs_of_the_system() {
-        let (search, redo) = if cfg!(target_os = "macos") {
-            ("⌘K", "⇧⌘Z")
-        } else {
-            ("Ctrl+K", "Ctrl+Shift+Z")
-        };
-        assert_eq!((keycap("Cmd+K"), keycap("W")), (search.into(), "W".into()));
-        assert_eq!(
-            (keycap("Cmd+Shift+Z"), keycap("")),
-            (redo.into(), "".into())
-        );
+        for (mac, search, redo) in [(true, "⌘K", "⇧⌘Z"), (false, "Ctrl+K", "Ctrl+Shift+Z")] {
+            let key = |k| keycap_on(k, mac);
+            assert_eq!([key("Cmd+K"), key("Cmd+Shift+Z")], [search, redo]);
+            assert_eq!([key("W"), key("")], ["W", ""]);
+        }
     }
 }

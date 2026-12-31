@@ -1,6 +1,7 @@
 //! What is kept on this computer outside the project folders, beside the preferences:
 //! `recovery/` has a copy of unsaved work of every running program, `history/` the earlier saves of each project,
 //! `logs/` a file for each crash, `open/` a lock file for each open project. Nothing of it is sent anywhere.
+use crate::library::{self, Draft};
 use cc_model::{Project, io};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -15,6 +16,8 @@ const EVERY: f64 = 120.0;
 /// Earlier saves that are kept of each project.
 const SAVES: usize = 20;
 const ABOUT: &str = "about.json";
+/// Unsaved drafts of the part editor, beside the project of a recovery copy.
+const DRAFTS: &str = "drafts.json";
 
 /// Describes a copy. It is written last, so a folder without it is not complete.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -32,7 +35,7 @@ pub struct About {
 }
 impl About {
     fn of(p: &Project, time: u64) -> Self {
-        let count = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        use cc_look::text::count;
         let symbols = p.sheets.values().flat_map(|s| s.symbols.values());
         let parts = symbols.filter(|y| !y.designator.starts_with('#')).count();
         About {
@@ -52,6 +55,23 @@ pub struct Copy {
 impl Copy {
     pub fn project(&self) -> PathBuf {
         self.dir.join("project")
+    }
+    /// The unsaved drafts of the part editor in this copy.
+    pub fn drafts(&self) -> Result<Vec<Draft>, String> {
+        match fs::read(self.dir.join(DRAFTS)) {
+            Ok(text) => serde_json::from_slice(&text).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    /// Moves drafts that could not be read out of the copy, which goes away with the next save. Returns their place.
+    pub fn save_drafts(&self) -> Result<PathBuf, String> {
+        let kept = self.dir.parent().and_then(Path::parent);
+        let to = kept.unwrap_or(&self.dir).join("unread");
+        let name = self.dir.file_name().unwrap_or_default();
+        let file = to.join(format!("drafts-{}.json", name.display()));
+        let done = fs::create_dir_all(&to).and_then(|()| fs::copy(self.dir.join(DRAFTS), &file));
+        done.map(|_| file).map_err(|e| e.to_string())
     }
     /// `None` only if there is no complete project in `dir`. A lost description is made from the project.
     fn find(dir: PathBuf) -> Option<Self> {
@@ -80,19 +100,39 @@ impl Copy {
         Some(Copy { dir, about })
     }
     fn write(dir: &Path, p: &Project, path: Option<PathBuf>, log: Option<PathBuf>) -> Fallible {
+        Self::write_with(dir, p, &[], path, log)
+    }
+    fn write_with(
+        dir: &Path,
+        p: &Project,
+        drafts: &[Draft],
+        path: Option<PathBuf>,
+        log: Option<PathBuf>,
+    ) -> Fallible {
         io::save(p, &dir.join("project"))?;
-        let about = About {
+        let mut about = About {
             path,
             log,
             ..About::of(p, now())
         };
-        let text = serde_json::to_vec_pretty(&about).map_err(|e| e.to_string())?;
-        let (tmp, file) = (dir.join("about.tmp"), dir.join(ABOUT));
-        let done = File::create(&tmp)
-            .and_then(|mut f| f.write_all(&text).and_then(|()| f.sync_all()))
-            .and_then(|()| fs::rename(&tmp, &file));
-        done.map_err(|e| format!("{}: {e}", file.display()))
+        if drafts.is_empty() {
+            let _ = fs::remove_file(dir.join(DRAFTS));
+        } else {
+            let names: Vec<_> = drafts.iter().map(|d| d.part.name.as_str()).collect();
+            about.detail += &format!(", with unsaved work on {}", names.join(", "));
+            put(&dir.join(DRAFTS), drafts)?;
+        }
+        put(&dir.join(ABOUT), &about)
     }
+}
+/// Writes the file whole or not at all.
+fn put<T: Serialize + ?Sized>(file: &Path, what: &T) -> Fallible {
+    let text = serde_json::to_vec_pretty(what).map_err(|e| e.to_string())?;
+    let tmp = file.with_extension("tmp");
+    let done = File::create(&tmp)
+        .and_then(|mut f| f.write_all(&text).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, file));
+    done.map_err(|e| format!("{}: {e}", file.display()))
 }
 type Fallible = Result<(), String>;
 
@@ -101,9 +141,12 @@ struct Unsaved {
     logs: PathBuf,
     /// The folder of this program in `recovery/`.
     dir: PathBuf,
-    /// The project and its folder, if it has unsaved changes.
-    work: Option<(Arc<Project>, Option<PathBuf>)>,
+    work: Option<Work>,
 }
+/// The project, its folder and the drafts of the part editor, if there are unsaved changes.
+type Work = (Arc<Project>, Option<PathBuf>, Arc<Vec<Draft>>);
+/// The revision of the project, and how often the drafts have changed.
+type Stamp = (u64, u64);
 static UNSAVED: Mutex<Option<Unsaved>> = Mutex::new(None);
 
 /// Saves the unsaved work and writes a log before the program ends because of a fault in it.
@@ -123,8 +166,9 @@ pub fn catch_crashes() {
             );
             let log = u.logs.join(format!("crash-{}.txt", now()));
             let written = fs::create_dir_all(&u.logs).and_then(|()| fs::write(&log, text));
-            if let Some((p, path)) = &u.work {
-                let done = Copy::write(&u.dir, p, path.clone(), written.is_ok().then_some(log));
+            if let Some((p, path, drafts)) = &u.work {
+                let log = written.is_ok().then_some(log);
+                let done = Copy::write_with(&u.dir, p, drafts, path.clone(), log);
                 if let Err(e) = done {
                     eprintln!("The unsaved work was not kept: {e}");
                 }
@@ -133,16 +177,20 @@ pub fn catch_crashes() {
     }));
 }
 
+/// Differs from every state, so the next one is copied.
+const NEVER: Stamp = (u64::MAX, u64::MAX);
 /// Without a folder nothing is kept.
 #[derive(Default)]
 pub struct Keep {
     dir: Option<PathBuf>,
     /// The place of this program in `recovery/`; the lock says that the program is running.
     own: Option<(PathBuf, File)>,
-    /// What the panic hook knows: revision, folder and whether there are unsaved changes.
-    seen: Option<(u64, Option<PathBuf>, bool)>,
-    /// The revision that `recovery/` has.
-    copied: Option<u64>,
+    /// What the panic hook knows: state, folder and whether there are unsaved changes.
+    seen: Option<(Stamp, Option<PathBuf>, bool)>,
+    /// The state that `recovery/` has.
+    copied: Option<Stamp>,
+    /// The unsaved drafts of the part editor as last seen, and how often they changed.
+    drafts: (Arc<Vec<Draft>>, u64),
     /// When the next copy is due.
     due: Option<f64>,
     /// The last copy for `recovery/` was not written.
@@ -176,7 +224,7 @@ impl Keep {
     pub fn logs(&self) -> Option<PathBuf> {
         Some(self.dir.as_ref()?.join("logs"))
     }
-    fn tell(&self, work: Option<(Arc<Project>, Option<PathBuf>)>) {
+    fn tell(&self, work: Option<Work>) {
         if let (Some(logs), Some((dir, _)), Ok(mut u)) = (self.logs(), &self.own, UNSAVED.lock()) {
             let dir = dir.clone();
             *u = Some(Unsaved { logs, dir, work });
@@ -220,7 +268,7 @@ impl Keep {
             let _ = fs::remove_dir_all(old);
         }
         // Not a revision, so the next change is copied and a save removes the copy.
-        (self.seen, self.copied) = (None, Some(u64::MAX));
+        (self.seen, self.copied) = (None, Some(NEVER));
         self.tell(None);
     }
     /// Called every frame. Returns what went wrong and when to look again.
@@ -234,11 +282,13 @@ impl Keep {
             return (None, None);
         }
         self.collect(false);
-        let state = (s.session.revision(), s.path.clone(), s.dirty());
+        let stamp = self.stamp(s);
+        let state = (stamp, s.path.clone(), self.unsaved(s));
         if self.seen.as_ref() != Some(&state) {
-            let work = state
-                .2
-                .then(|| (s.session.project().clone(), s.path.clone()));
+            let work = state.2.then(|| {
+                let (p, path) = (s.session.project().clone(), s.path.clone());
+                (p, path, self.drafts.0.clone())
+            });
             self.tell(work);
             self.seen = Some(state.clone());
         }
@@ -254,7 +304,7 @@ impl Keep {
             self.due = None;
         } else if now >= *self.due.get_or_insert(now + EVERY) {
             if std::mem::take(&mut self.failed) {
-                self.copied = Some(u64::MAX);
+                self.copied = Some(NEVER);
             }
             self.copy_now(s);
         }
@@ -265,22 +315,33 @@ impl Keep {
         }
         (self.problem.take().map(missed), wait)
     }
+    fn stamp(&mut self, s: &crate::state::AppState) -> Stamp {
+        if !library::same_drafts(s, &self.drafts.0) {
+            self.drafts = (Arc::new(library::drafts(s)), self.drafts.1 + 1);
+        }
+        (s.session.revision(), self.drafts.1)
+    }
+    /// Is there anything to lose? After `stamp`.
+    fn unsaved(&self, s: &crate::state::AppState) -> bool {
+        s.dirty() || !self.drafts.0.is_empty()
+    }
     /// Copies unsaved work to `recovery/` in the background, also before something that may go wrong.
     pub fn copy_now(&mut self, s: &crate::state::AppState) {
-        let revision = s.session.revision();
+        let stamp = self.stamp(s);
         // An older copy that is still being written must not end after this one.
         let writing = self.jobs.iter().any(|j| j.0);
-        if self.dir.is_none() || !s.dirty() || self.copied == Some(revision) || writing {
+        if self.dir.is_none() || !self.unsaved(s) || self.copied == Some(stamp) || writing {
             return;
         }
         if self.own.is_none() {
             self.settle_in();
             self.seen = None;
         }
-        (self.copied, self.due, self.failed) = (Some(revision), None, false);
+        (self.copied, self.due, self.failed) = (Some(stamp), None, false);
         if let Some((dir, _)) = &self.own {
             let (dir, p, path) = (dir.clone(), s.session.project().clone(), s.path.clone());
-            let job = std::thread::spawn(move || Copy::write(&dir, &p, path, None));
+            let drafts = self.drafts.0.clone();
+            let job = std::thread::spawn(move || Copy::write_with(&dir, &p, &drafts, path, None));
             self.jobs.push((true, job));
         } else {
             self.failed = true;
@@ -291,7 +352,7 @@ impl Keep {
     pub fn copy_last(&mut self, s: &crate::state::AppState) -> Fallible {
         self.wait();
         if self.failed {
-            self.copied = Some(u64::MAX);
+            self.copied = Some(NEVER);
         }
         self.problem = None;
         self.copy_now(s);
@@ -315,7 +376,9 @@ impl Keep {
         self.wait();
         (self.copied, self.failed) = (None, false);
         if let Some((dir, _)) = &self.own {
-            let _ = fs::remove_file(dir.join(ABOUT));
+            for file in [ABOUT, DRAFTS] {
+                let _ = fs::remove_file(dir.join(file));
+            }
             let _ = fs::remove_dir_all(dir.join("project"));
         }
     }
@@ -389,6 +452,7 @@ pub fn real(path: &Path) -> PathBuf {
 pub struct Claim {
     place: Option<PathBuf>,
     /// None if no lock file can be made: the project can still be used.
+    #[cfg_attr(not(unix), expect(dead_code, reason = "it is held, not read"))]
     lock: Option<Arc<File>>,
 }
 impl Claim {
@@ -433,7 +497,15 @@ impl Claims {
             .as_deref()
             .and_then(Path::parent)
             .map(fs::create_dir_all);
-        let lock = place.as_ref().and_then(|p| File::create(p).ok());
+        // Without emptying it: Windows refuses that for a locked file.
+        let open = |p: &PathBuf| {
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
+        };
+        let lock = place.as_ref().and_then(|p| open(p).ok());
         // A program that is just being started holds our locks too until it runs, so one that was let go may look taken.
         let taken = |f: &File| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock));
         let mut tries = 20;

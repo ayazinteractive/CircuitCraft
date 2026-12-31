@@ -1,7 +1,7 @@
 //! What the pointer does with each tool.
 use super::edge::arc_on;
 use super::geometry::*;
-use super::slide::{slide_track, slide_via};
+use super::slide::{slide_pair, slide_via};
 use super::{Drag, Event, State};
 use crate::net_label;
 use cc_geom::dist;
@@ -272,7 +272,7 @@ fn pick(
             let by = s.snap(*anchor + c - *from) - *anchor;
             s.slide = match item {
                 _ if by == Pt::default() => None,
-                Item::Track(id) => slide_track(b, *id, *from, by),
+                Item::Track(id) => slide_pair(b, *id, *from, by, &s.pairs),
                 Item::Via(id) => slide_via(b, *id, by),
                 _ => None,
             };

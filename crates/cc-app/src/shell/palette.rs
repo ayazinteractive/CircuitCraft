@@ -84,7 +84,7 @@ impl Palette {
                 "app.save_as" => "save",
                 "app.save_copy" => "save",
                 "app.revert" | "app.earlier" => "undo",
-                "app.messages" | "app.about" => "info",
+                "app.messages" | "app.about" | "app.news" | "app.tour" => "info",
                 "app.shortcuts" => "keyboard",
                 "app.theme" | "app.theme_system" => "theme",
                 _ => "settings",
@@ -104,7 +104,8 @@ impl Palette {
         self.add(Target::Command(id.into()), item);
     }
     fn project(&mut self, s: &AppState) {
-        let p = s.session.project();
+        // With every channel as a sheet of its own: "U1_CH3" is found too.
+        let p = &*s.session.project().expanded();
         let name = |id: &SheetId| p.sheets.get(id).map_or("", |x| &x.name).to_owned();
         let mut place = |kind, icon: &str, title: String, detail: String, place| {
             let item = Command {
@@ -147,7 +148,7 @@ impl Palette {
                 at: wire.and_then(|(a, b)| point((a, b))),
                 item: Some(Item::Net(net.name.clone())),
             };
-            let detail = format!("Net, {} pins", net.pins.len());
+            let detail = format!("Net, {}", cc_look::text::count(net.pins.len(), "pin"));
             place(
                 Kind::Net,
                 "net",
@@ -165,7 +166,7 @@ pub fn reveal(s: &mut AppState, place: &Place, here: usize) -> usize {
     if let (1, Some(item), Some(board)) = (here, &place.item, &p.board) {
         let found = match item {
             Item::Symbol(_, id) => {
-                let id = p.footprint_of(*id);
+                let id = p.expanded().footprint_of(*id);
                 id.and_then(|id| Some((Item::Footprint(id), board.footprints.get(&id)?.at)))
             }
             _ => None,
@@ -177,9 +178,13 @@ pub fn reveal(s: &mut AppState, place: &Place, here: usize) -> usize {
             return 1;
         }
     }
-    s.schematic.sheet = place.sheet;
-    s.schematic.draft.clear();
-    s.schematic.selected = place.item.iter().cloned().collect();
+    crate::schematic::go_to(s, place.sheet);
+    // A part is selected as it is drawn; the channel on view says which one it is.
+    let drawn = |i: &Item| match i {
+        Item::Symbol(_, id) => p.drawn(*id).map(|(u, k)| Item::Symbol(u.drawing, k)),
+        i => Some(i.clone()),
+    };
+    s.schematic.selected = place.item.iter().filter_map(drawn).collect();
     s.schematic.fitted = place.at.is_some();
     if let Some(at) = place.at {
         s.schematic.show_at(at);

@@ -387,6 +387,14 @@ fn tool_pictures() {
             "rule.set",
             json!({"name": "Fine pitch", "scope": ring, "limits": {"clearance": 150_000}}),
         );
+        let q = json!({"at": Pt::mm(20.0, 10.0), "net": "in", "finish": {"front": "open", "hole": "capped"}});
+        let id = s.run("route.via", q).unwrap()["id"].clone();
+        s.board.selected = vec![Item::Via(serde_json::from_value(id).unwrap())];
+        shoot("via", size, light, &mut s, None, 1);
+        s.board.selected.clear();
+        shoot("board", size, light, &mut s, None, 1);
+        rules::open_classes();
+        shoot("classes", size, light, &mut s, None, 2);
         for (name, w) in [
             ("rules", Window::Rules),
             ("stackup", Window::Stackup),

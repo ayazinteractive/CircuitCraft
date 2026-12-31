@@ -403,8 +403,7 @@ fn finish_track(s: &mut AppState, layer: LayerId, net: Option<NetName>, path: Ve
         s.notice = Some("The new track replaced the old one".into());
     }
 }
-/// Puts a dragged track or via in its new place, together with what follows it.
-fn slide(s: &mut AppState, q: Slide) {
+fn slide_commands(s: &AppState, q: &Slide) -> Vec<(String, Value)> {
     let mut cmds = Vec::new();
     if !q.remove.is_empty() {
         let items: Vec<_> = q.remove.iter().copied().map(Item::Track).collect();
@@ -415,6 +414,63 @@ fn slide(s: &mut AppState, q: Slide) {
         cmds.push(("edit.move".into(), p));
     }
     cmds.extend(q.pieces.iter().map(|x| piece_command(s, x, true)));
+    cmds
+}
+/// Why the via cannot go there.
+fn blocked(s: &AppState, q: &Slide) -> Option<String> {
+    let mut trial = s.session.clone();
+    if let Err(e) = trial.batch(&slide_commands(s, q)) {
+        return Some(e.message);
+    }
+    let (old, new) = (s.session.project(), trial.project());
+    if let Some(net) = old
+        .board
+        .as_ref()
+        .zip(new.board.as_ref())
+        .and_then(|(a, b)| Slide::cut(a, b))
+    {
+        return Some(format!(
+            "it would cut a connection of net {}",
+            net_label(&net)
+        ));
+    }
+    cc_engine::added_fault(old, new).map(|f| f.message)
+}
+/// The drag of a via, or as far on its way as there is room, and what stopped it.
+fn with_room(s: &AppState, q: Slide) -> (Option<Slide>, Option<String>) {
+    let Some((id, by)) = q.via else {
+        return (Some(q), None);
+    };
+    let Some(why) = blocked(s, &q) else {
+        return (Some(q), None);
+    };
+    let p = s.session.project();
+    let part = |k: f64| {
+        // Places in whole hundredths of a millimetre.
+        let on = |v: Nm| (v.0 as f64 * k / 1e4).round() as i64 * 10_000;
+        let by = Pt::new(on(by.x), on(by.y));
+        let q = p.board.as_ref().filter(|_| by != Pt::default());
+        q.and_then(|b| board::slide_via(b, id, by))
+    };
+    let (mut ok, mut bad, mut best) = (0.0, 1.0, None);
+    for _ in 0..8 {
+        let k = (ok + bad) / 2.0;
+        match part(k).filter(|q| blocked(s, q).is_none()) {
+            Some(q) => (ok, best) = (k, Some(q)),
+            None => bad = k,
+        }
+    }
+    (best, Some(why))
+}
+/// Puts a dragged track or via in its new place, together with what follows it. A via stops where it would break a
+/// design rule.
+pub(super) fn slide(s: &mut AppState, q: Slide) {
+    let (q, why) = with_room(s, q);
+    let Some(q) = q else {
+        s.notice = why.map(|w| format!("Not moved: {w}"));
+        return;
+    };
+    let cmds = slide_commands(s, &q);
     let v = match batch_uncut(s, &cmds) {
         Some(Ok(v)) => v,
         Some(Err(net)) => {
@@ -426,6 +482,11 @@ fn slide(s: &mut AppState, q: Slide) {
         }
         None => return,
     };
+    if let Some(w) = why {
+        s.notice = Some(format!(
+            "The via stopped where there is room. Further on: {w}"
+        ));
+    }
     let new: Vec<_> = v.iter().flat_map(made).collect();
     let b = s.session.project().board.as_ref();
     if let Some((b, (x, y))) = b.zip(q.main) {
@@ -577,7 +638,10 @@ fn stitch(s: &mut AppState, area: Option<Vec<Pt>>) {
     ];
     if let Some(v) = s.batch(&cmds) {
         let n = v.first().map_or(0, |v| v["vias"].as_u64().unwrap_or(0));
-        s.notice = Some(format!("{n} vias placed"));
+        s.notice = Some(format!(
+            "{} placed",
+            cc_look::text::count(n as usize, "via")
+        ));
     }
 }
 fn zone_net(s: &AppState) -> NetName {

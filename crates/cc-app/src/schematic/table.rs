@@ -65,6 +65,8 @@ struct View {
     /// Equal parts share a row, as in the BOM.
     group: bool,
     hidden: BTreeSet<String>,
+    /// Edits stay in the channel of their row.
+    only: bool,
     /// Title and "downwards".
     sort: Option<(String, bool)>,
 }
@@ -527,6 +529,35 @@ impl Table {
                     .or_default()
                     .insert("dnp".into(), dnp.into());
             }
+            if self.view.only && project.has_channels() {
+                // "R1_CH2" is on a sheet with several uses, "R1" is not.
+                let many: BTreeSet<SheetId> = (project.uses().iter())
+                    .filter(|u| !u.suffix.is_empty())
+                    .map(|u| u.id)
+                    .collect();
+                let own = |y: &SymbolId| {
+                    let mut all = p.sheets.iter();
+                    all.any(|(k, s)| many.contains(k) && s.symbols.contains_key(y))
+                };
+                let mine: Vec<SymbolId> = fields.keys().copied().filter(own).collect();
+                if footprints.values().flatten().any(own)
+                    || mine.iter().any(|y| fields[y].contains_key("designator"))
+                {
+                    s.notice = Some("Designators and footprints are the same in every channel. Let edits change every channel for that.".into());
+                    return false;
+                }
+                let mut same: BTreeMap<_, Vec<SymbolId>> = BTreeMap::new();
+                for y in mine {
+                    same.entry(fields.remove(&y).unwrap_or_default())
+                        .or_default()
+                        .push(y);
+                }
+                for (mut fields, symbols) in same {
+                    let fitted = fields.remove("dnp").map(|x| x.is_empty());
+                    let q = json!({"symbols": symbols, "fields": fields, "fitted": fitted});
+                    cmds.push(("channel.assign".into(), q));
+                }
+            }
             // The base design has one drawing for all channels.
             let mut drawn: BTreeMap<SymbolId, BTreeMap<String, String>> = BTreeMap::new();
             for (y, mut f) in fields {
@@ -661,14 +692,17 @@ pub(super) fn show(ui: &mut Ui, s: &mut AppState) {
         ui.ctx().request_repaint();
     }
 }
-/// Title, filter, choice of rows and columns, variants.
+/// Title, filter, choice of rows and columns, variants. Without room for one line the variants get a second one.
 fn bar(ui: &mut Ui, t: &mut Table, s: &mut AppState) {
     let tk = Tokens::get(ui.ctx());
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), Tokens::HEADER), Sense::hover());
+    let narrow = ui.available_width() < 900.0;
+    let height = Tokens::HEADER * if narrow { 2.0 } else { 1.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     ui.painter()
         .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, tk.border));
-    let inner = rect.shrink2(vec2(Tokens::PAD, 6.0));
+    let (first, last) = rect.split_top_bottom_at_y(rect.top() + Tokens::HEADER);
+    let second = narrow.then_some(last.shrink2(vec2(Tokens::PAD, 6.0)));
+    let inner = first.shrink2(vec2(Tokens::PAD, 6.0));
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     let mut left = ui.new_child(UiBuilder::new().max_rect(inner).layout(layout));
     let ui = &mut left;
@@ -715,8 +749,16 @@ fn bar(ui: &mut Ui, t: &mut Table, s: &mut AppState) {
         if forms::icon_push(ui, "close", "Close the table (Esc)") {
             set_tool(s, "select");
         }
-        variants(ui, s);
+        if !narrow {
+            variants(ui, s);
+        }
     });
+    if let Some(at) = second {
+        ui.scope_builder(UiBuilder::new().max_rect(at).layout(layout), |ui| {
+            ui.spacing_mut().item_spacing.x = Tokens::GAP;
+            variants(ui, s);
+        });
+    }
 }
 fn sized(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     let layout = egui::Layout::left_to_right(egui::Align::Center);
@@ -753,8 +795,24 @@ fn variants(ui: &mut Ui, s: &mut AppState) {
     });
 }
 /// Which design the edits change, and what is missing.
-fn notes(ui: &mut Ui, t: &Table, s: &mut AppState) {
+fn notes(ui: &mut Ui, t: &mut Table, s: &mut AppState) {
     let p = s.session.project().clone();
+    if p.has_channels() && active(&p).is_none() {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(Tokens::PAD);
+            sized(ui, 420.0, |ui| {
+                let mut now = usize::from(t.view.only);
+                let ways = ["Every channel", "The channel of the row"];
+                forms::segmented_row(ui, "Edits change", &ways, &mut now);
+                t.view.only = now == 1;
+            });
+        });
+        if t.view.only || !p.channels.is_empty() {
+            let text = "A dot marks what one channel has of its own. The value of the drawing takes that back.";
+            dock::note(ui, Tone::Plain, text);
+        }
+    }
     if let Some((id, v)) = active(&p) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -811,8 +869,9 @@ fn footer(ui: &mut Ui, t: &Table, area: Rect) {
     let (rows, columns) = t.selection();
     let parts: usize = t.down.iter().map(|r| t.rows[*r].parts).sum();
     let left = format!(
-        "{} rows, {parts} parts. Selected: {} × {}",
-        t.down.len(),
+        "{}, {}. Selected: {} × {}",
+        cc_look::text::count(t.down.len(), "row"),
+        cc_look::text::count(parts, "part"),
         rows.len(),
         columns.len()
     );
@@ -955,7 +1014,12 @@ fn cells(ui: &mut Ui, t: &mut Table, s: &mut AppState, grid: Id) {
         )
     };
     let project = s.session.project().clone();
-    let variant = active(&project).map(|v| v.1);
+    // Without a variant the dots show what single channels have of their own.
+    let own = Variant {
+        fields: project.channels.clone(),
+        ..Default::default()
+    };
+    let variant = active(&project).map(|v| v.1).or(Some(&own));
     let area = ScrollArea::both()
         .id_salt("parts")
         .auto_shrink([false, false]);

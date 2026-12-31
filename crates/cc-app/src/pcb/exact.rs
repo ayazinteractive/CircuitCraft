@@ -187,7 +187,10 @@ fn place(s: &mut AppState, q: &Value) {
     let Some(v) = s.run("pour.thermal", q.clone()) else {
         return;
     };
-    let mut text = format!("{} thermal vias placed", v["vias"]);
+    let mut text = format!(
+        "{} placed",
+        cc_look::text::count(v["vias"].as_u64().unwrap_or(0) as usize, "thermal via")
+    );
     if let Some(n) = v["left_out"].as_u64() {
         text += &format!(", {n} left out: other copper is in the way");
     }

@@ -144,8 +144,7 @@ fn a_part_draft_is_not_lost_by_a_project_switch() {
     u.app.command("project.new");
     u.wait(0.1);
     assert_eq!(library::unsaved(&u.app.s).len(), 1, "{:?}", u.notice());
-    // Asked again at once, the user means it.
-    u.app.command("project.new");
+    u.click_text("Discard changes");
     u.wait(0.1);
     assert!(library::unsaved(&u.app.s).is_empty());
 }

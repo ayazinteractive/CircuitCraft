@@ -194,7 +194,7 @@ fn installed(e: &cc_library::Entry) -> Row {
         source: Source::Installed,
     }
 }
-/// Project and built-in parts first, then the installed ones, best match first. Without a query the
+/// The best name first, then project, built-in and installed parts in the order of the search. Without a query the
 /// recently used parts come before everything else.
 pub(super) fn rows(
     q: &Request,
@@ -253,6 +253,20 @@ pub(super) fn rows(
         // Stable: everything that was not used keeps its order.
         let rank = |r: &Row| recent.iter().position(|x| *x == r.id).unwrap_or(usize::MAX);
         out.sort_by_cached_key(rank);
+    }
+    if !words.is_empty() {
+        // Enter takes the first one: the part of this name, one that starts so, then what the project has. Stable, so
+        // the rest keeps the order of the search.
+        let query = words.join(" ");
+        out.sort_by_cached_key(|r| {
+            let name = r.name.to_lowercase();
+            match r.source {
+                _ if name == query => 0,
+                _ if name.starts_with(&query) => 1,
+                Source::Project(_) => 2,
+                _ => 3,
+            }
+        });
     }
     out
 }

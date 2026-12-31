@@ -344,7 +344,10 @@ fn checks(ui: &mut Ui, s: &mut AppState) {
         dock::note(ui, Tone::Good, "The board follows the design rules.");
         let open = s.board.rats.as_ref().map_or(0, |r| r.len());
         if open > 0 {
-            let text = format!("{open} connections are not routed yet; see Nets.");
+            let text = format!(
+                "Not routed yet: {}; see Nets.",
+                cc_look::text::count(open, "connection")
+            );
             dock::note(ui, Tone::Warning, &text);
         }
         return;

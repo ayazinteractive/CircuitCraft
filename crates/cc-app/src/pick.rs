@@ -8,6 +8,8 @@ pub enum Pick {
     /// The new folder of a project.
     SaveAs,
     Folder,
+    /// A new file with this name.
+    NewFile(&'static str),
     /// A file of this kind with one of these extensions.
     File(&'static str, &'static [&'static str]),
 }
@@ -28,6 +30,7 @@ pub fn native(pick: Pick, start: &Path) -> Option<PathBuf> {
             .set_title("Save project")
             .set_file_name("Project")
             .save_file(),
+        Pick::NewFile(name) => dialog.set_file_name(name).save_file(),
         Pick::Folder => dialog.pick_folder(),
         Pick::File(kind, extensions) => dialog.add_filter(kind, extensions).pick_file(),
     }

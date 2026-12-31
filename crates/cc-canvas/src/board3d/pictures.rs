@@ -124,13 +124,15 @@ fn draw(
     let [ours, all] = turning[turning.len() / 2];
     println!(
         "{} {size:?}: {} + {real} + {board} triangles; first {first:.0} ms, models after {loaded:.0} ms; \
-         resting {:.1} ms; turning {all:.1} ms ({ours:.1} on the CPU), slowest {:.1}; {:?}; {} collisions",
+         resting {:.1} ms; turning {all:.1} ms ({ours:.1} on the CPU), slowest {:.1}; {:?}; {} collisions, over {:?}, in the board {:?}",
         if card.is_some() { "GPU" } else { "CPU" },
         shown.simple.len(),
         resting[2],
         turning[turning.len() - 1][1],
         s.notes,
         s.report.touching.len(),
+        s.report.over,
+        s.report.sunk,
     );
     if let Some(c) = card {
         assert!(s.cache.refused.is_none(), "the card refused the picture");
@@ -228,6 +230,65 @@ fn views(name: &str, p: &Arc<Project>) {
         s.look(0.5, 0.95);
         (s.fit, s.zoom) = (false, 8.0);
     });
+}
+/// Every finish of a via, one that ends inside, a cut-out under a part, and one that is not fitted.
+#[test]
+#[ignore = "writes pictures to look at"]
+fn vias() {
+    let part = |x, y| (PARTS[1], x, y, 0, false);
+    let mut p = board(24.0, 16.0, &[part(6.0, 11.0), part(17.0, 11.0)]);
+    let b = p.board.as_mut().unwrap();
+    b.footprints.get_mut(&FootprintId(1)).unwrap().symbol = None;
+    b.footprints.get_mut(&FootprintId(1)).unwrap().not_fitted = true;
+    let kind = DrawingKind::Circle {
+        c: Pt::mm(8.5, 11.0),
+        r: Nm::mm(1.0),
+    };
+    let width = Nm(0);
+    let layer = EDGE;
+    b.drawings = [(ShapeId(1), Drawing { layer, width, kind })].into();
+    b.tracks.clear();
+    b.vias.clear();
+    let holes = [Hole::Empty, Hole::Plugged, Hole::Filled, Hole::Capped];
+    for (row, front) in [Cover::Covered, Cover::Open].into_iter().enumerate() {
+        for (i, hole) in holes.into_iter().chain([Hole::Empty; 2]).enumerate() {
+            let via = Via {
+                net: None,
+                at: Pt::mm(3.0 + 3.6 * i as f64, 2.5 + 3.0 * row as f64),
+                size: Nm::mm(1.8),
+                drill: Nm::mm(1.0),
+                from: if i == 5 { LayerId(1) } else { F_CU },
+                to: if i >= 4 {
+                    LayerId(2 - (i == 4) as u16)
+                } else {
+                    B_CU
+                },
+                locked: false,
+                finish: ViaFinish {
+                    front: Some(front),
+                    back: None,
+                    hole: Some(hole),
+                },
+            };
+            b.vias.insert(ViaId((row * 6 + i) as u128), via);
+        }
+    }
+    let layer = |id, kind, um: i64| Layer {
+        id: LayerId(id),
+        name: String::new(),
+        kind,
+        thickness: Nm(um * 1000),
+        epsilon_r: None,
+    };
+    b.layers
+        .retain(|l| ![LayerKind::Copper, LayerKind::Dielectric].contains(&l.kind));
+    for (i, id) in [0, 1, 2, 31].into_iter().enumerate() {
+        b.layers.push(layer(id, LayerKind::Copper, 35));
+        if i < 3 {
+            b.layers.push(layer(50 + id, LayerKind::Dielectric, 480));
+        }
+    }
+    views("vias", &Arc::new(p));
 }
 #[test]
 #[ignore = "measures"]

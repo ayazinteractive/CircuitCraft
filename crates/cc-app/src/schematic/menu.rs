@@ -43,6 +43,10 @@ fn align(ui: &mut Ui, s: &mut AppState) {
             action(s, &format!("align:{how}"));
         }
     }
+    ui.separator();
+    if entry(ui, "Tidy up", None, n > 0) {
+        action(s, "tidy");
+    }
 }
 fn power(ui: &mut Ui, s: &mut AppState) {
     for name in ["GND", "VCC"] {
@@ -173,6 +177,19 @@ fn body(ui: &mut Ui, s: &mut AppState, d: &Derived) {
             )
         {
             s.schematic.selected = with_wires(d, vec![Item::Net(net.name.clone())]);
+        }
+    }
+    if let [Item::Wire(..)] = items[..]
+        && entry(ui, "Straighten", None, true)
+    {
+        action(s, "tidy");
+    }
+    if let [Item::Sheet(_, child)] = items[..] {
+        let own = |u: &&Use| u.id == child && u.number == 0 && !u.suffix.is_empty();
+        if let Some(u) = d.uses.iter().find(own)
+            && entry(ui, "Give it a drawing of its own", None, true)
+        {
+            super::props::separate(s, &u.name);
         }
     }
     if items.len() > 1 {

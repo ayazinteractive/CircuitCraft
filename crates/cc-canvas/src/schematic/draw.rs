@@ -78,6 +78,8 @@ pub(super) fn triangles(ring: &[Pt]) -> Vec<[usize; 3]> {
 #[derive(Default)]
 pub(super) struct Marks {
     pub selected: BTreeSet<Item>,
+    /// Parts that have fields of their own in this channel
+    pub differs: BTreeSet<SymbolId>,
     pub hover: Option<Item>,
     /// Items that are being dragged, and how far
     pub moving: BTreeSet<Item>,
@@ -151,7 +153,7 @@ impl Pen<'_> {
         self.painter
             .add(shape.with_angle_and_anchor(turn, Align2::CENTER_CENTER));
     }
-    fn label(&self, l: &Label, by: Pt, color: Color32) {
+    fn label(&self, l: &Label, by: Pt, color: Color32, own: bool) {
         let size = self.px(l.size).min(LABEL * l.size as f32 / GRID as f32);
         if size < READABLE {
             return;
@@ -170,12 +172,21 @@ impl Pen<'_> {
             if i > 0 {
                 color = self.tok.text_dim;
             }
+            if own && (i > 0 || !l.text.contains('\n')) {
+                color = self.tok.accent;
+            }
             job.append(line, 0.0, egui::TextFormat::simple(font.clone(), color));
         }
         job.halign = l.anchor.x();
         let galley = self.painter.layout_job(job);
         // `halign` already places the galley left or right of its origin.
-        let top = l.anchor.anchor_size(at, galley.size()).top();
+        let area = l.anchor.anchor_size(at, galley.size());
+        let top = area.top();
+        if own {
+            // The same dot as in the parts table.
+            let q = area.right_center() + vec2(6.0, 0.0);
+            self.painter.circle_filled(q, 2.5, self.tok.accent);
+        }
         self.painter.galley(pos2(at.x, top), galley, color);
     }
     fn drawing(&self, d: &Drawing, to: impl Fn(Pt) -> Pt, stroke: Stroke, fill: Color32) {
@@ -334,7 +345,7 @@ impl Pen<'_> {
             if let Some(stroke) = marked(&item) {
                 self.outline(sheet, None, &item, stroke);
             }
-            let bus = |n: &str| cc_net::bus_members(n).is_some();
+            let bus = |n: &str| cc_net::bus_members(&p.harnesses, n).is_some();
             let bus = w.net_name.as_deref().is_some_and(bus);
             let wide = Stroke::new(2.5 * wire.width, wire.color);
             self.path(&w.path, if bus { wide } else { wire });
@@ -409,7 +420,9 @@ impl Pen<'_> {
                 Ink::Net => eda.net_label,
                 Ink::Pin => eda.pin,
             };
-            self.label(l, if moves { m.by } else { Pt::default() }, color);
+            let own = l.ink == Ink::Text
+                && matches!(&l.owner, Item::Symbol(_, k) if m.differs.contains(k));
+            self.label(l, if moves { m.by } else { Pt::default() }, color, own);
         }
     }
     /// A thin cross over the body of a part that is not fitted.

@@ -2,10 +2,12 @@
 mod canvas;
 mod draft;
 mod own;
+mod paste;
 mod props;
 mod spice;
 mod table;
 mod view;
+pub use own::{Step, Thing, again, offer};
 pub use view::show;
 
 use crate::parts_panel::{self, Chooser, Latest, PartsPanel};
@@ -14,7 +16,8 @@ use cc_canvas::{board, schematic};
 use cc_library::wizard;
 use cc_model::*;
 use cc_ui::shell::{Button, Section, Tab};
-use draft::{Array, Draft, Order, Sel};
+pub use draft::Draft;
+use draft::{Array, Order, Sel};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -99,14 +102,23 @@ pub struct Library {
     /// The table cell that gets the keyboard next: row and column.
     cell: Option<(usize, usize)>,
     pick: Option<Pick>,
+    /// The clipboard was asked for a table of pins, which counts until this time.
+    pasting: f64,
     /// A ribbon click waits here until the form has committed the text field that loses focus.
     queued: Option<String>,
     own: own::Form,
+    /// The name typed for a new field of the part.
+    new_field: String,
     symbol: schematic::State,
     footprint: board::State,
     body: parts_panel::Body,
 }
 impl Library {
+    /// Chooses one of the user's libraries as the list in the form does.
+    #[cfg(test)]
+    pub fn choose_library(&mut self, name: &str) -> bool {
+        self.own.choose(name)
+    }
     /// Follows the project: drafts without changes are read again, and one is always open.
     fn sync(&mut self, p: &Project) {
         self.drafts.retain_mut(|d| {
@@ -246,9 +258,8 @@ fn save(s: &mut AppState) {
         return;
     };
     if d.builtin && !d.dirty() {
-        s.notice = Some(
-            "Library parts are read-only. Change the part or add it to the project first.".into(),
-        );
+        s.warn("Library parts are read-only. Change the part or add it to the project first.");
+        s.action = Some(("Add to project", "part.add"));
         return;
     }
     if d.id.is_some() && !d.dirty() {
@@ -258,7 +269,10 @@ fn save(s: &mut AppState) {
     let mut problems = s.library.problems(&p);
     if problems.iter().any(|f| f.severity == Severity::Error) {
         problems.retain(|f| f.severity == Severity::Error);
-        s.notice = Some(format!("The part was not saved:\n{}", list(&problems)));
+        s.warn(format!("The part was not saved:\n{}", list(&problems)));
+        if !s.library.findings {
+            s.action = Some(("Show the checks", "part.checks"));
+        }
         return;
     }
     let (params, old, name) = (save_params(d, &p), d.id, d.part.name.clone());
@@ -271,24 +285,28 @@ fn save(s: &mut AppState) {
         .or(old);
     let now = s.session.project().clone();
     let Some((id, part)) = id.and_then(|id| Some((id, now.parts.get(&id)?))) else {
-        s.notice = Some("The saved part was not found in the project; the draft is kept.".into());
+        s.fail("The saved part was not found in the project; the draft is kept.");
         return;
     };
     if let Some(d) = s.library.drafts.last_mut() {
         *d = Draft::open(id, part);
     }
-    s.notice = Some(format!("Saved: {name}\n{}", list(&problems)).trim().into());
+    if problems.is_empty() {
+        s.good(format!("Saved: {name}"));
+    } else {
+        s.warn(format!("Saved: {name}\n{}", list(&problems)));
+    }
 }
 fn import(s: &mut AppState, path: &str) {
     if path.trim().is_empty() {
-        s.notice = Some("Type the path of a .kicad_sym or .kicad_mod file.".into());
+        s.warn("Type the path of a .kicad_sym or .kicad_mod file.");
         return;
     }
     let Some(v) = s.run("library.import_kicad", json!({"path": path.trim()})) else {
         return;
     };
     let parts = v["parts"].as_array().map(Vec::as_slice).unwrap_or_default();
-    s.notice = Some(format!("Imported parts: {}", parts.len()));
+    s.good(format!("Imported parts: {}", parts.len()));
     s.library.panel = Panel::Properties;
     let first = parts.first().and_then(|x| x["id"].as_str());
     if let Some(id) = first.and_then(|x| PartId::try_from(x.to_string()).ok()) {
@@ -319,10 +337,10 @@ fn add(s: &mut AppState) {
     let p = s.session.project().clone();
     s.library.pick_id(&p, id);
     s.library.installed = false;
-    s.notice = Some(match known {
-        Some(_) => format!("{name} is already in the project."),
-        None => format!("Added to the project: {name}"),
-    });
+    match known {
+        Some(_) => s.notice = Some(format!("{name} is already in the project.")),
+        None => s.good(format!("Added to the project: {name}")),
+    }
 }
 /// Hands the part to the schematic, where it hangs at the pointer. Changes are saved first.
 fn place(s: &mut AppState) {
@@ -338,7 +356,7 @@ fn place(s: &mut AppState) {
         return;
     };
     // "Saved" or "already in the project" says nothing new here.
-    s.notice = None;
+    (s.notice, s.tone, s.action) = (None, None, None);
     crate::schematic::action(s, &format!("place:{}", String::from(id)));
     s.go = Some(crate::state::Workspace::Schematic);
 }
@@ -346,7 +364,7 @@ fn place(s: &mut AppState) {
 fn read_models(s: &mut AppState, path: &str) {
     let path = path.trim().to_string();
     if path.is_empty() {
-        s.notice = Some("Type the path of a SPICE file, such as .lib, .mod or .cir.".into());
+        s.warn("Type the path of a SPICE file, such as .lib, .mod or .cir.");
         return;
     }
     let Some(v) = s.run("library.spice_models", json!({"path": path})) else {
@@ -360,7 +378,7 @@ fn read_models(s: &mut AppState, path: &str) {
         .map(|m| (text(&m["name"]), text(&m["kind"])))
         .collect();
     if models.is_empty() {
-        s.notice = Some("The file has no .model and no .subckt.".into());
+        s.warn("The file has no .model and no .subckt.");
     }
     s.library.panel = Panel::Models(path, models);
 }
@@ -382,7 +400,7 @@ fn attach(s: &mut AppState, path: &str, name: &str) {
             s.library.edit(&p, part);
             s.library.panel = Panel::Properties;
             s.library.sel = None;
-            s.notice = Some(format!(
+            s.good(format!(
                 "Attached {name}. Check that the nodes name the right pins."
             ));
         }
@@ -475,8 +493,49 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
 
 /// Parts with changes that are not in the project yet, on every open or parked draft.
 pub fn unsaved(s: &AppState) -> Vec<Part> {
-    let drafts = s.library.drafts.iter().filter(|d| d.dirty());
-    drafts.map(|d| d.part.clone()).collect()
+    unsaved_drafts(s).map(|d| d.part.clone()).collect()
+}
+/// The unsaved drafts without their undo steps, as a safety copy keeps them.
+pub fn drafts(s: &AppState) -> Vec<Draft> {
+    let copy = |d: &Draft| Draft {
+        id: d.id,
+        builtin: d.builtin,
+        base: d.base.clone(),
+        part: d.part.clone(),
+        ..Default::default()
+    };
+    unsaved_drafts(s).map(copy).collect()
+}
+fn unsaved_drafts(s: &AppState) -> impl Iterator<Item = &Draft> {
+    s.library.drafts.iter().filter(|d| d.dirty())
+}
+/// Are these the unsaved drafts?
+pub fn same_drafts(s: &AppState, kept: &[Draft]) -> bool {
+    let same = |a: &Draft, b: &Draft| (a.id, &a.part, &a.base) == (b.id, &b.part, &b.base);
+    let mut now = unsaved_drafts(s);
+    kept.iter().all(|k| now.next().is_some_and(|d| same(d, k))) && now.next().is_none()
+}
+/// Forgets the unsaved drafts and returns them, for `restore`.
+pub fn take_drafts(s: &mut AppState) -> Vec<Draft> {
+    let all = s.library.drafts.extract_if(.., |d| d.dirty());
+    all.collect()
+}
+/// Opens drafts again that were kept elsewhere; the last one is on screen.
+pub fn restore(s: &mut AppState, drafts: Vec<Draft>) {
+    drafts.into_iter().for_each(|d| s.library.open(d));
+}
+/// Saves every draft in the project. `false`: one of them has a mistake; it is on screen and the notice says why.
+pub fn save_all(s: &mut AppState) -> bool {
+    while let Some(i) = s.library.drafts.iter().position(Draft::dirty) {
+        let d = s.library.drafts.remove(i);
+        s.library.open(d);
+        save(s);
+        if draft_dirty(s) {
+            s.go = Some(crate::state::Workspace::Library);
+            return false;
+        }
+    }
+    true
 }
 /// Does the draft on screen have changes to save?
 pub fn draft_dirty(s: &AppState) -> bool {
@@ -491,6 +550,10 @@ pub fn history(s: &AppState) -> Option<(bool, bool)> {
 
 /// Handles a ribbon button at the end of the next `show`. true = handled.
 pub fn action(s: &mut AppState, id: &str) -> bool {
+    if id == "library.again" {
+        again(s);
+        return true;
+    }
     let known = ["part.", "tool.", "edit.undo", "edit.redo"]
         .iter()
         .any(|x| id.starts_with(x));
@@ -569,7 +632,8 @@ fn apply(s: &mut AppState, id: &str) {
                 l.edit(&p, part);
                 l.sel = None;
             } else {
-                s.notice = Some("The footprint has no pads yet.".into());
+                s.warn("The footprint has no pads yet.");
+                s.action = Some(("Add pad", "part.pad"));
             }
         }
         "part.rotate" => {
@@ -579,6 +643,7 @@ fn apply(s: &mut AppState, id: &str) {
                 l.edit(&p, part);
             }
         }
+        "part.checks" => l.findings = true,
         "part.add" => add(s),
         "part.save" => save(s),
         "part.place" => place(s),
@@ -618,7 +683,7 @@ fn apply(s: &mut AppState, id: &str) {
             let mut part = l.drafts.last().map(|d| d.part.clone()).unwrap_or_default();
             if id == "part.unit_add" {
                 if part.units.len() >= 255 {
-                    s.notice = Some("A part has at most 255 units.".into());
+                    s.warn("A part has at most 255 units.");
                     return;
                 }
                 draft::add_unit(&mut part);

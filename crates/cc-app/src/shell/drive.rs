@@ -20,6 +20,10 @@ pub struct User {
     /// The system clipboard.
     pub clipboard: String,
     pub size: Vec2,
+    /// Key presses of the last frame that nothing listened to.
+    pub ignored: Vec<Key>,
+    /// What a screen reader gets, after `enable_accesskit`.
+    pub tree: Option<egui::accesskit::TreeUpdate>,
     time: f64,
     held: Modifiers,
     camera: Option<(Camera, Film, PathBuf, usize)>,
@@ -51,6 +55,8 @@ impl User {
             texts: Vec::new(),
             clipboard: String::new(),
             size: Vec2::new(1280.0, 720.0),
+            ignored: Vec::new(),
+            tree: None,
             time: 0.0,
             held: Modifiers::NONE,
             camera,
@@ -81,7 +87,18 @@ impl User {
         let view = input.viewports.entry(input.viewport_id).or_default();
         view.native_pixels_per_point = Some(1.5);
         let app = &mut self.app;
-        let mut out = self.ctx.run_ui(input, |ui| app.draw(ui));
+        let ignored = &mut self.ignored;
+        let mut out = self.ctx.run_ui(input, |ui| {
+            app.draw(ui);
+            let pressed = |e: &Event| match e {
+                Event::Key {
+                    key, pressed: true, ..
+                } => Some(*key),
+                _ => None,
+            };
+            *ignored = ui.input(|i| i.events.iter().filter_map(pressed).collect());
+        });
+        self.tree = out.platform_output.accesskit_update.take();
         self.texts.clear();
         for s in &out.shapes {
             walk(&s.shape, s.clip_rect, &mut self.texts);
@@ -302,6 +319,12 @@ impl User {
             Some(cc_geom::place(pin.at, y.at, y.rot, y.mirror))
         });
         self.pt(at.unwrap_or_else(|| panic!("no {designator}.{number}")))
+    }
+    /// The library that a part of the project is from.
+    pub fn symbol_library(&self, part: &str) -> String {
+        let mut all = self.app.s.session.project().parts.values();
+        let part = all.find(|p| p.name == part).unwrap();
+        part.fields.get("library").cloned().unwrap_or_default()
     }
     /// The notice on screen.
     pub fn notice(&self) -> &str {

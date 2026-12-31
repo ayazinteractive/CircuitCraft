@@ -36,6 +36,15 @@ pub enum Workspace {
     View3d,
     Library,
 }
+impl Workspace {
+    pub const ALL: [Self; 5] = [
+        Self::Schematic,
+        Self::Pcb,
+        Self::Simulate,
+        Self::View3d,
+        Self::Library,
+    ];
+}
 /// State shared by all workspaces. The project changes only through engine commands.
 pub struct AppState {
     pub session: Session,
@@ -73,8 +82,8 @@ pub struct AppState {
     files: Option<u64>,
     /// The assistant's changes since the last prompt: undo depth before them, revision after them.
     turn: Option<(usize, u64)>,
-    /// What the user was last warned about losing: the action, the revision and the part drafts.
-    warned: Option<(&'static str, u64, Vec<cc_model::Part>)>,
+    /// What the user was last warned about losing: the action and the revision.
+    warned: Option<(&'static str, u64)>,
 }
 /// The installed part libraries: which folders are used and the thread that indexes them.
 #[derive(Default)]
@@ -193,6 +202,8 @@ fn why_open(v: &Value) -> Vec<String> {
 }
 impl AppState {
     pub fn new(session: Session) -> Self {
+        // Settled before the first command can write anywhere.
+        let _ = crate::prefs::home();
         let mut s = AppState {
             path: None,
             picker: None,
@@ -247,6 +258,10 @@ impl AppState {
     /// Something the user should know before going on.
     pub fn warn(&mut self, text: impl Into<String>) {
         (self.notice, self.tone) = (Some(text.into()), Some(Tone::Warning));
+    }
+    /// Something worked.
+    pub fn good(&mut self, text: impl Into<String>) {
+        (self.notice, self.tone) = (Some(text.into()), Some(Tone::Good));
     }
     /// Something did not work.
     pub fn fail(&mut self, text: impl Into<String>) {
@@ -429,6 +444,7 @@ impl AppState {
                         self.warn(
                             "The project's folder is open in another CircuitCraft window. Save this one elsewhere.",
                         );
+                        self.action = Some(("Save as…", "app.save_as"));
                     }
                     r
                 }
@@ -445,6 +461,7 @@ impl AppState {
             self.warn(
                 "The files may have another state of the project than the one here. Save it again.",
             );
+            self.action = Some(("Save", "project.save"));
         }
         match w.done {
             Done::Agent(request) => request.answer(r),
@@ -496,7 +513,9 @@ impl AppState {
     }
     /// The program ends: stops the running job, so that nothing of it stays behind.
     pub fn stop_work(&mut self) {
-        for _ in 0..100 {
+        // By the clock: short sleeps take much longer on a busy computer.
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < 1 {
             self.poll_work();
             let Some(w) = &self.work else { return };
             w.cancel.cancel();
@@ -594,10 +613,9 @@ impl AppState {
         });
         match copy.execute("project.save", &q) {
             Ok(_) => {
-                self.notice = Some(format!("Copy saved: {}", path.display()));
-                self.tone = Some(Tone::Good);
+                self.good(format!("Copy saved: {}", path.display()));
             }
-            Err(e) => self.fail(e.message),
+            Err(e) => self.fail(format!("The copy was not saved: {}", e.message)),
         }
     }
     /// The first save asks for a place; without dialogs it takes an unused name under `~/Documents/CircuitCraft`.
@@ -624,18 +642,22 @@ impl AppState {
             if own {
                 self.saved_revision = u64::MAX;
             }
+            self.action = Some(("Save as…", "app.save_as"));
             return self.fail(in_use(&path));
         };
         if own && self.changed_on_disk() && !self.warned("overwrite") {
+            self.action = Some(("Open the files", "app.revert"));
             return self.warn(
-                "Not saved: another program changed the files of this project. Saving again replaces them; \"Revert to \
-                 saved\" opens them.",
+                "Not saved: another program changed the files of this project. Saving again replaces them.",
             );
         }
         let gone = own && self.files.is_some() && !path.exists();
         let params = serde_json::json!({ "path": path.to_string_lossy(), "overwrite": overwrite });
-        if self.run("project.save", params).is_none() {
-            return;
+        if let Err(e) = self.session.execute("project.save", &params) {
+            if self.picker.is_some() {
+                self.action = Some(("Save as…", "app.save_as"));
+            }
+            return self.fail(format!("The project was not saved: {}", e.message));
         }
         self.saved_revision = self.session.revision();
         let work = self.session.project().clone();
@@ -653,8 +675,7 @@ impl AppState {
                 path.display()
             ));
         }
-        self.notice = Some(format!("Saved: {}", path.display()));
-        self.tone = Some(Tone::Good);
+        self.good(format!("Saved: {}", path.display()));
     }
     /// Are there parts to search? `None` while the libraries are read.
     pub fn has_libraries(&self) -> Option<bool> {
@@ -663,12 +684,8 @@ impl AppState {
     }
     /// `true` if the same action was already refused once for exactly the same unsaved work.
     pub fn warned(&mut self, action: &'static str) -> bool {
-        let now = (
-            action,
-            self.session.revision(),
-            crate::library::unsaved(self),
-        );
-        self.warned.replace(now.clone()) == Some(now)
+        let now = (action, self.session.revision());
+        self.warned.replace(now) == Some(now)
     }
     /// Replaces the project (`project.new`, `project.sample`, `project.open`, `project.import_kicad`) unless it has
     /// unsaved changes.
@@ -681,13 +698,16 @@ impl AppState {
     }
     fn swap(&mut self, id: &str, params: Value, own: bool) -> bool {
         if self.dirty() {
-            self.warn("Save the project first (Cmd+S).");
+            self.warn("The project has unsaved changes. Save it first.");
+            self.action = Some(("Save", "project.save"));
             return false;
         }
-        if !crate::library::unsaved(self).is_empty() && !self.warned("replace") {
-            self.warn(
-                "A part in the Library has unsaved changes. Save it there; trying again discards it.",
-            );
+        if let Some(part) = crate::library::unsaved(self).first() {
+            self.warn(format!(
+                "The part {} in the Library has unsaved changes. Save it there first.",
+                part.name
+            ));
+            self.action = Some(("Open the Library", "library.show"));
             return false;
         }
         let import = id == "project.import_kicad";
@@ -741,7 +761,7 @@ pub fn projects_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 pub fn projects_dir() -> Option<std::path::PathBuf> {
-    Some(std::env::home_dir()?.join("Documents/CircuitCraft"))
+    Some(crate::prefs::home()?.join("Documents/CircuitCraft"))
 }
 /// An unused name, so another project with the same name is not overwritten: "name", "name 2", "name 3"…
 fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {

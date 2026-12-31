@@ -1,5 +1,6 @@
 //! The Preferences window.
 use super::runs;
+use crate::pick::Pick;
 use crate::prefs::{self, Prefs};
 use crate::state::{AppState, library_folder};
 use cc_look::{Tokens, text::t};
@@ -36,6 +37,8 @@ pub struct Page {
     /// The command whose new key is being recorded.
     pub listening: Option<&'static str>,
     pub problem: Option<String>,
+    /// The command and the key that another command has.
+    taken: Option<(&'static str, egui::KeyboardShortcut)>,
     filter: String,
     folder: String,
 }
@@ -64,25 +67,30 @@ impl Page {
             &PAGES,
             &mut page,
             |ui, page| match page {
-                0 => general(ui, &mut s.prefs),
+                0 => self.general(ui, s),
                 LIBRARIES => self.folders(ui, s, rebuild),
                 2 => assistant(ui, &mut s.prefs),
                 _ => self.shortcuts(ui, &mut s.prefs),
             },
         );
         if page != before {
-            (self.listening, self.problem) = (None, None);
+            (self.listening, self.problem, self.taken) = (None, None, None);
         }
         self.page = page;
         open
     }
     fn record(&mut self, ctx: &egui::Context, p: &mut Prefs) {
+        if ctx.text_edit_focused() {
+            // The filter was clicked: what is typed there is no shortcut.
+            self.listening = None;
+        }
         if let Some(id) = self.listening
             && let Some(key) = prefs::record(ctx)
         {
             self.listening = None;
             if key.logical_key != egui::Key::Escape {
                 self.problem = p.set_key(id, Some(key)).err().map(in_use);
+                self.taken = self.problem.as_ref().map(|_| (id, key));
             }
         }
     }
@@ -102,7 +110,10 @@ impl Page {
             dock::note(ui, Tone::Good, &text);
             if let Some(first) = x.problems.first() {
                 let n = x.problems.len();
-                let text = format!("{n} files could not be read. The first: {first}");
+                let text = format!(
+                    "{} not read. The first: {first}",
+                    cc_look::text::count(n, "file")
+                );
                 dock::note(ui, Tone::Warning, &text);
             }
         } else {
@@ -159,7 +170,7 @@ impl Page {
             let add = forms::push_button(ui, t("Add folder"), true);
             if s.picker.is_some()
                 && forms::push_button(ui, t("Browse…"), false)
-                && let Some(path) = s.pick(crate::pick::Pick::Folder)
+                && let Some(path) = s.pick(Pick::Folder)
             {
                 self.folder = path.to_string_lossy().into_owned();
                 self.add(&mut s.prefs, &found);
@@ -210,13 +221,15 @@ impl Page {
                 let key = if self.listening == Some(id) {
                     t("Press a key").to_owned()
                 } else {
-                    shell::keycap(&p.key_text(id))
+                    let twice = p.key(id).and_then(|k| p.conflict(id, k));
+                    let twice = twice.map_or(String::new(), |x| format!("  also {x}"));
+                    shell::keycap(&p.key_text(id)) + &twice
                 };
                 vec![(*label).to_owned(), place(id).to_owned(), key]
             })
             .collect();
         let columns =
-            [("Command", 3.0), ("Works in", 1.5), ("Key", 1.2)].map(|(title, share)| Column {
+            [("Command", 3.0), ("Works in", 1.3), ("Key", 1.6)].map(|(title, share)| Column {
                 title,
                 share,
                 number: false,
@@ -227,8 +240,9 @@ impl Page {
         ui.allocate_ui(egui::vec2(ui.available_width(), room), |ui| {
             ui.set_min_height(room);
             if let Some(i) = table(ui, "shortcuts", &columns, &rows, now) {
+                super::leave_field(ui.ctx());
                 self.listening = list.get(i).map(|x| x.0);
-                self.problem = None;
+                (self.problem, self.taken) = (None, None);
             }
         });
         if let Some(e) = &self.problem {
@@ -238,7 +252,7 @@ impl Page {
             ui.add_enabled_ui(!p.shortcuts.is_empty(), |ui| {
                 if forms::push_button(ui, t("Reset all"), false) {
                     p.shortcuts.clear();
-                    (self.listening, self.problem) = (None, None);
+                    (self.listening, self.problem, self.taken) = (None, None, None);
                 }
             });
             let one = self.listening.filter(|id| p.shortcuts.contains_key(*id));
@@ -250,6 +264,54 @@ impl Page {
                     self.listening = None;
                 }
             });
+            let has = self.listening.filter(|id| p.key(id).is_some());
+            ui.add_enabled_ui(has.is_some(), |ui| {
+                if forms::push_button(ui, t("No key"), false)
+                    && let Some(id) = has
+                {
+                    p.unset(id);
+                    self.listening = None;
+                }
+            });
+            if let Some((id, key)) = self.taken
+                && forms::push_button(ui, t("Use it here instead"), false)
+            {
+                p.take_key(id, key);
+                (self.problem, self.taken) = (None, None);
+            }
+        });
+    }
+    fn general(&mut self, ui: &mut Ui, s: &mut AppState) {
+        general(ui, &mut s.prefs);
+        if s.picker.is_none() {
+            return;
+        }
+        forms::heading(ui, t("Settings as a file"));
+        ui.label(dim(
+            ui,
+            "Shortcuts and looks, for another computer. Projects and folders are left out.",
+        ));
+        ui.horizontal(|ui| {
+            if forms::push_button(ui, t("Export…"), false)
+                && let Some(path) = s.pick(Pick::NewFile("CircuitCraft settings.json"))
+            {
+                match s.prefs.export(&path) {
+                    Ok(()) => s.good(format!("Settings exported: {}", path.display())),
+                    Err(e) => s.fail(format!("The settings were not exported: {e}")),
+                }
+            }
+            if forms::push_button(ui, t("Import…"), false)
+                && let Some(path) = s.pick(Pick::File("Settings", &["json"]))
+            {
+                let text = std::fs::read(&path).map_err(|e| e.to_string());
+                match text.and_then(|t| s.prefs.import(&t)) {
+                    Ok(p) => {
+                        s.prefs = p;
+                        s.good("Settings imported.");
+                    }
+                    Err(e) => s.fail(format!("The settings were not imported: {e}")),
+                }
+            }
         });
     }
 }
@@ -265,6 +327,24 @@ fn general(ui: &mut Ui, p: &mut Prefs) {
             p.light = theme == 2;
         }
     }
+    let sizes = prefs::TEXT.map(|n| format!("{n} %"));
+    let at = prefs::TEXT.iter().position(|n| *n == p.text);
+    let mut at = at.unwrap_or(prefs::TEXT.len());
+    if forms::choice_row(
+        ui,
+        t("Text size"),
+        &sizes.each_ref().map(String::as_str),
+        &mut at,
+    ) {
+        p.text = prefs::TEXT.get(at).copied().unwrap_or(100);
+    }
+    forms::check_row(
+        ui,
+        t("Less motion, also if the system does not ask for it"),
+        &mut p.still,
+    );
+    let safe = t("Layer colors that are easy to tell apart with a color vision deficiency");
+    forms::check_row(ui, safe, &mut p.safe_colors);
     forms::heading(ui, t("Panels"));
     forms::check_row(ui, t("Show the left panel"), &mut p.left_dock);
     forms::check_row(ui, t("Show the right panel"), &mut p.right_dock);

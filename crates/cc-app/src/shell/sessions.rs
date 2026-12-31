@@ -377,6 +377,34 @@ fn typed_values_are_never_lost() {
     assert!(!u.app.s.dirty(), "{}", u.notice());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+/// Clicking somewhere else ends typing, also when that takes the field away.
+#[test]
+fn a_typed_value_survives_a_change_of_the_workspace() {
+    for way in ["PCB", "home", "theme", "Autoroute"] {
+        let mut u = User::new(samples::divider());
+        let at = u.pt(u.symbol("R1").at);
+        u.click(at);
+        let field = u.field("Value");
+        u.click(field);
+        u.type_text("470");
+        match way {
+            "home" => u.click(egui::pos2(22.0, 20.0)),
+            // A key of the program works while typing.
+            "theme" => u.cmd(Key::Comma),
+            "Autoroute" => u.click_text("Update PCB"),
+            text => u.click_text(text),
+        }
+        u.wait(0.2);
+        assert_eq!(u.symbol("R1").fields["value"], "470", "{way}");
+        let there = match way {
+            "PCB" => u.app.workspace == 1,
+            "home" => matches!(u.app.window, Some(super::Window::Start(_))),
+            "theme" => matches!(u.app.window, Some(super::Window::Preferences(_))),
+            _ => !u.notice().is_empty(),
+        };
+        assert!(there, "{way}: {:?}", u.app.window);
+    }
+}
 #[test]
 fn a_wheel_zooms_and_a_trackpad_moves_the_sheet() {
     let mut u = User::new(samples::divider());
@@ -549,6 +577,133 @@ fn a_part_from_scratch() {
     u.wait(0.1);
     u.shot("arrived");
     assert_eq!(pins(&u), 9);
+}
+/// The test runs itself again with a library folder of its own.
+#[test]
+fn parts_go_between_the_project_and_own_libraries() {
+    const DIR: &str = "CIRCUITCRAFT_LIBRARIES";
+    const RUN: &str = "CC_TEST_LIBRARIES";
+    if std::env::var_os(RUN).is_none() {
+        let name = "shell::sessions::parts_go_between_the_project_and_own_libraries";
+        let dir = std::env::temp_dir().join(format!("cc-own-{}", std::process::id()));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact"])
+            .envs([(DIR, dir.as_os_str()), (RUN, "1".as_ref())])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        return;
+    }
+    let mut u = User::new(samples::divider());
+    u.app.workspace = LIBRARY;
+    u.wait(0.1);
+    u.app.action("part.libraries");
+    u.wait(0.1);
+    u.shot("none");
+    // The first library, then a second one.
+    let field = u.field("Name");
+    u.click(field);
+    u.type_text("Mine");
+    u.click_text("Create library");
+    u.wait(0.2);
+    let field = u.texts.iter().rfind(|t| t.0 == "Name").unwrap().1.center();
+    u.click(field + vec2(110.0, 0.0));
+    u.type_text("Old");
+    u.click_text("New library");
+    u.wait(0.2);
+    assert_eq!(u.notice(), "Created: Old");
+    // A part of the project is dragged into the library on view.
+    let row = |u: &User, name: &str, right: bool| {
+        let dock = if right { 1000.0..1280.0 } else { 0.0..240.0 };
+        let all = u.texts.iter().filter(|t| t.0 == name);
+        let mut all = all.map(|t| t.1.center());
+        all.rfind(|p| dock.contains(&p.x))
+    };
+    let part = u
+        .app
+        .s
+        .session
+        .project()
+        .parts
+        .values()
+        .next()
+        .unwrap()
+        .name
+        .clone();
+    let (from, to) = (
+        row(&u, &part, false).unwrap(),
+        u.see("Library") + vec2(0.0, 40.0),
+    );
+    u.go(from);
+    u.button(LEFT, true);
+    u.go(to);
+    u.shot("dragging");
+    u.button(LEFT, false);
+    u.wait(0.2);
+    assert_eq!(u.notice(), format!("Saved to Old:{part}"));
+    // Again: it is there already, and one click replaces it.
+    u.drag(from, to);
+    u.wait(0.2);
+    u.shot("exists");
+    u.click_text("Replace");
+    u.wait(0.2);
+    assert_eq!(u.notice(), format!("Saved to Old:{part}"));
+    let mine = row(&u, &part, true).unwrap();
+    u.right_click(mine);
+    u.shot("menu");
+    u.press(Key::Escape);
+    u.wait(0.2);
+    u.click_text("Remove");
+    u.wait(0.2);
+    u.shot("removed");
+    assert_eq!(row(&u, &part, true), None);
+    u.click_text("Put back");
+    u.wait(0.2);
+    u.shot("back");
+    assert!(row(&u, &part, true).is_some(), "{}", u.notice());
+    // Another library was chosen: it stays chosen whatever is done in it, although the part on screen is from "Old".
+    assert_eq!(u.symbol_library(&part), format!("Old:{part}"));
+    let mine = u.app.s.library.choose_library("Mine");
+    assert!(mine);
+    u.wait(0.2);
+    let other = "1N4148";
+    let (from, to) = (
+        row(&u, other, false).unwrap(),
+        u.see("Library") + vec2(0.0, 40.0),
+    );
+    u.drag(from, to);
+    u.wait(0.2);
+    assert_eq!(u.notice(), format!("Saved to Mine:{other}"));
+    let from = row(&u, other, true).unwrap();
+    u.click(from);
+    u.click_text("Remove");
+    u.wait(0.2);
+    assert_eq!(u.notice(), format!("Removed: Mine:{other}"));
+    u.see("Parts in Mine");
+    assert!(u.app.s.library.choose_library("Old"));
+    u.wait(0.2);
+    // One "Close", not one that works and one that does not.
+    assert_eq!(
+        u.texts.iter().filter(|t| t.0.starts_with("Close")).count(),
+        1
+    );
+    let field = u.texts.iter().rfind(|t| t.0 == "Name").unwrap().1.center();
+    u.click(field + vec2(110.0, 0.0));
+    u.type_text("New");
+    u.click_text("Rename Old");
+    u.wait(0.2);
+    assert_eq!(u.notice(), "Renamed to: New");
+    let parts = &u.app.s.session.project().parts;
+    assert!(
+        parts
+            .values()
+            .any(|p| p.fields.get("library") == Some(&format!("New:{part}")))
+    );
+    u.app.s.prefs.light = true;
+    u.wait(0.2);
+    u.shot("light");
 }
 #[test]
 fn the_sheet_shows_the_active_variant_and_leads_to_the_board() {

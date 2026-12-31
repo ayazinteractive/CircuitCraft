@@ -1,4 +1,5 @@
 mod examples;
+mod guide;
 mod more;
 mod palette;
 mod preferences;
@@ -6,7 +7,7 @@ mod start;
 
 use crate::keep::{self, Copy, Crashed, Keep};
 use crate::prefs::{self, APP_ACTIONS, Store};
-use crate::state::AppState;
+use crate::state::{AppState, Workspace};
 use crate::{board3d, chat, library, pcb, schematic, simulate};
 use cc_look::Tokens;
 use cc_look::text::t;
@@ -22,7 +23,7 @@ const LIBRARY: usize = 4;
 /// Width of the assistant.
 const CHAT: f32 = 340.0;
 /// The menu at the right of the top bar.
-const MENU: [&str; 8] = [
+const MENU: [&str; 10] = [
     "app.save_as",
     "app.save_copy",
     "app.revert",
@@ -30,6 +31,8 @@ const MENU: [&str; 8] = [
     "app.messages",
     "app.shortcuts",
     "app.theme_system",
+    "app.tour",
+    "app.news",
     "app.about",
 ];
 /// Notices that can be read again.
@@ -61,6 +64,8 @@ enum Window {
     Earlier(Vec<Copy>),
     Messages,
     Shortcuts,
+    /// The lines about new versions, and whether the start page comes after them.
+    News(Vec<String>, bool),
     /// The filter of the list of crates.
     About(String),
 }
@@ -73,9 +78,16 @@ enum Next {
     /// The number of an example.
     Example(usize),
     Earlier(Copy),
+    Tour,
     Close,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Later {
+    Command(String),
+    /// A button of the workspace.
+    Action(String),
+}
 struct App {
     s: AppState,
     workspace: usize,
@@ -84,8 +96,8 @@ struct App {
     window: Option<Window>,
     store: Store,
     toast: Option<Toast>,
-    /// Cmd+S was pressed in a text field: save when the field has committed its text.
-    save_later: bool,
+    /// Asked for while a text field had the keyboard: it runs when the field has committed its text.
+    later: Option<Later>,
     /// The right dock makes room for the assistant.
     yields: bool,
     /// The user wants the right dock although the canvas is narrow.
@@ -97,6 +109,14 @@ struct App {
     /// Every notice so far, the newest last: when, what kind and the text.
     messages: Vec<(u64, Tone, String)>,
     tools: more::Tools,
+    /// The step of the tour on screen.
+    tour: Option<usize>,
+    /// Size of the text in percent and whether things move, as last applied.
+    comfort: (u32, bool),
+    /// The system asks for less motion.
+    still: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The keyboard moved the focus last, so the focus has to be seen.
+    tabbing: bool,
     /// The theme of the last frame; another one now is a choice of the user.
     light: bool,
     /// Left, top, width and height of the window and since when it is there.
@@ -132,6 +152,8 @@ pub fn run(project: Option<PathBuf>) -> Result<(), String> {
     keep::catch_crashes();
     let (store, notice) = Store::open(path);
     let now = store.prefs();
+    // Never on this computer, also not with a file that could not be read.
+    let fresh = now == Default::default() && notice.is_none();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("CircuitCraft")
         .with_app_id("circuitcraft")
@@ -171,11 +193,14 @@ pub fn run(project: Option<PathBuf>) -> Result<(), String> {
             app.s.board3d.gpu = cc.wgpu_render_state.clone();
             app.s.picker = Some(crate::pick::native);
             let opened = project.is_some_and(|path| app.open_project(&path));
+            app.crashed = app.keep.crashed();
             let start = app.screenshot.is_none() && asked.is_err();
             if (start && !opened) || asked.as_deref() == Ok("start") {
                 app.command("app.home");
             }
-            app.crashed = app.keep.crashed();
+            if start && app.crashed.is_empty() {
+                app.welcome(fresh && !opened);
+            }
             if !app.crashed.is_empty() {
                 app.window = Some(Window::Recover);
             }
@@ -184,10 +209,10 @@ pub fn run(project: Option<PathBuf>) -> Result<(), String> {
             motion(&cc.egui_ctx, 0.12);
             theme(app.s.prefs.light).apply(&cc.egui_ctx);
             app.read_libraries(&cc.egui_ctx);
-            let ctx = cc.egui_ctx.clone();
+            let (ctx, still) = (cc.egui_ctx.clone(), app.still.clone());
             std::thread::spawn(move || {
                 if reduced_motion() {
-                    motion(&ctx, 0.0);
+                    still.store(true, std::sync::atomic::Ordering::Relaxed);
                     ctx.request_repaint();
                 }
             });
@@ -209,13 +234,18 @@ fn theme(light: bool) -> Tokens {
 fn motion(ctx: &egui::Context, seconds: f32) {
     ctx.all_styles_mut(|s| s.animation_time = seconds);
 }
-/// Did the user ask macOS for less motion? Other systems are not asked.
+/// Did the user ask the system for less motion? On Windows only the Preferences say so.
 fn reduced_motion() -> bool {
-    cfg!(target_os = "macos")
-        && std::process::Command::new("/usr/bin/defaults")
-            .args(["read", "com.apple.universalaccess", "reduceMotion"])
-            .output()
-            .is_ok_and(|o| o.stdout.trim_ascii() == b"1")
+    let says = |program: &str, args: [&str; 3], yes: &[u8]| {
+        let out = std::process::Command::new(program).args(args).output();
+        out.is_ok_and(|o| o.stdout.trim_ascii() == yes)
+    };
+    if cfg!(target_os = "macos") {
+        let key = ["read", "com.apple.universalaccess", "reduceMotion"];
+        return says("/usr/bin/defaults", key, b"1");
+    }
+    let key = ["get", "org.gnome.desktop.interface", "enable-animations"];
+    cfg!(target_os = "linux") && says("gsettings", key, b"false")
 }
 
 /// The parameters a command cannot run without.
@@ -252,7 +282,7 @@ impl App {
             window: None,
             store,
             toast: None,
-            save_later: false,
+            later: None,
             yields: false,
             keep_right: false,
             screenshot: None,
@@ -261,6 +291,10 @@ impl App {
             crashed: Vec::new(),
             messages: Vec::new(),
             tools: Default::default(),
+            tour: None,
+            comfort: (100, false),
+            still: Default::default(),
+            tabbing: false,
             light,
             rests: Default::default(),
         }
@@ -272,11 +306,13 @@ impl App {
         self.s.libraries.start(&own, move || wake.request_repaint());
     }
 
-    /// Unsaved changes keep the window open and ask; for a part draft a second request closes.
+    /// Unsaved changes keep the window open and ask once, about the project and the part drafts together.
     fn guard_close(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        // Its field always has the keyboard and nothing in it is lost.
+        self.palette = None;
         if ctx.text_edit_focused() {
             // The typed text counts as a change, so ask again when it is committed.
             leave_field(ctx);
@@ -284,22 +320,19 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        let part = !library::unsaved(&self.s).is_empty();
-        if part && !self.s.warned("close") {
-            self.s.warn(
-                "A part in the Library has unsaved changes. Save it there; closing again discards them.",
-            );
-        } else if self.s.dirty() {
+        if self.unsaved() {
             self.window = Some(Window::Unsaved(Next::Close));
-        } else {
-            return;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    }
+    /// Would work be lost with this project, in it or in the part editor?
+    fn unsaved(&self) -> bool {
+        self.s.dirty() || !library::unsaved(&self.s).is_empty()
     }
 
     /// Replaces the project or closes, after asking about unsaved changes. `false` if that is not done.
     fn go_on(&mut self, next: Next, ctx: Option<&egui::Context>) -> bool {
-        if self.s.dirty() {
+        if self.unsaved() {
             self.window = Some(Window::Unsaved(next));
             return false;
         }
@@ -307,6 +340,7 @@ impl App {
             Next::Command(id) => self.s.replace(id, json!({})),
             Next::Open(path) => self.open_project(path.as_ref()),
             Next::Example(n) => self.open_example(*n),
+            Next::Tour => self.start_tour(),
             Next::Earlier(copy) => self.bring_back(copy),
             Next::Close => {
                 if let Some(ctx) = ctx {
@@ -352,12 +386,24 @@ impl App {
         }
         match id {
             "project.save" => self.s.save(),
+            "library.again" => library::again(&mut self.s),
+            "library.show" => self.s.go = Some(crate::state::Workspace::Library),
+            // Buttons on notices of the Library.
+            _ if id.starts_with("part.") => {
+                self.s.go = Some(crate::state::Workspace::Library);
+                library::action(&mut self.s, id);
+            }
+            // The schematic also tells what changed on the board.
+            "board.update_from_schematic" if self.workspace == 0 => {
+                schematic::action(&mut self.s, id);
+            }
             "project.new" | "project.sample" => _ = self.go_on(Next::Command(id.into()), None),
             "app.save_as" => self.s.save_as(),
             "app.save_copy" => self.s.save_copy(),
             "app.revert" if self.s.path.is_none() => {
                 self.s
                     .warn("This project was never saved, so there is nothing to go back to.");
+                self.s.action = Some(("Save", "project.save"));
             }
             "app.revert" if !self.s.dirty() && !self.s.changed_on_disk() => {
                 self.s.notice = Some("There are no changes since the last save.".into());
@@ -370,6 +416,8 @@ impl App {
             }
             "app.messages" => self.window = Some(Window::Messages),
             "app.shortcuts" => self.window = Some(Window::Shortcuts),
+            "app.tour" => _ = self.go_on(Next::Tour, None),
+            "app.news" => self.window = Some(Window::News(guide::news(""), false)),
             "app.about" => self.window = Some(Window::About(String::new())),
             "app.theme_system" => self.s.prefs.system_theme = true,
             "project.open" if self.s.picker.is_some() => {
@@ -408,7 +456,7 @@ impl App {
             "app.right_dock" if self.yields => self.keep_right = true,
             "app.right_dock" => self.s.prefs.right_dock = !self.s.prefs.right_dock,
             // These run in the background through their workspace.
-            "route.auto" | "drc.run" => {
+            "route.auto" | "route.improve" | "route.rip" | "drc.run" => {
                 pcb::action(&mut self.s, id);
             }
             "sim.run" => {
@@ -438,7 +486,18 @@ impl App {
         }
         let start = self.window.is_some();
         let typing = ctx.text_edit_focused();
-        let while_typing = |id: &str| HANDLED.contains(&id) || id.starts_with("app.");
+        let p = &self.s.prefs;
+        // A letter belongs to the text, whatever command has it as its key.
+        let no_text = |id: &str| {
+            p.key(id).is_some_and(|k| {
+                let (m, name) = (k.modifiers, k.logical_key.name());
+                let function =
+                    name.len() > 1 && name.starts_with('F') && name[1..].parse::<u8>().is_ok();
+                m.command || m.ctrl || m.alt || function
+            })
+        };
+        let while_typing =
+            |id: &str| (HANDLED.contains(&id) || id.starts_with("app.")) && no_text(id);
         // The start page hides the project, so nothing may change it from there.
         let there = |id: &str| !start || id.starts_with("app.") || id == "project.open";
         let hit = prefs::ids().map(|(id, _)| id).find(|id| {
@@ -449,14 +508,22 @@ impl App {
                 && self.s.prefs.take(ctx, id)
         });
         if let Some(id) = hit {
-            if id == "project.save" && typing {
-                leave_field(ctx);
-                self.save_later = true;
-                return;
-            }
-            self.command(id);
+            self.after_typing(ctx, Later::Command(id.into()));
         } else if !typing && !start && self.search_key(ctx) {
             self.command("app.search");
+        }
+    }
+    /// Runs it now, or after the field with the keyboard has committed its text at the end of this frame.
+    fn after_typing(&mut self, ctx: &egui::Context, what: Later) {
+        if ctx.text_edit_focused() {
+            leave_field(ctx);
+            self.later = Some(what);
+            ctx.request_repaint();
+            return;
+        }
+        match what {
+            Later::Command(id) => self.command(&id),
+            Later::Action(id) => self.action(&id),
         }
     }
     /// "S" also searches, while the search has its default key and nothing else here uses S.
@@ -512,7 +579,13 @@ impl App {
         let before = self.workspace;
         let hit = cc_ui::shell::top_bar(ui, &bar, &mut self.workspace, &|id| p.key_text(id));
         if let Some(id) = hit {
-            self.command(id);
+            self.after_typing(ui.ctx(), Later::Command(id.into()));
+        }
+        if self.workspace != before && ui.ctx().text_edit_focused() {
+            // This one is drawn once more, so that its field commits what was typed.
+            leave_field(ui.ctx());
+            self.s.go = Workspace::ALL.get(self.workspace).copied();
+            self.workspace = before;
         }
         if start {
             return;
@@ -533,7 +606,7 @@ impl App {
         let (p, workspace) = (&self.s.prefs, self.workspace);
         let key = |id: &str| key_of(p, workspace, id);
         if let Some(id) = cc_ui::shell::toolbar(ui, &tabs, &mut self.tab, main, &key) {
-            self.action(&id);
+            self.after_typing(ui.ctx(), Later::Action(id));
         }
     }
 
@@ -575,7 +648,7 @@ impl App {
         let Some(mut window) = self.window.take() else {
             return;
         };
-        let (mut next, mut libraries, mut discard) = (None, false, false);
+        let (mut next, mut libraries, mut discarded) = (None, false, None);
         let saved = self.s.saved_revision;
         let open = match &mut window {
             // Drawn in place of the workspace.
@@ -616,12 +689,21 @@ impl App {
                 "The project is open. These things differ from the KiCad files:",
                 lines,
             ),
-            Window::Unrouted(lines) => list(
-                ctx,
-                "Autorouter",
-                "Everything else is routed. These need your attention:",
-                lines,
-            ),
+            Window::Unrouted(lines) => {
+                let mut again = false;
+                let about = "Everything else is routed. These need your attention:";
+                let open = list_with(ctx, "Autorouter", about, lines, |ui| {
+                    ui.add_space(8.0);
+                    ui.label(t("Other tracks can make room; locked ones and pairs stay."));
+                    let free = self.s.work.is_none();
+                    again = forms::push_button(ui, t("Move other tracks and try again"), free);
+                });
+                if again {
+                    self.command("route.rip");
+                    return;
+                }
+                open
+            }
             Window::Panel(form) => crate::panel::show(ctx, &mut self.s, form),
             Window::Preferences(page) => {
                 let before = self.s.prefs.folders.clone();
@@ -638,25 +720,41 @@ impl App {
             }
             Window::Messages => more::messages(ctx, &self.messages),
             Window::Shortcuts => more::shortcuts(ctx, &self.s.prefs),
+            Window::News(lines, home) => {
+                let open = guide::show_news(ctx, lines);
+                if !open && *home {
+                    self.command("app.home");
+                    return;
+                }
+                open
+            }
             Window::About(filter) => more::about(ctx, filter, &self.tools, self.keep.logs()),
             Window::Unsaved(then) => {
                 let name = &self.s.session.project().name;
                 let title = format!("Save the changes to \"{name}\"?");
-                let text = "They are lost if you do not save them.";
+                let parts = library::unsaved(&self.s);
+                let names: Vec<_> = parts.iter().map(|p| p.name.as_str()).collect();
+                let mut text = "They are lost if you do not save them.".to_owned();
+                if !names.is_empty() {
+                    let names = names.join(", ");
+                    text = format!("Not saved in the Library: {names}.\n{text}");
+                }
                 let answers = ["Cancel", "Discard changes", "Save"];
-                match cc_ui::shell::confirm(ctx, &title, text, &answers) {
+                match cc_ui::shell::confirm(ctx, &title, &text, &answers) {
                     None => true,
                     Some(answer) => {
                         match answer {
                             1 => {
-                                discard = true;
+                                discarded = Some(library::take_drafts(&mut self.s));
                                 self.s.saved_revision = self.s.session.revision();
                             }
-                            2 => self.s.save(),
+                            2 if library::save_all(&mut self.s) && self.s.dirty() => {
+                                self.s.save();
+                            }
                             _ => {}
                         }
                         // Not when saving failed.
-                        next = (answer > 0 && !self.s.dirty()).then(|| then.clone());
+                        next = (answer > 0 && !self.unsaved()).then(|| then.clone());
                         false
                     }
                 }
@@ -670,10 +768,11 @@ impl App {
         }
         if let Some(next) = next
             && !self.go_on(next, Some(ctx))
-            && discard
+            && let Some(drafts) = discarded
         {
             // The changes are still here, so they are still unsaved.
             self.s.saved_revision = saved;
+            library::restore(&mut self.s, drafts);
         }
     }
 
@@ -764,7 +863,8 @@ fn write_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Str
 }
 
 fn expand_home(path: &str) -> String {
-    match (path.strip_prefix("~/"), std::env::home_dir()) {
+    let rest = path.strip_prefix("~/").or(path.strip_prefix("~\\"));
+    match (rest, crate::prefs::home()) {
         (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => path.to_owned(),
     }
@@ -780,6 +880,15 @@ const MAIN: [&[&str]; 5] = [
 ];
 /// A window with a line of introduction and a list. false once it is closed.
 fn list(ctx: &egui::Context, title: &str, about: &str, lines: &[String]) -> bool {
+    list_with(ctx, title, about, lines, |_| {})
+}
+fn list_with(
+    ctx: &egui::Context,
+    title: &str,
+    about: &str,
+    lines: &[String],
+    below: impl FnOnce(&mut egui::Ui),
+) -> bool {
     cc_ui::shell::window(ctx, "notes", t(title), 640.0, |ui| {
         ui.label(t(about));
         ui.add_space(8.0);
@@ -796,6 +905,7 @@ fn list(ctx: &egui::Context, title: &str, about: &str, lines: &[String]) -> bool
                     ui.add_space(4.0);
                 }
             });
+        below(ui);
     })
 }
 fn tabs(s: &AppState, workspace: usize) -> Vec<Tab> {
@@ -881,8 +991,8 @@ impl App {
         let p = &self.s.prefs;
         dock::set_open(&ctx, [p.left_dock, p.right_dock && !self.yields]);
         self.bars_and_workspace(ui);
-        if std::mem::take(&mut self.save_later) {
-            self.command("project.save");
+        if let Some(what) = self.later.take() {
+            self.after_typing(&ctx, what);
             ctx.request_repaint();
         }
         if let Some(to) = self.s.go.take() {
@@ -908,8 +1018,42 @@ impl App {
         if let Err(e) = self.store.sync(&self.s.prefs) {
             self.s.fail(e);
         }
+        self.show_tour(&ctx);
         self.toast(&ctx);
+        self.comfort(&ctx);
+        self.focus(&ctx);
         self.capture(&ctx);
+    }
+    /// Applies size of text, motion and layer colors when they change. Cmd and + or - change the size as well.
+    fn comfort(&mut self, ctx: &egui::Context) {
+        let p = &mut self.s.prefs;
+        let on_screen = (ctx.zoom_factor() * 100.0).round() as u32;
+        if p.text == self.comfort.0 && on_screen != p.text {
+            p.text = on_screen.clamp(90, 150);
+        }
+        if on_screen != p.text {
+            ctx.set_zoom_factor(p.text as f32 / 100.0);
+        }
+        let still = p.still || self.still.load(std::sync::atomic::Ordering::Relaxed);
+        if still != self.comfort.1 {
+            motion(ctx, if still { 0.0 } else { 0.12 });
+        }
+        self.comfort = (p.text, still);
+        cc_look::EdaTokens::set_safe(p.safe_colors);
+    }
+    /// A ring around what has the keyboard, for controls that draw none of their own.
+    fn focus(&mut self, ctx: &egui::Context) {
+        let (tab, press) = ctx.input(|i| (i.key_pressed(egui::Key::Tab), i.pointer.any_pressed()));
+        self.tabbing = (self.tabbing || tab) && !press;
+        let id = ctx.memory(|m| m.focused()).filter(|_| self.tabbing);
+        let Some(r) = id.and_then(|id| ctx.read_response(id)) else {
+            return;
+        };
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("cc_focus"));
+        let edge = egui::Stroke::new(1.5, Tokens::get(ctx).accent);
+        let inside = egui::StrokeKind::Inside;
+        ctx.layer_painter(layer)
+            .rect_stroke(r.interact_rect, Tokens::RADIUS, edge, inside);
     }
 
     /// Beside the assistant and both docks a narrow window leaves the canvas no room, so the right dock goes
@@ -985,6 +1129,8 @@ mod far;
 mod look;
 #[cfg(test)]
 mod monkey;
+#[cfg(test)]
+mod reach;
 #[cfg(test)]
 mod render;
 #[cfg(test)]

@@ -4,6 +4,7 @@ pub use cc_library::checks::finding;
 pub use cc_library::shape::{F_COURTYARD, F_FAB, GRID, box_symbol, courtyard, points};
 use cc_library::shape::{ball_row, pad_ring};
 use cc_model::*;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Body lines may use a quarter of the grid.
@@ -30,7 +31,8 @@ impl Sel {
         matches!(self, Sel::Pad(_) | Sel::Art(_))
     }
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Draft {
     /// `None`: not in the project yet.
     pub id: Option<PartId>,
@@ -39,7 +41,9 @@ pub struct Draft {
     /// The part as it was read; the draft has changes when it differs.
     pub base: Part,
     pub part: Part,
+    #[serde(skip)]
     pub undo: Vec<Part>,
+    #[serde(skip)]
     pub redo: Vec<Part>,
 }
 impl Draft {
@@ -113,7 +117,7 @@ fn free_number<'a>(used: impl Iterator<Item = &'a str>) -> String {
         .unwrap_or_default()
 }
 /// The first free place in a row that starts at `from`.
-fn free_place(used: &[Pt], from: Pt, step: Pt) -> Pt {
+pub fn free_place(used: &[Pt], from: Pt, step: Pt) -> Pt {
     let mut at = from;
     while used.contains(&at) {
         at = at + step;

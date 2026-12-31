@@ -1,6 +1,6 @@
 //! The Library workspace: status bar, browser, properties, and the views in the middle.
 use super::draft::Draft;
-use super::{Library, PANES, Pane, Panel, Pick, Tool, apply, canvas, props, table};
+use super::{Library, PANES, Pane, Panel, Pick, Tool, apply, canvas, own, props, table};
 use crate::parts_panel::{self, Scope};
 use crate::state::AppState;
 use cc_look::Tokens;
@@ -76,7 +76,7 @@ fn keys(ui: &egui::Ui, s: &mut AppState) {
             l.tool = Tool::Select;
         }
     }
-    if hit(Key::Delete) || hit(Key::Backspace) {
+    if s.prefs.take(ui.ctx(), "edit.delete") || hit(Key::Backspace) {
         apply(s, "part.delete");
     }
     if hit(Key::R) {
@@ -123,9 +123,18 @@ fn left(ui: &mut egui::Ui, s: &mut AppState, p: &Project, problems: &[Finding]) 
         dock::filter(ui, "Filter parts", &mut s.library.query);
         let rows = rows(&s.library, p);
         if !rows.is_empty() {
-            if let Some(tree::Event::Select(id)) = tree::list(ui, &rows) {
+            let (names, mut step) = (s.library.own.names().to_vec(), None);
+            let hit = tree::list_with(ui, &rows, egui::Sense::click_and_drag(), |r, row| {
+                let hex = row.id.strip_prefix("part:").map(str::to_string);
+                if let Some(id) = hex.and_then(|x| PartId::try_from(x).ok()) {
+                    let thing = own::Thing::Project(id);
+                    step = own::offer(r, &row.label, thing, &names).or(step.take());
+                }
+            });
+            if let Some(tree::Event::Select(id)) = hit {
                 s.library.pick = Some(Pick::Row(id));
             }
+            s.library.own.step = step.or(s.library.own.step.take());
         } else if s.library.query.trim().is_empty() {
             let text = "This project has no parts yet. Place one in the schematic or take one from the installed libraries.";
             if dock::empty(ui, text, Some("Show installed parts")) {
@@ -150,6 +159,7 @@ fn left(ui: &mut egui::Ui, s: &mut AppState, p: &Project, problems: &[Finding]) 
 /// The installed and built-in parts; the selected one is read in the background and opened.
 fn installed(ui: &mut egui::Ui, s: &mut AppState) {
     let mut browser = std::mem::take(&mut s.library.browser);
+    browser.own = Some(s.library.own.names().to_vec());
     let add = parts_panel::list(ui, &mut browser, s, Scope::Installed);
     let l = &mut s.library;
     let id = browser.selected.as_ref().map(|r| r.id.clone());
@@ -160,6 +170,9 @@ fn installed(ui: &mut egui::Ui, s: &mut AppState) {
             l.opening
                 .ask(ui.ctx(), move || parts_panel::load(&row, &p, None));
         }
+    }
+    if let Some(step) = browser.wanted.take() {
+        l.own.step = Some(step);
     }
     if std::mem::take(&mut browser.open_preferences) {
         s.parts.open_preferences = true;
@@ -276,7 +289,16 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     }
     let problems = s.library.problems(&p);
     status(ui, s, &problems);
-    dock::left(ui, "library_left", |ui| left(ui, s, &p, &problems));
+    own::read(s);
+    dock::left(ui, "library_left", |ui| {
+        left(ui, s, &p, &problems);
+        // A part of a library that is dropped here goes into the project.
+        if let Some(own::Thing::Library(id)) =
+            own::dropped(ui, |t| matches!(t, own::Thing::Library(_)))
+        {
+            s.library.own.step = Some(own::Step::add(&id));
+        }
+    });
     // The fields come before the views: text is committed before a click changes the selection.
     dock::right(ui, "library_right", |ui| props::show(ui, s, &p));
     middle(ui, s, &p);
@@ -291,6 +313,9 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     }
     if let Some(id) = s.library.queued.take() {
         apply(s, &id);
+    }
+    if let Some(step) = s.library.own.step.take() {
+        own::run(s, step);
     }
 }
 
@@ -492,6 +517,28 @@ mod tests {
         assert_eq!(
             s.library.part().footprint.unwrap().pads[1].rot,
             Angle(45_000)
+        );
+    }
+    #[test]
+    fn a_table_from_a_spreadsheet_becomes_pins_in_one_step() {
+        let (ctx, mut s) = start();
+        s.library.pane = Pane::Pins;
+        s.library.cell = Some((0, 1));
+        frame(&ctx, &mut s, vec![]);
+        frame(
+            &ctx,
+            &mut s,
+            vec![Event::Paste("1\tA\n2\tB\n3\tC\tin\tright".into())],
+        );
+        let names: Vec<_> = s.library.part().pins.into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["A", "B", "C"], "{:?}", s.notice);
+        assert_eq!(s.library.drafts.last().unwrap().undo.len(), 1);
+        frame(&ctx, &mut s, vec![Event::Paste("4\t\tx\tnowhere".into())]);
+        assert!(
+            s.notice
+                .take()
+                .unwrap()
+                .starts_with("Nothing was pasted: Row 1")
         );
     }
     #[test]

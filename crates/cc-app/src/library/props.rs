@@ -9,7 +9,8 @@ use cc_look::Tokens;
 use cc_model::*;
 use cc_ui::dock;
 use cc_ui::forms::{
-    check_row, choice_row, figure_row, info_row, number_row, push_button, segmented_row, text_row,
+    check_row, choice_row, figure_row, icon_push, info_row, number_row, push_button, segmented_row,
+    text_row,
 };
 use cc_ui::shell::Tone;
 use egui::{Key, TextEdit, Ui};
@@ -164,6 +165,52 @@ fn part_rows(ui: &mut Ui, p: &mut Part) {
     }
 }
 /// "All units", "A", "B"…; only the first one for a part in one piece.
+/// Fields with rows of their own, or that only our libraries write.
+const KNOWN: [&str; 7] = [
+    "value",
+    "description",
+    "datasheet",
+    "footprint",
+    "library",
+    cc_library::own::VERSION,
+    cc_library::own::NOTE,
+];
+fn other_fields(ui: &mut Ui, p: &mut Part, new: &mut String, notice: &mut Option<String>) {
+    let known = |k: &str| KNOWN.iter().any(|x| x.eq_ignore_ascii_case(k));
+    let mut remove = None;
+    for (key, value) in p.fields.iter_mut().filter(|f| !known(f.0)) {
+        let size = egui::vec2(ui.available_width(), Tokens::CONTROL);
+        let side = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, side, |ui| {
+            if ui
+                .push_id(key, |ui| {
+                    icon_push(ui, "delete", &format!("Remove the field {key}"))
+                })
+                .inner
+            {
+                remove = Some(key.clone());
+            }
+            text_row(ui, key, value);
+        });
+    }
+    if let Some(key) = remove {
+        p.fields.remove(&key);
+    }
+    let entered = text_row(ui, "New field", new) && ui.input(|i| i.key_pressed(Key::Enter));
+    let name = new.trim().to_string();
+    let clicked = ui
+        .add_enabled_ui(!name.is_empty(), |ui| push_button(ui, "Add field", false))
+        .inner;
+    if name.is_empty() || !(entered || clicked) {
+        return;
+    }
+    if known(&name) || p.fields.keys().any(|k| k.eq_ignore_ascii_case(&name)) {
+        *notice = Some(format!("The part has a field {name} already."));
+        return;
+    }
+    p.fields.insert(name, String::new());
+    new.clear();
+}
 fn unit_names(part: &Part) -> Vec<String> {
     let all = (1..=part.unit_count()).map(|u| part.unit_title(u));
     std::iter::once("All units".to_string())
@@ -484,13 +531,13 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
         group(ui, |ui| add = push_button(ui, "Add to project", true));
     }
     let mut steps = (false, false);
-    let mut unit = None;
+    let (mut unit, mut refused) = (None, None);
     // The edit goes back into the unit it was read from.
     let shown = s.library.unit;
     // The text typed for one item must not appear in the fields of the next one.
     let id = d.map(|d| (d.id, d.base.name.clone()));
     ui.push_id((format!("{sel:?}"), id), |ui| {
-        let notice = &mut s.notice;
+        let notice = &mut refused;
         let l = &mut s.library;
         match sel {
             None if l.tool != Tool::Select => group(ui, |ui| {
@@ -501,6 +548,9 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
             }),
             None => {
                 group(ui, |ui| part_rows(ui, &mut part));
+                dock::section(ui, "Other fields", |ui| {
+                    other_fields(ui, &mut part, &mut l.new_field, notice);
+                });
                 dock::section(ui, "Units", |ui| unit = unit_rows(ui, l));
                 dock::section(ui, "Footprint", |ui| {
                     steps.0 = footprint_rows(ui, l, &mut part, notice);
@@ -537,6 +587,9 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
     let next = std::mem::replace(&mut s.library.unit, shown);
     s.library.edit(p, part);
     s.library.unit = next;
+    if let Some(text) = refused {
+        s.warn(text);
+    }
     if let Some(id) = unit {
         apply(s, id);
     }
@@ -551,10 +604,11 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
     }
 }
 /// The buttons under a form with steps. `Some(true)`: do it, `Some(false)`: close.
-pub(super) fn finish(ui: &mut Ui, label: &str) -> Option<bool> {
+pub(super) fn finish(ui: &mut Ui, label: &str, ready: bool) -> Option<bool> {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let go = push_button(ui, label, true);
+        let go = ui.add_enabled_ui(ready, |ui| push_button(ui, label, true));
+        let go = go.inner;
         let close = push_button(ui, "Close", false);
         go.then_some(true).or(close.then_some(false))
     })
@@ -570,7 +624,7 @@ fn import_form(ui: &mut Ui, s: &mut AppState, mut path: String) {
         text_row(ui, "Path", &mut path);
         let kinds = Pick::File("KiCad libraries", &["kicad_sym", "kicad_mod"]);
         browse(ui, s, kinds, &mut path);
-        done = finish(ui, "Import");
+        done = finish(ui, "Import", true);
     });
     s.library.panel = match done {
         Some(false) => Panel::Properties,
@@ -589,7 +643,7 @@ fn models_form(ui: &mut Ui, s: &mut AppState, mut path: String, mut found: Vec<(
         if text_row(ui, "Path", &mut path) && path != old {
             found.clear();
         }
-        done = finish(ui, "Read models");
+        done = finish(ui, "Read models", true);
         if browse(ui, s, crate::pick::SPICE, &mut path) {
             found.clear();
             done = Some(true);
@@ -627,10 +681,10 @@ fn models_form(ui: &mut Ui, s: &mut AppState, mut path: String, mut found: Vec<(
 fn array_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut a: Array) {
     let what = if a.pads { "pads" } else { "pins" };
     dock::title(ui, if a.pads { "Add pads" } else { "Add pins" }, None);
-    let mut done = None;
+    let (mut done, mut refused) = (None, None);
     ui.push_id(a.pads, |ui| {
         group(ui, |ui| {
-            let notice = &mut s.notice;
+            let notice = &mut refused;
             count_row(ui, "Columns", &mut a.columns);
             count_row(ui, "Rows", &mut a.rows);
             length_row(ui, "Pitch X", &mut a.pitch.x, 1, notice);
@@ -647,9 +701,12 @@ fn array_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut a: Array) {
                 ui.weak("Pins snap to the 1.27 mm grid.");
             }
             let n = a.columns.saturating_mul(a.rows);
-            done = finish(ui, &format!("Add {n} {what}"));
+            done = finish(ui, &format!("Add {n} {what}"), true);
         });
     });
+    if let Some(text) = refused {
+        s.warn(text);
+    }
     s.library.panel = if done == Some(false) {
         Panel::Properties
     } else {
@@ -685,7 +742,7 @@ fn span_row(ui: &mut Ui, label: &str, v: &mut wizard::Span, notice: &mut Option<
 fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
     dock::title(ui, "Footprint wizard", None);
     let old = w.clone();
-    let mut done = None;
+    let (mut done, mut refused) = (None, None);
     let mut i = Family::ALL.iter().position(|f| *f == w.family).unwrap_or(0);
     group(ui, |ui| {
         if choice_row(ui, "Package", &Family::ALL.map(Family::label), &mut i)
@@ -697,7 +754,7 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
     let f = w.family;
     ui.push_id(f.label(), |ui| {
         group(ui, |ui| {
-            let notice = &mut s.notice;
+            let notice = &mut refused;
             ui.weak("Dimensions from the datasheet in mm. A range is typed as 5.8-6.2.");
             let some = |ui: &mut Ui, counts: &[u32], pins: &mut u32| {
                 let mut i = counts.iter().position(|n| n == pins).unwrap_or(0);
@@ -783,6 +840,9 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
     if f.quad() && w.pins != old.pins && w.family == old.family {
         w.side = w.pins / 4;
     }
+    if let Some(text) = refused {
+        s.warn(text);
+    }
     let built = w.build();
     group(ui, |ui| {
         match &built {
@@ -801,10 +861,7 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
             }
             Err(e) => dock::note(ui, Tone::Error, e),
         }
-        ui.add_enabled_ui(built.is_ok(), |ui| done = finish(ui, "Use this footprint"));
-        if built.is_err() && push_button(ui, "Close the wizard", false) {
-            done = Some(false);
-        }
+        done = finish(ui, "Use this footprint", built.is_ok());
     });
     if w != old {
         s.library.footprint.fitted = false;

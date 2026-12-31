@@ -4,7 +4,7 @@ use super::geom::{Area, bounds, joints, overlap, symbol_box};
 use cc_geom::{dist, place};
 use cc_model::*;
 use egui::Align2;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 const PIN_TEXT: i64 = GRID * 7 / 10;
 /// Space between a label and what it belongs to.
@@ -47,10 +47,12 @@ pub(super) struct Scene {
 }
 fn child_names(p: &Project, sheet: &Sheet) -> Vec<Option<String>> {
     let name = |c: &SheetRef| {
-        let name = &p.sheets.get(&c.sheet)?.name;
-        Some(match c.repeat {
-            0 => name.clone(),
-            n => format!("{name} ({n} channels)"),
+        let s = p.sheets.get(&c.sheet)?;
+        let apart = s.apart.iter().filter(|n| (1..=c.repeat).contains(n));
+        Some(match usize::from(c.repeat) - apart.count() {
+            0 => s.name.clone(),
+            1 => format!("{} (1 channel)", s.name),
+            n => format!("{} ({n} channels)", s.name),
         })
     };
     sheet.children.iter().map(name).collect()
@@ -103,6 +105,9 @@ struct Labeler<'a> {
     taken: Cells,
     labels: Vec<Label>,
     owner: Item,
+    /// Where the labels of every item were, from the item's own place
+    was: HashMap<Item, VecDeque<(Pt, Align2)>>,
+    home: Pt,
 }
 impl Labeler<'_> {
     fn area(&self, at: Pt, anchor: Align2, text: &str, size: i64, ink: Ink) -> Area {
@@ -116,11 +121,14 @@ impl Labeler<'_> {
         let a = at - Pt::new(from(anchor.x(), w), from(anchor.y(), h));
         (a, a + Pt::new(w, h))
     }
-    /// Takes the first candidate that touches nothing, otherwise the one that touches the least.
+    /// Takes the first candidate that touches nothing, otherwise the one that touches the least. A label that was there
+    /// before stays as near to its old place as that allows.
     fn put(&mut self, text: &str, size: i64, ink: Ink, spots: &[(Pt, Align2)]) {
         if text.is_empty() {
             return;
         }
+        // They are asked for in the same order as before.
+        let was = self.was.get_mut(&self.owner).and_then(|v| v.pop_front());
         let area = |s: &(Pt, Align2)| self.area(s.0, s.1, text, size, ink);
         let Some(reach) = bounds(spots.iter().flat_map(|s| <[Pt; 2]>::from(area(s)))) else {
             return;
@@ -130,8 +138,17 @@ impl Labeler<'_> {
             let a = area(s);
             near.iter().filter(|b| overlap(a, **b)).count()
         };
+        let far = |s: &(Pt, Align2)| {
+            was.map_or((false, 0), |(q, anchor)| {
+                (anchor != s.1, dist(q + self.home, s.0) as i64)
+            })
+        };
         // Of equally good places, the first one is taken.
-        if let Some(s) = spots.iter().min_by_key(hits) {
+        let near_old = |s: &&(Pt, Align2)| {
+            let (turned, d) = far(s);
+            (hits(s), d, turned)
+        };
+        if let Some(s) = spots.iter().min_by_key(near_old) {
             let area = area(s);
             self.taken.push(area);
             self.labels.push(Label {
@@ -145,6 +162,10 @@ impl Labeler<'_> {
                 owner: self.owner.clone(),
             });
         }
+    }
+    fn own(&mut self, owner: Item, sheet: &Sheet) {
+        self.home = home(sheet, &owner);
+        self.owner = owner;
     }
     fn line(&mut self, a: Pt, b: Pt) {
         // A sloped line would block its whole bounding box, so it is cut into short pieces.
@@ -265,6 +286,18 @@ fn around((a, b): Area) -> Vec<(Pt, Align2)> {
     }
     out
 }
+/// What the labels of an item keep their distance to.
+fn home(sheet: &Sheet, item: &Item) -> Pt {
+    match item {
+        Item::Symbol(_, k) => sheet.symbols.get(k).map(|y| y.at),
+        Item::Sheet(_, k) => {
+            let mut all = sheet.children.iter();
+            all.find(|c| c.sheet == *k).map(|c| c.at)
+        }
+        _ => None,
+    }
+    .unwrap_or_default()
+}
 impl Scene {
     /// The wire's path when the scene was made.
     pub fn path_of(&self, id: &WireId) -> Option<&Vec<Pt>> {
@@ -278,11 +311,35 @@ impl Scene {
                 .all(|(id, q)| p.parts.get(id) == q.as_ref())
             && self.children == child_names(p, sheet)
     }
-    pub fn new(p: &Project, id: SheetId, sheet: &Sheet, measure: Measure) -> Self {
+    pub fn new(
+        p: &Project,
+        id: SheetId,
+        sheet: &Sheet,
+        measure: Measure,
+        old: Option<&Scene>,
+    ) -> Self {
         use Align2 as A;
         let (dots, open) = joints(p, sheet);
         let children = child_names(p, sheet);
+        let mut was: HashMap<Item, VecDeque<(Pt, Align2)>> = HashMap::new();
+        for l in old.iter().flat_map(|o| &o.labels) {
+            // One that was turned gets the places that suit it now.
+            if let (Item::Symbol(_, k), Some(o)) = (&l.owner, old) {
+                let look = |s: &Sheet| {
+                    let y = s.symbols.get(k)?;
+                    Some((y.part, y.unit, y.rot, y.mirror))
+                };
+                if look(&o.sheet) != look(sheet) {
+                    continue;
+                }
+            }
+            let home = old.map_or(Pt::default(), |o| home(&o.sheet, &l.owner));
+            let own = was.entry(l.owner.clone()).or_default();
+            own.push_back((l.at - home, l.anchor));
+        }
         let mut l = Labeler {
+            was,
+            home: Pt::default(),
             measure,
             taken: Cells::default(),
             labels: Vec::new(),
@@ -306,13 +363,13 @@ impl Scene {
             }
         }
         for (k, y) in &sheet.symbols {
-            l.owner = Item::Symbol(id, *k);
+            l.own(Item::Symbol(id, *k), sheet);
             if let Some(part) = known(y).filter(|_| labelled(y)) {
                 part.pins.iter().for_each(|n| l.pin(&part, y, n));
             }
         }
         for c in &sheet.children {
-            l.owner = Item::Sheet(id, c.sheet);
+            l.own(Item::Sheet(id, c.sheet), sheet);
             for (name, at) in &c.ports {
                 let (a, b) = (*at - c.at, c.at + c.size - *at);
                 let (dx, dy) = (Pt::new(GAP * 2, 0), Pt::new(0, GAP * 2));
@@ -334,7 +391,7 @@ impl Scene {
         let solid = children_at.chain(boxes.iter().map(|x| x.1));
         solid.for_each(|a| l.taken.push(a));
         for (k, w) in &sheet.wires {
-            l.owner = Item::Wire(id, *k);
+            l.own(Item::Wire(id, *k), sheet);
             let Some(name) = &w.net_name else { continue };
             let mut spots = Vec::new();
             for f in [2, 1, 3] {
@@ -359,7 +416,7 @@ impl Scene {
         }
         for (c, name) in sheet.children.iter().zip(&children) {
             let spots = around((c.at, c.at + c.size));
-            l.owner = Item::Sheet(id, c.sheet);
+            l.own(Item::Sheet(id, c.sheet), sheet);
             l.put(
                 name.as_deref().unwrap_or("Missing sheet"),
                 GRID,
@@ -369,7 +426,7 @@ impl Scene {
         }
         for ((k, y), (_, area)) in sheet.symbols.iter().zip(&boxes) {
             let Some(part) = known(y) else { continue };
-            l.owner = Item::Symbol(id, *k);
+            l.own(Item::Symbol(id, *k), sheet);
             let spots = around(*area);
             if part.prefix == "#PWR" {
                 l.put(&part.name, GRID, Ink::Net, &spots);

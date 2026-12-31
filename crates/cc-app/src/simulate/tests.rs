@@ -59,7 +59,8 @@ fn numbers_and_form() {
         kind,
         ..Default::default()
     };
-    assert!([0, 1, 2, 3, 6].iter().all(|k| form(*k).analysis().is_ok()));
+    assert!([0, 1, 2, 6].iter().all(|k| form(*k).analysis().is_ok()));
+    assert!(form(3).analysis().unwrap_err().contains("source"));
     assert!(form(4).analysis().unwrap_err().contains("output"));
     let bad = Form {
         tran: ["0", "1", "0"].map(Into::into),
@@ -360,7 +361,8 @@ fn every_analysis_and_repetition_from_the_form() {
             s.sim.form.kind = kind;
             s.sim.form.repeat = repeat;
             s.sim.form.output = "out".into();
-            s.sim.form.vary.clone_from(&part);
+            s.sim.form.vary[0].what.clone_from(&part);
+            s.sim.form.vary[0].range = ["1k", "10k", "10"].map(Into::into);
             s.sim.form.tran = ["2u", "3m", "0"].map(Into::into);
             s.sim.form.random[0] = "15".into();
             s.sim.form.fft = ["5u", "5m", "0"].map(Into::into);
@@ -414,4 +416,331 @@ fn the_form_of_a_source_changes_its_value() {
         assert_eq!(h.sees("Rise time"), i == 0);
         h.shot(&format!("source-{i}"));
     }
+}
+
+#[test]
+fn the_form_and_the_project_have_the_same_analysis() {
+    use cc_model::{Analysis, AnalysisId};
+    let ctx = egui::Context::default();
+    let with = |a: Option<Analysis>| {
+        let mut p = samples::divider();
+        p.analyses = a.map(|a| (AnalysisId(1), a)).into_iter().collect();
+        AppState::new(cc_engine::Session::new(p))
+    };
+    let stored = |s: &AppState| s.session.project().analyses.values().next().cloned();
+    let (output, source) = ("out".to_string(), "V1".to_string());
+    let all = [
+        Analysis::Op,
+        Analysis::Transient {
+            step: 2e-3,
+            stop: 3.0,
+            start: 1.0 / 3.0,
+        },
+        Analysis::Ac {
+            points_per_decade: 50,
+            from_hz: 10.0,
+            to_hz: 1.23456789e5,
+        },
+        Analysis::DcSweep {
+            source: source.clone(),
+            from: -1.0,
+            to: 1.0,
+            step: 0.1,
+        },
+        Analysis::Noise {
+            output: output.clone(),
+            source: source.clone(),
+            points_per_decade: 7,
+            from_hz: 0.1,
+            to_hz: 1e9,
+        },
+        Analysis::TransferFunction { output, source },
+        Analysis::Fft {
+            step: 1e-6,
+            stop: 1e-2,
+            start: 0.0,
+            window: "flattop".into(),
+        },
+    ];
+    for (kind, a) in all.into_iter().enumerate() {
+        let mut s = with(Some(a.clone()));
+        for _ in 0..3 {
+            frame(&ctx, &mut s, vec![]);
+        }
+        assert_eq!((s.sim.form.kind, s.sim.form.analysis()), (kind, Ok(a)));
+        assert_eq!(s.session.undo_depth(), 0);
+    }
+    // What the user sets is stored once and can be undone; the form follows.
+    let mut s = with(None);
+    frame(&ctx, &mut s, vec![]);
+    assert_eq!((stored(&s), s.session.undo_depth()), (None, 0));
+    action(&mut s, "sim.ac");
+    frame(&ctx, &mut s, vec![]);
+    frame(&ctx, &mut s, vec![]);
+    assert!(matches!(stored(&s), Some(Analysis::Ac { .. })) && s.session.undo_depth() == 1);
+    s.run("edit.undo", json!({}));
+    frame(&ctx, &mut s, vec![]);
+    assert_eq!((s.sim.form.kind, stored(&s)), (1, None));
+    // What cannot be shown is said, stays, and is not run as something else.
+    let fft = |window: &str| Analysis::Fft {
+        step: 1e-6,
+        stop: 1e-2,
+        start: 0.0,
+        window: window.into(),
+    };
+    let sweep = |source: &str| Analysis::DcSweep {
+        source: source.into(),
+        from: 0.0,
+        to: 1.0,
+        step: 0.1,
+    };
+    for a in [fft("kaiser"), sweep("")] {
+        let mut s = with(Some(a.clone()));
+        frame(&ctx, &mut s, vec![]);
+        assert!(s.sim.form.problem.is_some());
+        run(&mut s);
+        assert!(s.work.is_none() && s.notice.as_ref().unwrap().contains("cannot be used"));
+        assert_eq!((stored(&s), s.session.undo_depth()), (Some(a), 0));
+        action(&mut s, "sim.op");
+        frame(&ctx, &mut s, vec![]);
+        assert_eq!(
+            (stored(&s), s.sim.form.problem.clone()),
+            (Some(Analysis::Op), None)
+        );
+    }
+    let mut s = with(Some(sweep("V9")));
+    assert!(frame(&ctx, &mut s, vec![]).contains("V9 is not in the schematic"));
+    assert_eq!(stored(&s), Some(sweep("V9")));
+}
+/// The files of the start page.
+const EXAMPLES: [&str; 3] = [
+    include_str!("../shell/examples/blinker.json"),
+    include_str!("../shell/examples/filter.json"),
+    include_str!("../shell/examples/board.json"),
+];
+fn example(n: usize, x: &str) -> AppState {
+    let dir = std::env::temp_dir().join(format!(
+        "cc-form-{n}-{}-{}",
+        String::from(cc_model::SheetId::new()),
+        std::process::id()
+    ));
+    let files: std::collections::BTreeMap<String, Value> = serde_json::from_str(x).unwrap();
+    for (name, content) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content.to_string()).unwrap();
+    }
+    let mut s = state();
+    s.run("project.open", json!({"path": dir}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    s
+}
+/// What a new user does: open an example, press Run.
+#[test]
+fn the_examples_show_what_they_promise() {
+    if cc_spice::version().is_none() {
+        return;
+    }
+    for (n, x) in EXAMPLES.into_iter().enumerate() {
+        let mut s = example(n, x);
+        let before = s.session.revision();
+        run_now(&mut s);
+        assert_eq!(s.session.revision(), before);
+        let d = s.sim.data.as_ref().unwrap();
+        if n == 1 {
+            let y = &d.vectors["v(out)"];
+            let gain = |f| cc_spice::measure::sample(&d.x, y, f).unwrap();
+            assert!((0.65..0.8).contains(&gain(1e3)) && gain(1e4) < 0.02);
+        } else {
+            let red = &d.vectors["v(red)"];
+            let flips = red.windows(2).filter(|w| (w[0] < 1.5) != (w[1] < 1.5));
+            assert!((4..40).contains(&flips.count()), "example {n}");
+        }
+    }
+}
+
+#[test]
+fn a_range_starts_from_the_present_value() {
+    let ctx = egui::Context::default();
+    let mut s = state();
+    s.sim.form.repeat = 1;
+    let show = |s: &mut AppState, what: &str| {
+        s.sim.form.vary[0].what = what.into();
+        frame(&ctx, s, vec![]);
+        let v = &s.sim.form.vary[0];
+        let [a, b] = [0, 1].map(|i| number(&v.range[i]).unwrap());
+        (a, b, v.log)
+    };
+    let r1 = cc_spice::study::present(s.session.project(), "R1").unwrap();
+    let (a, b, log) = show(&mut s, "R1");
+    assert!((a / r1 - 0.1).abs() < 1e-4 && (b / r1 - 10.0).abs() < 1e-3 && log);
+    assert_eq!(show(&mut s, "Temperature"), (-40.0, 85.0, false));
+    let (a, b, log) = show(&mut s, "V1");
+    assert!(a == 0.0 && b > 0.0 && !log);
+    // A range that the user typed stays.
+    s.sim.form.vary[0].range[1] = "7".into();
+    assert_eq!(show(&mut s, "Temperature"), (0.0, 7.0, false));
+}
+#[test]
+fn saved_measurements_have_a_position() {
+    let mut s = state();
+    finish_now(&mut s, &transient());
+    s.sim.side = 1;
+    let mut h = crate::pcb::tests::hand::Hand::new(s, tabs, action, show, "sim.run");
+    let save = |h: &mut crate::pcb::tests::hand::Hand| {
+        h.go(pos2(1150.0, 400.0));
+        h.wheel(-2000.0);
+        h.wait(20);
+        h.press("Save measurement");
+    };
+    h.s.sim.new_measure = saved::Draft::of("half", 0, "v(out)", ["1.5m", ""]);
+    save(&mut h);
+    h.s.sim.new_measure = saved::Draft::of("", 2, "v(out)", ["0", "1m"]);
+    save(&mut h);
+    let all = h.s.session.project().measurements.clone();
+    assert_eq!((all[0].at, all[0].from), (Some(1.5e-3), None));
+    assert_eq!((all[1].from, all[1].to), (Some(0.0), Some(1e-3)));
+    assert_eq!(all[1].name, "Maximum of v(out) from 0 to 1m");
+    h.wait(3);
+    assert!(h.sees("3 V") && h.sees("2 V"), "{}", h.all());
+    h.s.sim.new_measure = saved::Draft::of("x", 2, "v(out)", ["2m", "1m"]);
+    save(&mut h);
+    assert!(h.said.contains("greater"));
+    assert_eq!(h.s.session.project().measurements.len(), 2);
+}
+/// Two values, a goal, an impedance, an eye, X-Y, power and the tables. Needs ngspice.
+#[test]
+fn the_newer_views_from_the_form() {
+    if cc_spice::version().is_none() {
+        return;
+    }
+    let mut s = state();
+    let top = json!({"name": "Top", "kind": "max", "signal": "v(out)"});
+    s.run("measure.set", top);
+    let mut h = crate::pcb::tests::hand::Hand::new(s, tabs, action, show, "sim.run");
+    h.wait(2);
+    let done = |h: &mut crate::pcb::tests::hand::Hand, name: &str| {
+        run_now(&mut h.s);
+        h.wait(3);
+        let sim = &h.s.sim;
+        assert!(
+            !sim.failure && sim.data.is_some(),
+            "{name}: {:?} {:?}",
+            h.s.notice,
+            sim.log
+        );
+        h.shot(name);
+    };
+    let vary = |h: &mut crate::pcb::tests::hand::Hand, i: usize, what: &str, range: [&str; 3]| {
+        h.s.sim.form.vary[i].what = what.into();
+        h.wait(1);
+        h.s.sim.form.vary[i].range = range.map(Into::into);
+        h.s.sim.form.vary[i].log = false;
+    };
+    h.s.sim.form.kind = 0;
+    h.s.sim.form.repeat = 1;
+    h.s.sim.form.two = true;
+    vary(&mut h, 0, "R1", ["1k", "5k", "9"]);
+    vary(&mut h, 1, "V1", ["2", "10", "5"]);
+    done(&mut h, "two-values");
+    let f = h.s.sim.family.as_ref().unwrap();
+    assert_eq!((f.runs.len(), h.s.sim.signals.len()), (45, 5));
+    assert!(f.runs_csv().lines().count() == 46 && f.statistics_csv().contains("Top,V,45,"));
+    assert!(f.curves_csv(&[]).is_err());
+    h.s.sim.form.repeat = 3;
+    h.s.sim.form.goal = "0.5".into();
+    h.s.sim.form.measure = "Top".into();
+    vary(&mut h, 0, "V1", ["0", "10", "9"]);
+    done(&mut h, "goal");
+    assert!(
+        h.said.contains("gives") && h.s.sim.log.iter().any(|e| e.text.contains("gives")),
+        "{:?}",
+        h.said
+    );
+    h.s.sim.form.kind = 2;
+    h.s.sim.form.repeat = 4;
+    h.s.sim.form.output = "out".into();
+    done(&mut h, "impedance");
+    assert_eq!(h.s.sim.signal("z(out)").unwrap().unit, "dBΩ");
+    assert!(h.s.sim.shown("z(out)"));
+    // A square wave for the eye.
+    let ids: Vec<_> = {
+        let all =
+            h.s.session
+                .project()
+                .sheets
+                .values()
+                .flat_map(|q| &q.symbols);
+        all.filter(|y| y.1.designator == "V1")
+            .map(|y| *y.0)
+            .collect()
+    };
+    let value = json!({"value": "PULSE(0 5 0 20u 20u 80u 200u)"});
+    h.s.run("schematic.set_fields", json!({"ids": ids, "fields": value}));
+    h.s.sim.form.kind = 1;
+    h.s.sim.form.repeat = 0;
+    h.s.sim.form.tran = ["1u", "4m", "0"].map(Into::into);
+    h.s.sim.side = 1;
+    h.s.sim.view.kind = 2;
+    h.s.sim.view.bit.clear();
+    done(&mut h, "eye");
+    assert!(
+        h.sees("Eye height") && !h.s.sim.power.rows.is_empty(),
+        "{}",
+        h.all()
+    );
+    assert!((number(&h.s.sim.view.bit).unwrap() - 1e-4).abs() < 1e-6);
+    assert!(!h.sees("closed"), "{}", h.all());
+    h.s.sim.view.kind = 1;
+    h.s.sim.view.x = "v(in)".into();
+    h.wait(3);
+    h.shot("xy");
+}
+
+/// A search keeps no curves, which is not the same as curves that are zero.
+#[test]
+fn a_search_in_an_ac_analysis_shows_its_own_curve() {
+    if cc_spice::version().is_none() {
+        return;
+    }
+    let mut s = example(1, EXAMPLES[1]);
+    let corner = json!({"name": "corner", "kind": "upper_corner", "signal": "v(out)"});
+    s.run("measure.set", corner);
+    follow(&mut s);
+    let f = &mut s.sim.form;
+    (f.repeat, f.measure, f.goal) = (3, "corner".into(), "2k".into());
+    f.vary[0].what = "C2".into();
+    f.vary[0].range = ["1n", "100n", "10"].map(Into::into);
+    f.vary[0].log = true;
+    run_now(&mut s);
+    let sim = &s.sim;
+    assert!(!sim.log.iter().any(|e| e.text == NO_AC), "{:?}", sim.log);
+    assert!(
+        s.notice.as_ref().unwrap().contains("C2 = 4.0"),
+        "{:?}",
+        s.notice
+    );
+    assert!(sim.kind() == Some(Kind::Sweep) && sim.shown("corner"));
+}
+/// Only the request is looked at: nothing here reaches the clipboard of the computer.
+#[test]
+fn copy_picture_asks_for_one_picture() {
+    let ctx = egui::Context::default();
+    let mut s = state();
+    finish_now(&mut s, &transient());
+    frame(&ctx, &mut s, vec![]);
+    let asked = |s: &mut AppState| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 640.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| show(ui, s));
+        out.textures_delta.clear();
+        let all = out.viewport_output.values().flat_map(|v| &v.commands);
+        all.filter(|c| matches!(c, egui::ViewportCommand::Screenshot(_)))
+            .count()
+    };
+    assert_eq!(asked(&mut s), 0);
+    action(&mut s, "sim.picture");
+    assert_eq!([asked(&mut s), asked(&mut s)], [1, 0]);
 }

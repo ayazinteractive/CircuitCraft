@@ -134,8 +134,8 @@ pub fn model(text: &str, name: &str, part: &Part) -> Result<SpiceModel, String> 
     };
     if nodes.len() < block.pins.len() {
         return Err(format!(
-            "{name} has {} pins, but the part has only {}.",
-            block.pins.len(),
+            "{name} has {}, but the part has only {}.",
+            cc_look::text::count(block.pins.len(), "pin"),
             nodes.len()
         ));
     }

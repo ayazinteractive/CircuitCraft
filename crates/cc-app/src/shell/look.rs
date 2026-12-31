@@ -420,7 +420,7 @@ fn parts() {
         u.app.action("part.new");
         u.app.action("part.wizard");
         settle(&mut u);
-        for family in ["Moulded body (tantalum, SMA)", "SOT-223", "QFN", "BGA"] {
+        for family in ["Molded body (tantalum, SMA)", "SOT-223", "QFN", "BGA"] {
             let now = u.texts.iter().any(|t| t.0 == "Chip (R, C, L)");
             let old = if now { "Chip (R, C, L)" } else { "Package" };
             u.click_text(old);

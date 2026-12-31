@@ -94,6 +94,14 @@ fn board_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
         let zones = b.zones.values().filter(|z| !board::is_teardrop(z));
         forms::info_row(ui, "Zones", &count(zones.count()));
     });
+    dock::section(ui, "Vias", |ui| {
+        let own = b.finish.vias;
+        let all = || std::iter::once(own);
+        if let Some(f) = finish_rows(ui, all, Some(ViaFinish::default()), "Default") {
+            s.run("board.finish", json!({"vias": f}));
+        }
+        ui.label(own.done().words());
+    });
     dock::section(ui, "Setup", |ui| {
         ui.horizontal_wrapped(|ui| {
             for (text, id) in [("Rules", "window.rules"), ("Layer stack", "window.stackup")] {
@@ -224,7 +232,14 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
             && let Some((y, id)) = symbol(f).zip(f.symbol)
         {
             let mut name = y.designator.clone();
-            if forms::text_row(ui, "Designator", &mut name) && name != y.designator {
+            let own = p.sheets.values().any(|x| x.symbols.contains_key(&id));
+            if !own {
+                // Every channel has its name from the one drawing.
+                forms::info_row(ui, "Designator", &name);
+                if forms::push_button(ui, "Rename in the drawing", false) {
+                    show_in_schematic(s);
+                }
+            } else if forms::text_row(ui, "Designator", &mut name) && name != y.designator {
                 let q = json!({"id": id, "key": "designator", "value": name.trim()});
                 s.batch(&[
                     ("schematic.set_field".into(), q),
@@ -313,12 +328,80 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
                 forms::info_row(ui, &q.number, net);
             }
             if f.footprint.pads.len() > 64 {
-                ui.label(format!("{} more pins", f.footprint.pads.len() - 64));
+                ui.label(cc_look::text::count(
+                    f.footprint.pads.len() - 64,
+                    "more pin",
+                ));
             }
         });
     }
 }
 
+/// Solder mask and filling of vias; the parameters of the command when something was chosen. `usual`: what a via
+/// gets that says nothing.
+pub(super) fn finish_rows<I: Iterator<Item = ViaFinish>>(
+    ui: &mut Ui,
+    all: impl Fn() -> I,
+    usual: Option<ViaFinish>,
+    unsaid: &str,
+) -> Option<Value> {
+    const SIDE: [&str; 2] = ["covered", "open"];
+    const HOLE: [&str; 4] = ["empty", "plugged", "filled", "capped"];
+    let done = usual.map(ViaFinish::done);
+    let side = |c: Option<Cover>| c.map_or(0, |c| 1 + usize::from(c == Cover::Open));
+    let hole = |h: Option<Hole>| h.map_or(0, |h| 1 + h as usize);
+    /// The label, the parameter, the choice now, the usual one, and the words.
+    type Row<'a> = (
+        &'a str,
+        &'a str,
+        Option<usize>,
+        Option<usize>,
+        &'a [&'a str],
+    );
+    let rows: [Row; 3] = [
+        (
+            "Mask, front",
+            "front",
+            same(all().map(|f| side(f.front))),
+            done.map(|d| usize::from(d.open[0])),
+            &SIDE,
+        ),
+        (
+            "Mask, back",
+            "back",
+            same(all().map(|f| side(f.back))),
+            done.map(|d| usize::from(d.open[1])),
+            &SIDE,
+        ),
+        (
+            "Hole",
+            "hole",
+            same(all().map(|f| hole(f.hole))),
+            done.map(|d| d.hole as usize),
+            &HOLE,
+        ),
+    ];
+    let mut out = None;
+    for (label, key, now, base, words) in rows {
+        let base = base.map_or(String::new(), |i| format!(": {}", words[i]));
+        let first = format!("{unsaid}{base}");
+        let names = words.iter().map(|w| match *w {
+            "covered" => "Covered",
+            "open" => "Open",
+            "empty" => "Empty",
+            "plugged" => "Plugged",
+            "filled" => "Filled",
+            _ => "Filled and capped",
+        });
+        let names: Vec<&str> = std::iter::once(first.as_str()).chain(names).collect();
+        let mut i = now.unwrap_or(usize::MAX);
+        if forms::choice_row(ui, label, &names, &mut i) {
+            let word = i.checked_sub(1).and_then(|i| words.get(i));
+            out = Some(json!({key: word.unwrap_or(&"default")}));
+        }
+    }
+    out
+}
 /// Tracks, vias, or both.
 fn copper_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
     let tracks: Vec<_> = (sel.iter())
@@ -348,9 +431,11 @@ fn copper_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
         .chain(vias.iter().map(|v| &v.net));
     let net = same(nets.clone()).cloned().flatten();
     let copper: Vec<_> = copper_layers(b).collect();
+    let p = s.session.project().clone();
+    let rules = p.via_rules();
     let mut q = json!({});
-    let mut change = |key: &str, v: Value| q[key] = v;
     dock::rows(ui, |ui| {
+        let mut change = |key: &str, v: Value| q[key] = v;
         ui.add_enabled_ui(locked == Some(false), |ui| {
             let mut now = net.clone();
             if net_row(ui, "Net", &mut now) {
@@ -404,7 +489,15 @@ fn copper_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
             };
             let text = same(vias.iter().map(|v| kind(v))).unwrap_or("Mixed");
             forms::info_row(ui, "Type", text);
-            forms::info_row(ui, "Solder mask", "covered, but open in a pad");
+            ui.add_enabled_ui(locked == Some(false), |ui| {
+                let own = || vias.iter().map(|v| v.finish);
+                let usual = same(vias.iter().map(|v| rules.base(v.net.as_ref())));
+                if let Some(f) = finish_rows(ui, own, usual, "Default") {
+                    q["finish"] = f;
+                }
+            });
+            let done = same(vias.iter().map(|v| rules.of(v).words())).unwrap_or("Mixed");
+            ui.label(done);
             if !vias.iter().all(outer) {
                 ui.label("Blind and buried vias cost more. Ask the board maker first.");
             }

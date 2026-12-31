@@ -50,6 +50,10 @@ pub(crate) fn libraries(s: &AppState) -> Libraries {
 
 #[derive(Default)]
 pub struct PartsPanel {
+    /// Set where rows have a menu and can be dragged: the names of the user's own libraries.
+    pub(crate) own: Option<Vec<String>>,
+    /// What was chosen in the menu of a row.
+    pub(crate) wanted: Option<crate::library::Step>,
     /// The user asked for Preferences; the shell opens them and clears this.
     pub open_preferences: bool,
     query: String,
@@ -357,7 +361,7 @@ fn status(ui: &mut Ui, panel: &PartsPanel, state: Libraries, tk: &Tokens) {
             ui.label(small(format!("{} {unit}", thousands(n))));
             let bad = cc_library::shared().map_or(0, |x| x.problems.len());
             if bad > 0 {
-                let text = RichText::new(format!("{bad} files not read"))
+                let text = RichText::new(format!("{} not read", cc_look::text::count(bad, "file")))
                     .size(Tokens::SMALL)
                     .color(tk.warning);
                 ui.label(text).on_hover_ui(|ui| {
@@ -439,7 +443,16 @@ fn results(ui: &mut Ui, panel: &mut PartsPanel, height: f32) -> bool {
             for i in first..last {
                 let Some(row) = panel.rows.get(i) else { break };
                 let selected = panel.selected.as_ref().is_some_and(|x| x.id == row.id);
-                let r = show_row(ui, &tk, row, row_rect(i), selected);
+                let sense = match &panel.own {
+                    Some(_) => Sense::click_and_drag(),
+                    None => Sense::click(),
+                };
+                let r = show_row(ui, &tk, row, row_rect(i), selected, sense);
+                if let Some(own) = &panel.own {
+                    let thing = crate::library::Thing::Library(row.id.clone());
+                    let step = crate::library::offer(&r, &row.name, thing, own);
+                    panel.wanted = step.or(panel.wanted.take());
+                }
                 if r.clicked() {
                     pick = Some(row.clone());
                 }
@@ -460,8 +473,15 @@ fn results(ui: &mut Ui, panel: &mut PartsPanel, height: f32) -> bool {
     }
     open
 }
-fn show_row(ui: &Ui, tk: &Tokens, row: &Row, rect: Rect, selected: bool) -> egui::Response {
-    let r = ui.interact(rect, ui.scope_id().with(&row.id), Sense::click());
+fn show_row(
+    ui: &Ui,
+    tk: &Tokens,
+    row: &Row,
+    rect: Rect,
+    selected: bool,
+    sense: Sense,
+) -> egui::Response {
+    let r = ui.interact(rect, ui.scope_id().with(&row.id), sense);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &row.name));
     let p = ui.painter();
     if selected {

@@ -8,6 +8,7 @@ mod pictures;
 mod raster;
 mod scene;
 use cc_look::{EdaTokens, Tokens};
+pub use cc_model::MaskColor;
 use cc_model::{FootprintId, Project};
 use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Stroke, Vec2, vec2};
 use egui_wgpu::{RenderState, wgpu};
@@ -20,33 +21,22 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::{Arc, Mutex};
 
 /// Colors of the solder mask; the silkscreen follows. Real materials, so the same in both themes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MaskColor {
-    #[default]
-    Green,
-    Black,
-    White,
-    Blue,
-    Red,
-}
-impl MaskColor {
-    pub const ALL: [(MaskColor, &'static str); 5] = [
-        (MaskColor::Green, "Green"),
-        (MaskColor::Black, "Black"),
-        (MaskColor::White, "White"),
-        (MaskColor::Blue, "Blue"),
-        (MaskColor::Red, "Red"),
-    ];
-    /// Over laminate, and over copper.
-    fn pair(self) -> [Color32; 2] {
-        let c = Color32::from_rgb;
-        match self {
-            MaskColor::Green => [c(24, 84, 54), c(40, 116, 74)],
-            MaskColor::Black => [c(30, 31, 34), c(52, 53, 57)],
-            MaskColor::White => [c(226, 227, 224), c(203, 205, 202)],
-            MaskColor::Blue => [c(24, 58, 118), c(42, 86, 156)],
-            MaskColor::Red => [c(134, 30, 34), c(170, 48, 48)],
-        }
+pub const MASKS: [(MaskColor, &str); 5] = [
+    (MaskColor::Green, "Green"),
+    (MaskColor::Black, "Black"),
+    (MaskColor::White, "White"),
+    (MaskColor::Blue, "Blue"),
+    (MaskColor::Red, "Red"),
+];
+/// Over laminate, and over copper.
+fn mask_pair(mask: MaskColor) -> [Color32; 2] {
+    let c = Color32::from_rgb;
+    match mask {
+        MaskColor::Green => [c(24, 84, 54), c(40, 116, 74)],
+        MaskColor::Black => [c(30, 31, 34), c(52, 53, 57)],
+        MaskColor::White => [c(226, 227, 224), c(203, 205, 202)],
+        MaskColor::Blue => [c(24, 58, 118), c(42, 86, 156)],
+        MaskColor::Red => [c(134, 30, 34), c(170, 48, 48)],
     }
 }
 
@@ -67,6 +57,10 @@ pub struct State {
     pub pitch: f32,
     pub zoom: f32,
     pub show_parts: bool,
+    /// Also the parts that are not fitted.
+    pub show_absent: bool,
+    /// Parts without a body, because they are not fitted.
+    pub absent: BTreeSet<FootprintId>,
     /// The point of the view plane (mm, y up) in the middle of the picture.
     pub pan: [f32; 2],
     /// Fit the picture into the view on the next frame.
@@ -107,6 +101,8 @@ impl Default for State {
             pitch: 0.9,
             zoom: 1.0,
             show_parts: true,
+            show_absent: false,
+            absent: BTreeSet::new(),
             pan: [0.0; 2],
             fit: true,
             fit_selected: false,
@@ -160,6 +156,8 @@ struct Cache {
     gpu: Option<Arc<Mutex<gpu::Gpu>>>,
     /// This card failed; it is not asked again.
     refused: Option<wgpu::Device>,
+    /// The view when the whole board was last fitted into it.
+    fitted: Option<(f32, f32, f32, [f32; 2])>,
     /// The point that stays in place while the view turns.
     pivot: Option<[f32; 3]>,
 }
@@ -171,7 +169,7 @@ fn colors(e: &EdaTokens, mask: MaskColor, tin: bool, transparent: bool) -> Color
     } else {
         Color32::from_rgb(212, 180, 104)
     };
-    let [mut bare, copper] = mask.pair();
+    let [mut bare, copper] = mask_pair(mask);
     if transparent {
         // As a tint a dark mask would vanish on a dark background.
         bare = copper.lerp_to_gamma(Color32::WHITE, 0.25);
@@ -384,12 +382,25 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     }
     let (_, mut texels, mut scene) = held.unwrap_or_else(|| {
         let texels = if card.is_some() { 0 } else { TEXELS.0 };
-        (p.clone(), texels, Arc::new(scene::build(b, texels)))
+        (
+            p.clone(),
+            texels,
+            Arc::new(scene::build(b, &p.via_rules(), texels)),
+        )
     });
     let paths = || {
         let all = b.footprints.values().flat_map(|f| &f.footprint.models);
         all.map(|m| m.path.as_str())
     };
+    let mut absent = BTreeSet::new();
+    if !s.show_absent {
+        let out = cc_fab::not_fitted(p);
+        let all = b.footprints.iter();
+        absent.extend(
+            all.filter(|(_, f)| !cc_fab::is_fitted(f, &out))
+                .map(|(id, _)| *id),
+        );
+    }
     // The version is read first: a body that arrives meanwhile causes one more round, not a lost one.
     let locate = s.locate;
     let parts = |tolerance: f64| {
@@ -402,13 +413,17 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
         (
             version,
             tolerance,
-            Arc::new(scene::bodies(b, &scene, known)),
+            Arc::new(scene::bodies(b, &scene, known, &absent)),
         )
     };
     let held = s.cache.bodies.take();
     let tolerance = held.as_ref().map_or(models::COARSE, |h| h.1);
-    let held = held.filter(|h| !fresh && h.0 == models::version());
+    let same = s.absent == absent;
+    s.absent.clone_from(&absent);
+    let held = held.filter(|h| !fresh && same && h.0 == models::version());
     let mut new = held.is_none();
+    // Tall bodies that arrive later still fit, unless the user has moved the view since.
+    s.fit |= new && !fresh && s.cache.fitted == Some((s.yaw, s.pitch, s.zoom, s.pan));
     let mut bodies = held.unwrap_or_else(|| parts(tolerance));
     let notes = [&scene.notes[..], &bodies.2.notes].concat();
     if s.notes != notes || s.size != scene.size {
@@ -426,7 +441,9 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     }
     let size = [r.width(), r.height()];
     if s.fit || s.fit_selected {
+        let all = s.fit;
         fit(s, &scene, &bodies.2, size);
+        s.cache.fitted = all.then_some((s.yaw, s.pitch, s.zoom, s.pan));
     }
     let moving = navigate(ui, &resp, s, &scene, &bodies.2) | compass(ui, r, s, &scene);
 
@@ -463,7 +480,7 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     let want = (cam.scale * scene.diagonal * 2.0) as usize;
     let want = want.clamp(TEXELS.0, TEXELS.1).next_power_of_two();
     if want > texels && texels > 0 {
-        (texels, scene) = (want, Arc::new(scene::build(b, want)));
+        (texels, scene) = (want, Arc::new(scene::build(b, &p.via_rules(), want)));
         fresh = true;
     }
     let hidden = s.show_parts.then(|| s.hidden.clone());
@@ -531,6 +548,7 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     let Cache {
         gpu,
         refused,
+        fitted,
         pivot,
         ..
     } = std::mem::take(&mut s.cache);
@@ -541,6 +559,7 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
         frame,
         gpu,
         refused,
+        fitted,
         pivot,
     };
     if moving {
@@ -572,9 +591,14 @@ fn open_card(s: &mut State) -> Option<Arc<Mutex<gpu::Gpu>>> {
     s.cache.gpu.clone()
 }
 
-/// Length of the axes in the corner, and the room an end takes.
-const AXIS: f32 = 26.0;
-const TIP: f32 = 8.0;
+/// Length of the axes in the corner, and the room an end takes; small in a narrow preview.
+fn axis(r: Rect) -> (f32, f32) {
+    if r.width().min(r.height()) < 240.0 {
+        (12.0, 5.0)
+    } else {
+        (26.0, 8.0)
+    }
+}
 /// The ends of the axes: direction, letter, and the camera that looks from there.
 const ENDS: [([f32; 3], &str, [f32; 2]); 6] = [
     ([1.0, 0.0, 0.0], "X", [1.5 * PI, FRAC_PI_2]),
@@ -587,7 +611,7 @@ const ENDS: [([f32; 3], &str, [f32; 2]); 6] = [
 fn ends(r: Rect, cam: &Camera) -> [(f32, usize, Vec2); 6] {
     let mut all = [0, 1, 2, 3, 4, 5].map(|i| {
         let v = cam.turn(ENDS[i].0);
-        (v[2], i, vec2(v[0], -v[1]) * AXIS)
+        (v[2], i, vec2(v[0], -v[1]) * axis(r).0)
     });
     // The nearest last.
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -595,11 +619,14 @@ fn ends(r: Rect, cam: &Camera) -> [(f32, usize, Vec2); 6] {
     all.map(|(z, i, v)| (z, i, c + v))
 }
 fn middle(r: Rect) -> Pos2 {
-    r.right_top() + vec2(-AXIS - TIP - 12.0, AXIS + TIP + 12.0)
+    let (long, tip) = axis(r);
+    let room = long + tip + long.min(12.0) / 2.0 + 6.0;
+    r.right_top() + vec2(-room, room)
 }
 /// A click on the end of an axis looks from there. True if the view changed.
 fn compass(ui: &egui::Ui, r: Rect, s: &mut State, scene: &Scene) -> bool {
-    let area = Rect::from_center_size(middle(r), Vec2::splat(2.0 * (AXIS + TIP)));
+    let (long, tip) = axis(r);
+    let area = Rect::from_center_size(middle(r), Vec2::splat(2.0 * (long + tip)));
     let resp = ui.interact(area, ui.scope_id().with("compass"), egui::Sense::click());
     let resp = resp.on_hover_text("Click the end of an axis to look from there");
     let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) else {
@@ -609,7 +636,7 @@ fn compass(ui: &egui::Ui, r: Rect, s: &mut State, scene: &Scene) -> bool {
     let hit = all
         .iter()
         .rev()
-        .find(|e| e.2.to_pos2().distance(p) <= TIP + 1.0);
+        .find(|e| e.2.to_pos2().distance(p) <= tip + 1.0);
     if let Some((_, i, _)) = hit {
         let [yaw, pitch] = ENDS[*i].2;
         s.look(yaw, pitch);
@@ -619,16 +646,20 @@ fn compass(ui: &egui::Ui, r: Rect, s: &mut State, scene: &Scene) -> bool {
 }
 /// The axes of the board in the corner of the view.
 fn gizmo(painter: &egui::Painter, r: Rect, cam: &Camera, t: &Tokens) {
-    let c = middle(r);
+    let (c, (_, tip)) = (middle(r), axis(r));
     for (_, i, at) in ends(r, cam) {
         let (at, name) = (at.to_pos2(), ENDS[i].1);
         let color = [t.error, t.success, t.accent][i % 3];
         if name.is_empty() {
-            painter.circle(at, TIP * 0.6, t.canvas, Stroke::new(1.0, color));
+            painter.circle(at, tip * 0.6, t.canvas, Stroke::new(1.0, color));
             continue;
         }
         painter.line_segment([c, at], Stroke::new(1.5, color));
-        painter.circle_filled(at, TIP, color);
+        painter.circle_filled(at, tip, color);
+        // A letter does not fit into a small end; the colors stay.
+        if tip < 8.0 {
+            continue;
+        }
         let font = FontId::proportional(Tokens::BODY - 1.0);
         painter.text(at, Align2::CENTER_CENTER, name, font, t.canvas);
     }
@@ -715,7 +746,7 @@ mod tests {
             };
             b.tracks.insert(TrackId(id), t);
         }
-        let scene = scene::build(b, 1024);
+        let scene = scene::build(b, &ViaRules::default(), 1024);
         let c = colors(&EdaTokens::dark(), MaskColor::Green, false, false);
         let look = |yaw, pitch| {
             let cam = Camera {

@@ -40,14 +40,39 @@ const FILES: [[&str; 4]; 5] = [
     ],
 ];
 
+/// The files that fontconfig gives for the interface font of a Linux desktop, whatever its distribution calls them.
+fn configured() -> Option<[String; 4]> {
+    let ask = |pattern: &str| {
+        let mut ask = std::process::Command::new("fc-match");
+        let out = ask
+            .args(["-f", "%{file}|%{index}", pattern])
+            .output()
+            .ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        // One file of a collection or a named instance needs more than its path.
+        let (file, index) = text.split_once('|')?;
+        (index == "0" && !file.is_empty()).then(|| file.to_string())
+    };
+    let sans = |weight: &str| ask(&format!("system-ui,sans-serif:weight={weight}"));
+    Some([sans("80")?, sans("100")?, sans("180")?, ask("monospace")?])
+}
 /// Loads the system font for all of `ctx`. Without one, medium and semibold look like the regular weight.
 pub fn install(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
-    let faces = FILES.iter().find_map(|f| {
+    let linux = cfg!(target_os = "linux").then(configured).flatten();
+    let windows = std::env::var("WINDIR").ok().filter(|_| cfg!(windows));
+    let own = |f: &[&str; 4]| {
+        f.map(|p| match (&windows, p.strip_prefix("C:/Windows/")) {
+            (Some(dir), Some(rest)) => format!("{dir}/{rest}"),
+            _ => p.to_string(),
+        })
+    };
+    let faces = linux.into_iter().chain(FILES.iter().map(own));
+    let faces = faces.into_iter().find_map(|f| {
         let blob = |p: &str| Some(Arc::new(std::fs::read(p).ok()?));
-        let regular = blob(f[0])?;
+        let regular = blob(&f[0])?;
         let again = |p: &str| (p == f[0]).then(|| regular.clone()).or_else(|| blob(p));
-        let others = [f[1], f[2], f[3]].map(again);
+        let others = [&f[1], &f[2], &f[3]].map(|p| again(p));
         Some((regular, others))
     });
     let mut families = vec![

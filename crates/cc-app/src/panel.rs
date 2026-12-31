@@ -217,7 +217,7 @@ fn result(ui: &mut Ui, plan: &Result<Plan, String>) {
     let size = format!("{} x {} mm", mm(plan.size.x), mm(plan.size.y));
     forms::info_row(ui, "Panel", &size);
     let used = format!(
-        "{:.0} % is board, {} copies",
+        "{:.0} % is board, copies: {}",
         plan.used * 100.0,
         plan.boards.len()
     );
@@ -251,7 +251,19 @@ fn export(s: &mut AppState, form: &mut Form, go: Go) {
     match s.session.execute("export.panel", &q) {
         Ok(v) => {
             let n = v["files"].as_array().map_or(0, Vec::len);
-            form.done = Some(format!("{n} files written to {}", path.display()));
+            let left = v["left_out"].as_array().into_iter().flatten();
+            let left: Vec<&str> = left.filter_map(serde_json::Value::as_str).collect();
+            let more = match left.first() {
+                None => String::new(),
+                Some(l) if left.len() == 1 => format!(". Not in it: {l}"),
+                Some(l) => format!(". Not in it: {l}, and {} more like it", left.len() - 1),
+            };
+            form.done = Some(format!(
+                "{} written to {}{more}{}",
+                cc_look::text::count(n, "file"),
+                path.display(),
+                output::older(&v)
+            ));
         }
         Err(e) => {
             form.problem = Some(match e.code.as_str() {

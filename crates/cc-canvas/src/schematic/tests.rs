@@ -1,5 +1,5 @@
 use super::geom::{joints, overlap, symbol_box};
-use super::labels::Ink;
+use super::labels::{Ink, Label};
 use super::*;
 use egui::{Rect, pos2};
 use std::collections::BTreeMap;
@@ -49,7 +49,7 @@ fn sample() -> (Project, SheetId, SymbolId, WireId) {
 #[test]
 fn hits_rotated_symbol_wire_and_nothing() {
     let (p, s, y, w) = sample();
-    let c = Scene::new(&p, s, &p.sheets[&s], &measure);
+    let c = Scene::new(&p, s, &p.sheets[&s], &measure, None);
     let at = |x, y| hit(&p.sheets[&s], &c, s, Pt::new(x, y), G as f64 / 2.0);
     assert_eq!(at(0, -G), Some(Item::Symbol(s, y)));
     assert_eq!(at(6 * G, 2 * G + 100), Some(Item::Wire(s, w)));
@@ -368,11 +368,11 @@ fn labels_find_free_places() {
 #[test]
 fn scene_is_kept_until_something_changes() {
     let (mut p, id) = with_child();
-    let c = Scene::new(&p, id, &p.sheets[&id], &measure);
+    let c = Scene::new(&p, id, &p.sheets[&id], &measure, None);
     assert!(c.fresh(&p, &p.sheets[&id]));
     p.sheets.get_mut(&SheetId(7)).unwrap().name = "Supply".into();
     assert!(!c.fresh(&p, &p.sheets[&id]));
-    let c = Scene::new(&p, id, &p.sheets[&id], &measure);
+    let c = Scene::new(&p, id, &p.sheets[&id], &measure, None);
     p.parts.get_mut(&PartId(4)).unwrap().name = "X".into();
     assert!(!c.fresh(&p, &p.sheets[&id]));
 }
@@ -380,7 +380,7 @@ fn scene_is_kept_until_something_changes() {
 #[test]
 fn band_encloses_to_the_right_and_touches_to_the_left() {
     let (p, id, y, w) = sample();
-    let c = Scene::new(&p, id, &p.sheets[&id], &measure);
+    let c = Scene::new(&p, id, &p.sheets[&id], &measure, None);
     let all = |a: (i64, i64), b: (i64, i64)| {
         let pt = |q: (i64, i64)| Pt::new(q.0 * G, q.1 * G);
         banded(&p.sheets[&id], &c, id, pt(a), pt(b))
@@ -527,5 +527,53 @@ fn frame_time_with_2000_symbols() {
             "pan, {name}: {:.2} ms",
             t.elapsed().as_secs_f64() * 1e3 / 60.0
         );
+    }
+}
+
+/// A label stays where it is after its part is dropped, unless something is there.
+#[test]
+fn labels_stay_after_a_drop() {
+    let mut p = samples::divider();
+    let id = p.root;
+    let sheet = p.sheets.get_mut(&id).unwrap();
+    let k = *sheet
+        .symbols
+        .iter()
+        .find(|x| x.1.designator == "R1")
+        .unwrap()
+        .0;
+    let spot = |c: &Scene, p: &Project| {
+        let own = |l: &&Label| l.owner == Item::Symbol(id, k);
+        let l = c.labels.iter().find(own).unwrap();
+        (l.at - p.sheets[&id].symbols[&k].at, l.anchor)
+    };
+    let far = p.sheets[&id].symbols[&k].at + Pt::new(80 * GRID, 0);
+    // Alone it would sit below; here something is there, so it goes elsewhere and then stays.
+    p.sheets
+        .get_mut(&id)
+        .unwrap()
+        .symbols
+        .get_mut(&k)
+        .unwrap()
+        .at = far;
+    let alone = spot(&Scene::new(&p, id, &p.sheets[&id], &measure, None), &p);
+    let blocked = Drawing {
+        layer: LayerId(0),
+        width: Nm(1),
+        kind: DrawingKind::Circle {
+            c: far + alone.0,
+            r: Nm(GRID),
+        },
+    };
+    let shapes = &mut p.sheets.get_mut(&id).unwrap().shapes;
+    shapes.insert(ShapeId(9), blocked);
+    let first = Scene::new(&p, id, &p.sheets[&id], &measure, None);
+    let other = spot(&first, &p);
+    assert_ne!(alone, other);
+    for x in 1..20 {
+        let sheet = p.sheets.get_mut(&id).unwrap();
+        sheet.symbols.get_mut(&k).unwrap().at = far + Pt::new(20 * x * GRID, 0);
+        let next = Scene::new(&p, id, &p.sheets[&id], &measure, Some(&first));
+        assert_eq!(spot(&next, &p), other);
     }
 }

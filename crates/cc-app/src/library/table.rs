@@ -2,7 +2,7 @@
 //! adds one.
 use super::draft::{self, Sel};
 use super::props::{self, DIRECTIONS, KINDS};
-use super::{Library, apply};
+use super::{Library, apply, paste};
 use crate::state::AppState;
 use cc_look::Tokens;
 use cc_model::*;
@@ -56,7 +56,36 @@ const KIND_NAMES: [&str; 8] = {
     out
 };
 
+/// A table on its way from the clipboard is for the whole part, not for the cell with the keyboard.
+fn paste(ui: &Ui, s: &mut AppState, p: &Project) {
+    let mut asked = ui.input(|i| i.time) < s.library.pasting;
+    let mut text = None;
+    ui.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Paste(t) if asked || paste::is_table(t) => {
+                asked = false;
+                text = Some(t.clone());
+                false
+            }
+            _ => true,
+        });
+    });
+    let Some(text) = text else { return };
+    s.library.pasting = 0.0;
+    let mut part = s.library.part();
+    match paste::pins(&mut part, s.library.unit, &text) {
+        Ok(told) => {
+            s.library.edit(p, part);
+            s.library.symbol.fitted = false;
+            (s.notice, s.tone) = (Some(told), Some(cc_ui::shell::Tone::Good));
+        }
+        Err(e) => s.warn(format!("Nothing was pasted: {e}")),
+    }
+}
 pub fn show(ui: &mut Ui, rect: Rect, s: &mut AppState, p: &Project, pads: bool) {
+    if !pads {
+        paste(ui, s, p);
+    }
     let tk = Tokens::get(ui.ctx());
     ui.painter().rect_filled(rect, 0.0, tk.panel);
     let inner = rect.shrink2(vec2(Tokens::PAD, 4.0));
@@ -75,6 +104,11 @@ pub fn show(ui: &mut Ui, rect: Rect, s: &mut AppState, p: &Project, pads: bool) 
             if forms::push_button(ui, "Add several…", false) {
                 todo = Some(many);
             }
+            if !pads && forms::push_button(ui, "Paste a table", false) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                // What comes back is a table even if it is one line.
+                s.library.pasting = ui.input(|i| i.time) + 2.0;
+            }
             ui.weak("Enter goes to the next row and adds one after the last. Tab goes to the next cell.");
         });
         ui.add_space(8.0);
@@ -83,16 +117,19 @@ pub fn show(ui: &mut Ui, rect: Rect, s: &mut AppState, p: &Project, pads: bool) 
             let text = if pads {
                 "The footprint has no pads. Add one, or use the footprint wizard."
             } else {
-                "The part has no pins yet."
+                "The part has no pins yet. Copy a table of pins in a spreadsheet and paste it here: number, name, type and direction."
             };
             dock::empty(ui, text, None);
         } else {
-            let mut new = part.clone();
-            if rows(ui, &mut s.library, &mut new, columns, n, pads, &mut s.notice) {
+            let (mut new, mut refused) = (part.clone(), None);
+            if rows(ui, &mut s.library, &mut new, columns, n, pads, &mut refused) {
                 todo = Some(if pads { "part.pad" } else { "part.pin" });
                 s.library.cell = Some((n, 0));
             }
             s.library.edit(p, new);
+            if let Some(text) = refused {
+                s.warn(text);
+            }
         }
         if let Some(id) = todo {
             apply(s, id);

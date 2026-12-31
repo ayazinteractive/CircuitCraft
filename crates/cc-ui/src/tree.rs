@@ -22,6 +22,15 @@ pub enum Event {
 }
 /// Scrolling rows.
 pub fn list(ui: &mut Ui, rows: &[Row]) -> Option<Event> {
+    list_with(ui, rows, Sense::click(), |_, _| ())
+}
+/// `list` with more for every row, such as a menu or something to drag, which `sense` has to allow.
+pub fn list_with(
+    ui: &mut Ui,
+    rows: &[Row],
+    sense: Sense,
+    mut more: impl FnMut(&Response, &Row),
+) -> Option<Event> {
     let tk = Tokens::get(ui.ctx());
     let mut event = None;
     ScrollArea::vertical()
@@ -29,15 +38,22 @@ pub fn list(ui: &mut Ui, rows: &[Row]) -> Option<Event> {
         .auto_shrink([false, true])
         .show_rows(ui, ROW, rows.len(), |ui, range| {
             for row in rows.get(range).unwrap_or_default() {
-                event = show_row(ui, &tk, row).or(event.take());
+                event = show_row(ui, &tk, row, sense, &mut more).or(event.take());
             }
         });
     event
 }
-fn show_row(ui: &mut Ui, tk: &Tokens, row: &Row) -> Option<Event> {
+fn show_row(
+    ui: &mut Ui,
+    tk: &Tokens,
+    row: &Row,
+    sense: Sense,
+    more: &mut impl FnMut(&Response, &Row),
+) -> Option<Event> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let id = ui.scope_id().with(("row", &row.id));
-    let hit = ui.interact(rect, id, Sense::click());
+    let hit = ui.interact(rect, id, sense);
+    more(&hit, row);
     hit.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::ListItem, true, row.selected, &row.label)
     });
@@ -131,9 +147,13 @@ pub struct Entry<'a> {
 }
 /// Draws an entry over the full width: 28 pt, or 44 pt with the detail on a second line.
 pub fn entry(ui: &mut Ui, e: &Entry) -> Response {
+    entry_with(ui, e, Sense::click())
+}
+/// `entry` that can also be dragged, with the `sense` for it.
+pub fn entry_with(ui: &mut Ui, e: &Entry, sense: Sense) -> Response {
     let tk = Tokens::get(ui.ctx());
     let height = if e.tall { 44.0 } else { Tokens::CONTROL };
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
     let enabled = ui.is_enabled();
     r.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::ListItem, enabled, e.selected, e.title)

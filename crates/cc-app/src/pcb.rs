@@ -1,6 +1,7 @@
 //! The PCB workspace: toolbar, keys, docks and status bar around the board canvas.
 mod check;
 mod exact;
+mod integrity;
 mod left;
 mod nets;
 pub(crate) mod output;
@@ -67,6 +68,7 @@ struct Local {
     probe: probe::Probe,
     parts: parts::Parts,
     exact: exact::Form,
+    integrity: integrity::Form,
     /// The lines of the net table, and the project and filter they were made for.
     net_rows: Option<NetRows>,
     /// When the results of the last check stopped describing the board.
@@ -103,6 +105,8 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
         title: title.into(),
         sections,
     };
+    let board = s.session.project().board.as_ref();
+    let routed = board.is_some_and(|b| !b.tracks.is_empty());
     let filled = s.session.project().board.as_ref();
     let filled = filled.is_some_and(|b| !b.footprints.is_empty());
     let zones = s
@@ -220,6 +224,15 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                         !routing && filled,
                     )],
                 ),
+                sec(
+                    "Improve",
+                    vec![b(
+                        "route.improve",
+                        "Improve finished tracks: fewer vias, shorter ways",
+                        "arrange",
+                        !routing && routed,
+                    )],
+                ),
             ],
         ),
         tab(
@@ -241,6 +254,18 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                         b("tool.area", "Rule for an area", "polygon", true),
                         b("window.stackup", "Layer stack", "stackup", true),
                     ],
+                ),
+                sec(
+                    "Integrity",
+                    vec![Button {
+                        active: integrity::is_open(),
+                        ..b(
+                            "window.integrity",
+                            "Power and signal integrity",
+                            "impedance",
+                            true,
+                        )
+                    }],
                 ),
             ],
         ),
@@ -350,7 +375,10 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
             if let Some(v) = s.run(id, q) {
                 s.notice = Some(match v["arranged"].as_u64() {
                     Some(0) => "Every part is on the board already".into(),
-                    n => format!("{} parts arranged beside the board", n.unwrap_or(0)),
+                    n => format!(
+                        "{} arranged beside the board",
+                        cc_look::text::count(n.unwrap_or(0) as usize, "part")
+                    ),
                 });
                 s.board.fitted = false;
             }
@@ -408,6 +436,7 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
         "board.outline" => return tools::start(s, "outline"),
         "window.rules" => open(Window::Rules),
         "window.stackup" => open(Window::Stackup),
+        "window.integrity" => integrity::toggle(),
         "window.output" => open(Window::Output),
         "window.move" | "window.array" if s.board.selected.is_empty() => {
             s.notice = Some("Select something on the board first".into());
@@ -424,8 +453,13 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
                 parts::tell(s, &v);
             }
         }
-        "route.auto" => {
-            let cmds = vec![(id.to_string(), json!({}))];
+        "route.auto" | "route.improve" | "route.rip" => {
+            let q = match id {
+                "route.improve" => json!({"improve": true}),
+                "route.rip" => json!({"rip": true}),
+                _ => json!({}),
+            };
+            let cmds = vec![("route.auto".to_string(), q)];
             s.start("Routing…", cmds, false, Default::default(), Done::Route);
         }
         "route.unroute" | "pour.fill" => {
@@ -957,7 +991,11 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     status(ui, s, p.board.as_ref());
     dock::left(ui, "pcb_left", |ui| left::show(ui, s, p.board.as_ref()));
     dock::right(ui, "pcb_right", |ui| {
-        properties::show(ui, s, p.board.as_ref());
+        if integrity::is_open() {
+            integrity::show(ui, s, p.board.as_ref());
+        } else {
+            properties::show(ui, s, p.board.as_ref());
+        }
     });
 
     // The docks may have changed the board.
@@ -966,6 +1004,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let canvas: Rect = ui.available_rect_before_wrap();
     local(|l| l.canvas = Some(canvas));
     let events = board::show(ui, &p, &mut s.board);
+    integrity::overlay(ui, s, canvas);
     if !events.is_empty() {
         // Shows the result at once, not the old board for one more frame.
         ui.ctx().request_discard("the board changed");

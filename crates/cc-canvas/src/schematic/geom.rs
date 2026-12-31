@@ -75,8 +75,22 @@ pub(super) fn push_l(path: &mut Vec<Pt>, to: Pt) {
         path.push(to);
     }
 }
+/// Goes on to `to` around bodies and past what must not be touched; `flip` is one plain corner, the other way round.
+pub(super) fn push_way(
+    p: &Project,
+    (id, sheet): (SheetId, &Sheet),
+    path: &mut Vec<Pt>,
+    to: Pt,
+    flip: bool,
+) {
+    let from = path.last().copied().filter(|_| !flip);
+    match from.and_then(|a| cc_net::route_wire(p, id, a, to, &BTreeSet::new())) {
+        Some(way) => path.extend(way.into_iter().skip(1)),
+        None => push_bend(p, sheet, path, to, flip),
+    }
+}
 /// `push_l` with the corner that touches fewer foreign pins, wire ends and bodies; `flip` takes the other one.
-pub(super) fn push_bend(p: &Project, sheet: &Sheet, path: &mut Vec<Pt>, to: Pt, flip: bool) {
+fn push_bend(p: &Project, sheet: &Sheet, path: &mut Vec<Pt>, to: Pt, flip: bool) {
     let Some(&a) = path.last() else {
         return push_l(path, to);
     };

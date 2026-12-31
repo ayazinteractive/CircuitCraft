@@ -219,7 +219,7 @@ mod tests {
     fn both_sides_turn_the_body_and_never_mirror_it() {
         for back in [false, true] {
             let f = placed(back, model(""));
-            let scene = super::super::scene::build(&board(f.clone()), 64);
+            let scene = super::super::scene::build(&board(f.clone()), &ViaRules::default(), 64);
             let m = position(&f.footprint.models[0], &f, &scene);
             let map = |p: [f32; 3]| m.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]);
             let at = |x: f64, y: f64, z: f64| {
@@ -256,7 +256,7 @@ mod tests {
             .pads
             .clone();
         let b = board(f);
-        let scene = super::super::scene::build(&b, 64);
+        let scene = super::super::scene::build(&b, &ViaRules::default(), 64);
         let (send, wait) = std::sync::mpsc::channel();
         request(
             [path].into_iter(),
@@ -266,7 +266,7 @@ mod tests {
         );
         wait.recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
-        let bodies = super::super::scene::bodies(&b, &scene, Some(COARSE));
+        let bodies = super::super::scene::bodies(&b, &scene, Some(COARSE), &Default::default());
         assert_eq!(bodies.notes, [super::super::MISSING]);
         assert!(bodies.real.is_empty() && !bodies.simple.is_empty());
     }

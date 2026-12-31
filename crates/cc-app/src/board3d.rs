@@ -1,11 +1,12 @@
 use crate::{pcb, state::AppState};
-use cc_canvas::board3d::{LOADING, MaskColor, STALE};
+use cc_canvas::board3d::{LOADING, MASKS, STALE};
 use cc_look::tokens::Tokens;
-use cc_model::{Board, FootprintId, Item, LayerKind};
+use cc_model::{Board, FootprintId, Item, LayerKind, Nm, PadFinish};
 use cc_ui::{
     dock, forms,
     shell::{self, Button, Section, Status, Tab, Tone},
 };
+use serde_json::json;
 use std::f32::consts::PI;
 
 const EXPORT: &str = "export.kicad_pcb";
@@ -120,10 +121,10 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
 /// The file named in the notice of a successful export.
 fn exported(notice: &str) -> Option<&str> {
     let path = notice.strip_prefix("Exported: ")?;
-    Some(path.split(KEPT).next().unwrap_or(path))
+    // Notes follow as sentences.
+    let end = path.find(".kicad_pcb. ").map(|i| i + ".kicad_pcb".len());
+    path.get(..end.unwrap_or(path.len()))
 }
-/// Begins the sentence about files the export left alone.
-const KEPT: &str = ". Not replaced, ";
 fn open(path: &str) -> Result<(), String> {
     let out = std::process::Command::new("open")
         .args(["-a", "SolidCraft", path])
@@ -138,8 +139,11 @@ fn open(path: &str) -> Result<(), String> {
 
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let p = s.session.project().clone();
-    let mask = MaskColor::ALL.get(s.prefs.mask);
-    s.board3d.mask = mask.unwrap_or(&MaskColor::ALL[0]).0;
+    // What the board says; one that says nothing has the colour of the preferences.
+    let finish = p.board.as_ref().map(|b| b.finish).unwrap_or_default();
+    let usual = MASKS.get(s.prefs.mask).unwrap_or(&MASKS[0]).0;
+    s.board3d.mask = finish.mask.unwrap_or(usual);
+    s.board3d.tin = finish.pads == Some(PadFinish::Tin);
     s.board3d.transparent = s.prefs.transparent;
     let missing = match &p.board {
         None => Some("No board yet. Create one in the PCB workspace, then it is shown here."),
@@ -242,21 +246,34 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
         items.push(item(count(copper(b), "copper layer"), Tone::Plain));
     }
     if let Some(id) = shell::status_bar(ui, &[], &mut 0, &items) {
-        s.run(&id, serde_json::json!({}));
+        s.run(&id, json!({}));
     }
 }
-/// Everything here only changes the picture, never the project.
+/// The colours are part of the project, everything else here only changes the picture.
 fn settings(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
     dock::title(ui, "3D view", None);
     let mut open = false;
     dock::rows(ui, |ui| {
-        let names = MaskColor::ALL.map(|m| m.1);
-        forms::choice_row(ui, "Solder mask", &names, &mut s.prefs.mask);
-        let mut finish = usize::from(s.board3d.tin);
-        if forms::segmented_row(ui, "Pad finish", &["Gold", "Tin"], &mut finish) {
-            s.board3d.tin = finish == 1;
-        }
+        ui.add_enabled_ui(b.is_some(), |ui| {
+            let names = MASKS.map(|m| m.1);
+            let mut mask = MASKS.iter().position(|m| m.0 == s.board3d.mask);
+            if forms::choice_row(ui, "Solder mask", &names, mask.get_or_insert_default())
+                && let Some(m) = mask.and_then(|i| MASKS.get(i))
+            {
+                s.run("board.finish", json!({"mask": m.0}));
+            }
+            let mut finish = usize::from(s.board3d.tin);
+            if forms::segmented_row(ui, "Pad finish", &["Gold", "Tin"], &mut finish) {
+                let pads = [PadFinish::Gold, PadFinish::Tin][finish.min(1)];
+                s.run("board.finish", json!({"pads": pads}));
+            }
+        });
         forms::check_row(ui, "Show parts", &mut s.board3d.show_parts);
+        forms::check_row(
+            ui,
+            "Show parts that are not fitted",
+            &mut s.board3d.show_absent,
+        );
         forms::check_row(ui, "Transparent board", &mut s.prefs.transparent);
         if cfg!(target_os = "macos") && b.is_some_and(has_outline) {
             ui.add_space(8.0);
@@ -275,6 +292,9 @@ fn settings(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
         }
         forms::info_row(ui, "Copper layers", &copper(b).to_string());
         forms::info_row(ui, "Footprints", &b.footprints.len().to_string());
+        if !s.board3d.absent.is_empty() {
+            forms::info_row(ui, "Not fitted", &s.board3d.absent.len().to_string());
+        }
         for n in &s.board3d.notes {
             let tone = if *n == LOADING {
                 Tone::Plain
@@ -304,8 +324,7 @@ fn fits(ui: &mut egui::Ui, s: &mut AppState, b: &Board) {
         let f = b.footprints.get(id);
         f.map(|f| f.designator.clone()).unwrap_or_default()
     };
-    let id = ui.scope_id().with("height_limit");
-    let mut limit = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(0.0);
+    let limit = b.finish.height_limit.map_or(0.0, |v| v.to_mm());
     let r = &s.board3d.report;
     for (side, list) in ["Highest, front", "Highest, back"].iter().zip(&r.heights) {
         let text = list.first().map_or("Nothing".into(), |(p, h)| {
@@ -315,8 +334,8 @@ fn fits(ui: &mut egui::Ui, s: &mut AppState, b: &Board) {
     }
     let mut typed = Some(limit);
     if forms::number_row(ui, "Height limit", &mut typed, "mm") {
-        limit = typed.unwrap_or(0.0).max(0.0);
-        ui.data_mut(|d| d.insert_temp(id, limit));
+        let limit = Nm::mm(typed.unwrap_or(0.0).clamp(0.0, 1000.0));
+        s.run("board.finish", json!({"height_limit": limit}));
     }
     for n in warnings(&s.board3d.report, limit, name) {
         dock::note(ui, Tone::Warning, &n);
@@ -339,7 +358,15 @@ fn warnings(
     let over = r.over.iter();
     all.extend(over.map(|(p, d)| {
         format!(
-            "{} reaches {} mm over the edge of the board",
+            "{} reaches {} mm over the edge of the board or a cut-out",
+            name(p),
+            mm(*d)
+        )
+    }));
+    let sunk = r.sunk.iter();
+    all.extend(sunk.map(|(p, d)| {
+        format!(
+            "{} goes {} mm into the board, where it has no hole",
             name(p),
             mm(*d)
         )
@@ -400,6 +427,7 @@ mod tests {
             heights: [vec![(id, 8.5), (FootprintId(1), 2.0)], vec![]],
             touching: vec![(FootprintId(1), id)],
             over: vec![(id, 1.25)],
+            sunk: vec![(id, 0.8)],
         };
         let name = |id: &FootprintId| format!("U{}", id.0);
         let all = warnings(&report, 5.0, name);
@@ -408,10 +436,32 @@ mod tests {
             [
                 "U1 and U2 run into each other",
                 "U2 is 8.5 mm high",
-                "U2 reaches 1.25 mm over the edge of the board"
+                "U2 reaches 1.25 mm over the edge of the board or a cut-out",
+                "U2 goes 0.8 mm into the board, where it has no hole"
             ]
         );
-        assert_eq!(warnings(&report, 0.0, name).len(), 2);
+        assert_eq!(warnings(&report, 0.0, name).len(), 3);
+    }
+    #[test]
+    fn colours_and_the_height_limit_come_from_the_project() {
+        let mut s = AppState::new(Session::new(cc_model::samples::divider()));
+        s.prefs.mask = 4;
+        let ctx = egui::Context::default();
+        let frame = |s: &mut AppState| {
+            let mut out = ctx.run_ui(Default::default(), |ui| show(ui, s));
+            out.textures_delta.clear();
+        };
+        frame(&mut s);
+        assert_eq!(s.board3d.mask, MASKS[4].0);
+        s.run(
+            "board.finish",
+            json!({"mask": "blue", "pads": "tin", "height_limit": 100_000}),
+        );
+        frame(&mut s);
+        assert!(s.board3d.mask == cc_model::MaskColor::Blue && s.board3d.tin);
+        s.run("edit.undo", json!({}));
+        frame(&mut s);
+        assert!(s.board3d.mask == MASKS[4].0 && !s.board3d.tin);
     }
     #[test]
     fn export_notice_gives_the_path() {
@@ -426,7 +476,7 @@ mod tests {
         assert_eq!(exported("Export failed: the file already exists."), None);
         // The wording belongs to the PCB workspace.
         let owner = include_str!("pcb/output.rs");
-        assert!(owner.contains("\"Exported: {}{}\"") && owner.contains(KEPT));
+        assert!(owner.contains("\"Exported: {}"));
     }
     #[test]
     fn model_paths_are_found_only_where_a_step_file_is() {

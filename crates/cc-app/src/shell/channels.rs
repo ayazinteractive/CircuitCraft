@@ -128,3 +128,69 @@ fn a_channel_is_drawn_once_and_shown_four_times() {
     u.see("R1_CH2");
     u.shot("table");
 }
+/// One channel gets a value of its own and then a sheet of its own, by hand; the palette finds the others.
+#[test]
+fn one_channel_is_changed_found_and_separated() {
+    let mut u = channels();
+    let q = json!({"sheet": "CH", "channels": 3});
+    ok(&mut u, "schematic.sheet_set", q);
+    // Search by the name a part has in its channel.
+    u.cmd(Key::K);
+    u.wait(0.1);
+    u.type_text("R2_CH3");
+    u.wait(0.1);
+    u.see("R2_CH3");
+    u.shot("search");
+    u.press(Key::Enter);
+    u.wait(0.3);
+    assert_eq!(u.sheet().name, "CH");
+    u.see("Channel CH3 of 3");
+    assert!(matches!(u.app.s.schematic.selected[..], [Item::Symbol(..)]));
+    u.click_text("Only CH3");
+    u.wait(0.1);
+    let field = u.field("Value");
+    u.click(field);
+    u.cmd(Key::A);
+    u.type_text("22k");
+    u.press(Key::Enter);
+    u.wait(0.2);
+    assert_eq!(u.symbol("R2").fields["value"], "100k", "{}", u.notice());
+    assert_eq!(u.app.s.session.project().channels.len(), 1);
+    u.see("R2_CH3\n22k");
+    u.shot("own value");
+    u.app.action("tool.table");
+    u.wait(0.2);
+    u.see("22k");
+    u.shot("own value in the table");
+    u.app.action("tool.select");
+    u.app.action("sheet.up");
+    u.press(Key::F);
+    u.wait(0.2);
+    let mid = u.on(30, 28);
+    u.click(mid);
+    u.wait(0.1);
+    u.click_text("Give CH1 a sheet of its own");
+    u.wait(0.3);
+    assert_eq!(u.sheet().children.len(), 2, "{}", u.notice());
+    u.see("CH (2 channels)");
+    u.press(Key::F);
+    u.wait(0.2);
+    u.shot("separated");
+    // Harnesses are defined with nothing selected.
+    u.press(Key::Escape);
+    u.wait(0.1);
+    u.click_text("Harnesses");
+    u.wait(0.3);
+    let field = u.field("Harness");
+    u.click(field);
+    u.type_text("SPI");
+    let field = u.field("Signals");
+    u.click(field);
+    u.type_text("SCK MOSI MISO CS");
+    u.wait(0.1);
+    u.click_text("Add harness");
+    u.wait(0.1);
+    let all = &u.app.s.session.project().harnesses;
+    assert_eq!(all["SPI"], "SCK MOSI MISO CS");
+    u.shot("harness");
+}

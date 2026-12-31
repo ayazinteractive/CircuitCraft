@@ -18,7 +18,7 @@ pub use geometry::{
     is_teardrop, items_in, locate, movable, outline_size, path_length, ratsnest, seg_length,
     seg_pts,
 };
-pub use slide::{Piece, Slide, replaced};
+pub use slide::{Piece, Slide, replaced, slide_pair, slide_via};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -123,6 +123,8 @@ pub struct State {
     /// Lines to the parts that the moved ones are in line with.
     guides: Vec<(Pt, Pt)>,
     drag: Option<Drag>,
+    /// The differential pairs that the design rules name.
+    pairs: Vec<(NetName, NetName)>,
     slide: Option<Slide>,
     /// Where each designator is printed, from the origin of its part, and the hash of what that depends on.
     labels: (u64, BTreeMap<FootprintId, Pt>),
@@ -231,6 +233,12 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
     let tol = 5.0 / s.view.scale;
     let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
     let at = pointer.map(|q| s.view.to_world(r, q));
+    let named = p.rules.values().filter(|r| r.limits.pair_gap.is_some());
+    let named = named.filter_map(|r| match &r.scope {
+        Scope::Pair(a, b) => Some((a.clone(), b.clone())),
+        _ => None,
+    });
+    s.pairs = named.collect();
     let (by, hint) = tools::run(ui, &resp, b, s, at, tol, &mut out);
     s.offset = by;
     if s.dragging() && s.offset.is_some() {

@@ -116,6 +116,19 @@ fn recent_parts_come_first_only_without_a_query() {
     assert_eq!(names(&power), ["GND", "VCC"]);
 }
 #[test]
+fn a_name_beats_a_word_in_the_description() {
+    let mut p = Project::default();
+    let all = samples::parts();
+    for (i, name) in ["V", "1N4148"].iter().enumerate() {
+        let part = all.iter().find(|x| x.name == *name).unwrap().clone();
+        p.parts.insert(PartId(i as u128 + 1), part);
+    }
+    // "Voltage source" has an r in it.
+    let first = |q: &str| find::rows(&request(q, None), &p, &[], None)[0].name.clone();
+    assert_eq!([first("r"), first("2n39")], ["R", "2N3904"]);
+    assert_eq!(first("diode"), "1N4148", "what the project has already");
+}
+#[test]
 fn only_the_newest_answer_counts() {
     let ctx = egui::Context::default();
     let mut x = Latest::default();

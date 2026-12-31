@@ -372,8 +372,42 @@ fn drawn_areas_become_zones_outlines_and_rules() {
     assert_eq!(local(|l| l.window), Some(Window::Rules));
 }
 
+mod drags;
 mod exact;
 pub(crate) mod hand;
 pub(crate) mod pictures;
 mod placing;
 mod sessions;
+#[test]
+fn finished_tracks_can_be_improved_and_moved() {
+    let mut s = AppState::new(Session::new(cc_model::samples::divider()));
+    let run = |s: &mut AppState, id: &str| {
+        action(s, id);
+        assert!(s.work.is_some(), "{id}");
+        while s.work.is_some() {
+            s.poll_work();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            s.notice
+                .take()
+                .is_some_and(|n| n.starts_with("Routing finished")),
+            "{id}"
+        );
+    };
+    run(&mut s, "route.auto");
+    let tracks = s.session.project().board.as_ref().unwrap().tracks.len();
+    run(&mut s, "route.improve");
+    run(&mut s, "route.rip");
+    assert!(
+        tracks > 0
+            && !s
+                .session
+                .project()
+                .board
+                .as_ref()
+                .unwrap()
+                .tracks
+                .is_empty()
+    );
+}

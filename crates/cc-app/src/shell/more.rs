@@ -53,6 +53,7 @@ impl App {
         let (problem, wait) = self.keep.watch(&mut self.s, now);
         if let Some(e) = problem {
             self.s.warn(e);
+            self.s.action = Some(("Save", "project.save"));
         }
         if let Some(seconds) = wait {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(seconds.max(0.1)));
@@ -114,7 +115,7 @@ impl App {
     /// The window closes. macOS can quit without asking: then the unsaved work is offered at the next start.
     pub fn leave(&mut self) {
         self.s.stop_work();
-        if self.s.dirty() {
+        if self.unsaved() {
             if let Err(e) = self.keep.copy_last(&self.s) {
                 eprintln!("The unsaved work was not kept: {e}");
             }
@@ -126,17 +127,44 @@ impl App {
 
     /// Opens a copy as unsaved work of the project it came from. Nothing in that project's folder changes.
     pub fn bring_back(&mut self, copy: &Copy) -> bool {
+        let drafts = copy.drafts();
+        let place = drafts.is_err().then(|| copy.save_drafts());
+        if let (Err(e), Some(Err(why))) = (&drafts, &place) {
+            self.s.fail(format!(
+                "Nothing was restored: the parts of the Library in this copy cannot be read ({e}), and their file could \
+                 not be kept: {why}"
+            ));
+            return false;
+        }
         let done = self.s.open_copy(&copy.project());
         if done {
             // Work on a project that another window has open is saved somewhere else.
             self.s.path.clone_from(&copy.about.path);
             self.s.settle();
-            self.s.saved_revision = u64::MAX;
+            // Perhaps only a part was being edited.
+            let saved = copy.about.path.as_deref().map(cc_model::io::load);
+            if !matches!(saved, Some(Ok(p)) if p == **self.s.session.project()) {
+                self.s.saved_revision = u64::MAX;
+            }
             self.s.notice = Some(format!(
                 "{} from {} is open. Save it to keep it.",
                 copy.about.name,
                 when(copy.about.time)
             ));
+            self.s.action = Some(("Save", "project.save"));
+            match drafts {
+                Ok(drafts) if !drafts.is_empty() => {
+                    library::restore(&mut self.s, drafts);
+                    // The parts are saved there first.
+                    self.s.action = None;
+                    self.workspace = LIBRARY;
+                }
+                Ok(_) => {}
+                Err(e) => self.s.fail(format!(
+                    "The project is open, but the unsaved parts of the Library could not be read: {e}. They are kept in {}",
+                    place.and_then(Result::ok).unwrap_or_default().display()
+                )),
+            }
         }
         done
     }
@@ -214,9 +242,12 @@ impl App {
                 return false;
             }
             let before = std::mem::replace(&mut self.s.saved_revision, self.s.session.revision());
+            // Drafts of parts are not the project's changes.
+            let drafts = library::take_drafts(&mut self.s);
             if !self.open_project(&path) {
                 self.s.saved_revision = before;
             }
+            library::restore(&mut self.s, drafts);
         }
         false
     }
@@ -461,6 +492,71 @@ mod tests {
         u.wait(0.3);
         u.app.leave();
         assert!(user(&dir).app.keep.crashed().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_part_draft_survives_a_crash_and_is_asked_about_once() {
+        let dir = folder("draft");
+        let mut u = user(&dir);
+        u.app.s.path = Some(dir.join("work"));
+        u.app.s.save();
+        u.app.workspace = LIBRARY;
+        u.wait(0.1);
+        u.app.action("part.pin");
+        u.wait(0.1);
+        let lost = library::unsaved(&u.app.s);
+        assert!(lost.len() == 1 && !u.app.s.dirty());
+        u.app.keep.copy_now(&u.app.s);
+        u.app.keep.wait();
+        drop(u);
+        let mut u = user(&dir);
+        u.app.crashed = u.app.keep.crashed();
+        u.app.window = Some(Window::Recover);
+        u.wait(0.3);
+        u.shot("recover-draft");
+        u.click_text("Restore");
+        u.wait(0.3);
+        assert_eq!(library::unsaved(&u.app.s), lost, "{}", u.notice());
+        assert!(!u.app.s.dirty() && u.app.workspace == LIBRARY);
+        // Closing: "Save" puts the part into the project and saves that.
+        u.app.go_on(Next::Close, None);
+        u.wait(0.3);
+        u.shot("close-draft");
+        u.click_text("Save");
+        u.wait(0.3);
+        assert!(!u.app.unsaved() && u.app.window.is_none(), "{}", u.notice());
+        let saved = cc_model::io::load(&dir.join("work")).unwrap();
+        assert!(saved.parts.values().any(|p| *p == lost[0]));
+        u.app.leave();
+        assert!(user(&dir).app.keep.crashed().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn drafts_that_cannot_be_read_are_kept() {
+        let dir = folder("unread");
+        let mut u = user(&dir);
+        u.app.workspace = LIBRARY;
+        u.wait(0.1);
+        u.app.action("part.pin");
+        u.wait(0.1);
+        u.app.keep.copy_now(&u.app.s);
+        u.app.keep.wait();
+        drop(u);
+        let mut u = user(&dir);
+        u.app.crashed = u.app.keep.crashed();
+        let file = u.app.crashed[0].copy.dir.join("drafts.json");
+        std::fs::write(file, "[{\"part\": 7").unwrap();
+        u.app.window = Some(Window::Recover);
+        u.wait(0.3);
+        u.click_text("Restore");
+        u.wait(0.3);
+        assert!(u.notice().contains("They are kept in"), "{}", u.notice());
+        u.app.s.saved_revision = u.app.s.session.revision();
+        u.wait(0.3);
+        u.app.leave();
+        let left = std::fs::read_dir(dir.join("kept/unread")).unwrap();
+        let left: Vec<_> = left.flatten().map(|e| e.path()).collect();
+        assert_eq!(std::fs::read_to_string(&left[0]).unwrap(), "[{\"part\": 7");
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

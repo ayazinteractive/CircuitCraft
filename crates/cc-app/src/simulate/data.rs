@@ -129,7 +129,12 @@ pub fn signals(
             name: name.clone(),
             base: name.clone(),
             group,
-            unit: if own { "dB" } else { unit }.into(),
+            unit: match (own, unit) {
+                (true, "Ω") => "dBΩ",
+                (true, _) => "dB",
+                _ => unit,
+            }
+            .into(),
             values: if own {
                 Values::Own(y.iter().map(db).collect())
             } else {
@@ -194,25 +199,27 @@ pub fn arrange(all: &[Signal], bases: &[String]) -> Vec<Pane> {
     out.into_iter().map(|p| p.1).collect()
 }
 
+/// A field of a CSV file.
+pub fn quote(s: String) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+/// The heading of a column.
+pub fn head(name: &str, unit: &str) -> String {
+    let unit = if unit.is_empty() {
+        String::new()
+    } else {
+        format!(" ({unit})")
+    };
+    quote(format!("{name}{unit}"))
+}
 /// The visible samples of these signals. A signal without a value at a point leaves the field empty.
 pub fn csv(d: &RunData, shown: &[&Signal], (a, b): (f64, f64)) -> String {
-    let quote = |s: String| {
-        if s.contains([',', '"', '\n']) {
-            format!("\"{}\"", s.replace('"', "\"\""))
-        } else {
-            s
-        }
-    };
-    let title = |s: &&Signal| {
-        let unit = if s.unit.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", s.unit)
-        };
-        quote(format!("{}{unit}", s.name))
-    };
     let heads: Vec<_> = std::iter::once(Kind::of(d).axis().to_string())
-        .chain(shown.iter().map(title))
+        .chain(shown.iter().map(|s| head(&s.name, &s.unit)))
         .collect();
     let mut out = heads.join(",") + "\n";
     for (i, x) in d.x.iter().enumerate().filter(|x| *x.1 >= a && *x.1 <= b) {

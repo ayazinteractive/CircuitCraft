@@ -13,7 +13,7 @@ use egui::{CursorIcon, FontId, Key, PointerButton, Pos2, Sense, Stroke};
 pub use geom::all_items;
 use geom::{
     anchor, banded, bounds, child_at, connects, drawing_points, edge, hit, moved, paper_area,
-    push_bend, snap, snap_connect,
+    push_way, snap, snap_connect,
 };
 use labels::Scene;
 use std::collections::BTreeSet;
@@ -30,6 +30,8 @@ pub struct State {
     pub sheet: SheetId,
     /// The use of that sheet whose names are shown, when it is used more than once; `None` is the first one
     pub channel: Option<SheetId>,
+    /// Parts that have fields of their own in the channel on view
+    pub differs: BTreeSet<SymbolId>,
     /// The new sheet box is another use of this sheet
     pub same_as: Option<SheetId>,
     /// Active tool: "select" "wire" "place" "no_connect" "sheet" "port" "text" "line" "rectangle" "paste"; any
@@ -234,10 +236,11 @@ fn extent(p: &Project, sh: &Sheet) -> (Pt, Pt) {
 /// Font size at which the space of a label is measured, large enough for rounding not to matter.
 const MEASURED: f32 = 28.0;
 /// The scene from the last frame if nothing changed since.
-fn scene(ui: &egui::Ui, old: Option<Scene>, p: &Project, id: SheetId, sheet: &Sheet) -> Scene {
-    if let Some(c) = old.filter(|c| c.fresh(p, sheet)) {
+fn scene(ui: &egui::Ui, mut old: Option<Scene>, p: &Project, id: SheetId, sheet: &Sheet) -> Scene {
+    if let Some(c) = old.take_if(|c| c.fresh(p, sheet)) {
         return c;
     }
+    // Another sheet has other items, so nothing of the old one is found there.
     // Measured at one size, so the layout does not depend on the zoom; the extra room covers font rounding.
     let measure = |t: &str, mono: bool| {
         let font = if mono {
@@ -249,7 +252,7 @@ fn scene(ui: &egui::Ui, old: Option<Scene>, p: &Project, id: SheetId, sheet: &Sh
         let galley = ui.painter().layout_no_wrap(t.into(), font, color);
         galley.size() / MEASURED + egui::vec2(0.1, 0.0)
     };
-    Scene::new(p, id, sheet, &measure)
+    Scene::new(p, id, sheet, &measure, old.as_ref())
 }
 /// The corners of the box between two opposite ones.
 fn corners(a: Pt, b: Pt) -> Vec<Pt> {
@@ -313,7 +316,10 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
         s.draft.clear();
     }
 
-    let mut marks = Marks::default();
+    let mut marks = Marks {
+        differs: s.differs.clone(),
+        ..Default::default()
+    };
     let mut preview = Vec::new();
     let mut target = None;
     let mut mark = None;
@@ -343,7 +349,7 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
                         out.push(Event::WireDone(std::mem::take(&mut s.draft)));
                     }
                 } else {
-                    push_bend(p, sh, &mut s.draft, at, s.flip);
+                    push_way(p, (sheet, sh), &mut s.draft, at, s.flip);
                     s.flip = false;
                     if started && s.draft.len() >= 2 && connects(p, sh, at) {
                         out.push(Event::WireDone(std::mem::take(&mut s.draft)));
@@ -362,7 +368,7 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
                 }
             };
             if let Some(q) = end.filter(|_| !preview.is_empty()) {
-                push_bend(p, sh, &mut preview, q, s.flip);
+                push_way(p, (sheet, sh), &mut preview, q, s.flip);
             }
         }
         "place" => {

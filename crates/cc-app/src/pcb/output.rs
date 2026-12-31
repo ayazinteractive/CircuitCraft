@@ -6,6 +6,8 @@ use cc_ui::{dock, forms, shell, shell::Tone};
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+mod jobs;
+mod notes;
 
 /// The output window.
 #[derive(Default)]
@@ -15,6 +17,10 @@ pub struct Form {
     /// Why nothing was written, and the button that goes on anyway.
     problem: Option<(String, Option<(Go, &'static str)>)>,
     done: Option<String>,
+    tab: usize,
+    jobs: jobs::Form,
+    /// Why a note for the maker was refused.
+    refused: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Go {
@@ -38,11 +44,13 @@ pub fn safe_name(name: &str) -> String {
     if n.trim().is_empty() {
         "board".into()
     } else {
-        n.trim().into()
+        let n = n.trim();
+        let mark = if cc_fab::reserved(n) { "_" } else { "" };
+        format!("{mark}{n}")
     }
 }
 fn folder(s: &AppState) -> Result<PathBuf, String> {
-    let home = std::env::home_dir().ok_or("HOME is not set. Set it and restart the app.")?;
+    let home = crate::prefs::home().ok_or("HOME is not set. Set it and restart the app.")?;
     let name = safe_name(&s.session.project().name);
     Ok(home.join("Documents/CircuitCraft").join(name).join("fab"))
 }
@@ -50,7 +58,7 @@ fn folder(s: &AppState) -> Result<PathBuf, String> {
 pub fn chosen(s: &AppState, typed: &str, own: &str) -> Result<PathBuf, String> {
     let path = match typed.trim() {
         "" => folder(s)?.with_file_name(own),
-        t => match t.strip_prefix("~/").zip(std::env::home_dir()) {
+        t => match t.strip_prefix("~/").zip(crate::prefs::home()) {
             Some((rest, home)) => home.join(rest),
             None => t.into(),
         },
@@ -94,7 +102,27 @@ pub fn export(s: &mut AppState, id: &str) -> Result<String, String> {
         "the file already exists. Click again within 10 seconds to overwrite it.".into()
     })?;
     // The 3D view reads the path between "Exported: " and what `kept` adds.
-    Ok(format!("Exported: {}{}", path.display(), kept(&v)))
+    Ok(format!(
+        "Exported: {}{}{}",
+        path.display(),
+        kept(&v),
+        older(&v)
+    ))
+}
+/// Files of an earlier export that nothing has replaced, as a sentence after the result.
+pub fn older(reply: &serde_json::Value) -> String {
+    let files = reply["other_files"].as_array().into_iter().flatten();
+    let names: Vec<_> = files.filter_map(|v| v.as_str()).collect();
+    let more = match names.len().saturating_sub(4) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let first: Vec<_> = names.iter().take(4).copied().collect();
+    if first.is_empty() {
+        return String::new();
+    }
+    let first = first.join(", ");
+    format!(". Older files are still in the folder, delete them before you send it: {first}{more}")
 }
 /// The files the command left as they were, and what that means, as sentences after the result.
 fn kept(reply: &serde_json::Value) -> String {
@@ -119,7 +147,7 @@ const FILES: [(&str, &str); 8] = [
     ("Drill files", "plated and unplated holes"),
     ("Parts list", "BOM as CSV"),
     ("Pick and place", "positions of the fitted parts"),
-    ("PDF", "schematic and board"),
+    ("PDF", "schematic with parts list, board, fabrication notes"),
     ("Exchange", "IPC-2581, ODB++ and IPC-D-356 netlist"),
     ("KiCad PCB", "the board for other tools"),
     ("3D board", "STEP for mechanical design"),
@@ -176,15 +204,22 @@ fn write(s: &mut AppState, form: &mut Form, go: Go) {
     match s.session.execute(id, &params) {
         Ok(v) if go.one.is_some() => {
             let to = params["path"].as_str().unwrap_or_default();
-            form.done = Some(format!("Written: {to}{}{}", without_model(&v), kept(&v)));
+            form.done = Some(format!(
+                "Written: {to}{}{}{}",
+                without_model(&v),
+                kept(&v),
+                older(&v)
+            ));
         }
         Ok(v) => {
             let n = v["files"].as_array().map_or(0, Vec::len);
             form.done = Some(format!(
-                "{n} files written to {}{}{}",
+                "{} written to {}{}{}{}",
+                cc_look::text::count(n, "file"),
                 path.display(),
                 without_model(&v),
-                kept(&v)
+                kept(&v),
+                older(&v)
             ));
         }
         Err(e) => {
@@ -219,7 +254,17 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
     let mut go = None;
     let mut leave = false;
     let open = shell::window(ctx, "export", "Export for manufacturing", 520.0, |ui| {
-        let own = folder(s)
+        dock::tabs(
+            ui,
+            &["Export", "Output jobs", "Fabrication notes"],
+            &mut form.tab,
+        );
+        if form.tab == 2 {
+            notes::show(ui, s, &mut form.refused);
+            return;
+        }
+        let own = if form.tab == 1 { "jobs" } else { "fab" };
+        let own = chosen(s, "", own)
             .map(|f| f.display().to_string())
             .unwrap_or_default();
         let mut text = if form.folder.is_empty() {
@@ -231,6 +276,10 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
         if crate::pick::browse(ui, s, crate::pick::Pick::Folder, &mut text) || typed {
             form.folder = if text == own { String::new() } else { text };
             form.problem = None;
+        }
+        if form.tab == 1 {
+            jobs::show(ui, s, &mut form.jobs, &form.folder);
+            return;
         }
         dock::section(ui, "Files", |ui| {
             for (name, what) in FILES {
@@ -250,7 +299,11 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
             } else if let Some(e) = local(|l| l.failed.clone()) {
                 dock::note(ui, Tone::Error, &format!("The check failed: {e}"));
             } else if n > 0 {
-                dock::note(ui, Tone::Error, &format!("{n} design rule errors"));
+                dock::note(
+                    ui,
+                    Tone::Error,
+                    &cc_look::text::count(n, "design rule error"),
+                );
                 if forms::push_button(ui, "Show them", false) {
                     super::left::open(s, super::left::Shown::Checks);
                     leave = true;
@@ -262,7 +315,7 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
                 dock::note(
                     ui,
                     Tone::Warning,
-                    &format!("{open} connections are not routed"),
+                    &format!("Not routed: {}", cc_look::text::count(open, "connection")),
                 );
             }
             if stale(b) {
@@ -337,6 +390,7 @@ mod tests {
     fn names_are_safe() {
         assert_eq!(safe_name("../a/b"), "___a_b");
         assert_eq!(safe_name(""), "board");
+        assert_eq!(safe_name("aux"), "_aux");
     }
     #[test]
     fn parts_without_a_model_are_named() {
@@ -348,6 +402,12 @@ mod tests {
             "assembly/board.step: U3 is not in it, no file"
         ]);
         assert!(without_model(&json!({"left_out": left})).ends_with("3D model: U3"));
+    }
+    #[test]
+    fn older_files_are_named() {
+        assert_eq!(older(&json!({"other_files": []})), "");
+        let v = json!({"other_files": ["a", "b", "c", "d", "e"]});
+        assert!(older(&v).ends_with(": a, b, c, d and 1 more"));
     }
     #[test]
     fn a_kept_file_is_named() {

@@ -2,6 +2,7 @@
 use super::raster::Camera;
 use super::scene::{Bodies, Item, Scene};
 use cc_model::FootprintId;
+use std::collections::HashSet;
 
 type P = [f32; 3];
 
@@ -101,8 +102,10 @@ pub struct Report {
     pub heights: [Vec<(FootprintId, f32)>; 2],
     /// Parts whose bodies run into each other.
     pub touching: Vec<(FootprintId, FootprintId)>,
-    /// Parts that reach over the edge of the board, and how far.
+    /// Parts that reach over the edge of the board or a cut-out, and how far.
     pub over: Vec<(FootprintId, f32)>,
+    /// Parts whose bodies go into the board where it has no hole, and how deep.
+    pub sunk: Vec<(FootprintId, f32)>,
 }
 /// Bodies may enter each other this far, mm: models are not more exact.
 const SLACK: f32 = 0.05;
@@ -117,19 +120,17 @@ pub fn report(scene: &Scene, bodies: &Bodies) -> Report {
                 out.heights[side].push((i.id, high));
             }
         }
-        // shortcut: measured from the box around the board, use the outline when boards with notches need it
-        let reach = |points: &mut dyn Iterator<Item = P>| {
-            let far = |p: P| (p[0].abs() - half[0]).max(p[1].abs() - half[1]);
-            points.map(far).fold(0.0, f32::max)
-        };
-        if reach(&mut corners(i.lo, i.hi).into_iter()) > SLACK {
-            let far = reach(&mut bodies.triangles(i).flatten());
-            if far > SLACK {
-                out.over.push((i.id, far));
-            }
+        let far = over(scene, bodies, i);
+        if far > SLACK {
+            out.over.push((i.id, far));
+        }
+        let deep = sunk(scene, bodies, i);
+        if deep > 0.0 {
+            out.sunk.push((i.id, deep));
         }
     }
-    for list in out.heights.iter_mut().chain([&mut out.over]) {
+    let lists = out.heights.iter_mut().chain([&mut out.over, &mut out.sunk]);
+    for list in lists {
         list.sort_by(|a, b| b.1.total_cmp(&a.1));
     }
     let mut order: Vec<&Item> = bodies.items.iter().collect();
@@ -149,6 +150,65 @@ pub fn report(scene: &Scene, bodies: &Bodies) -> Report {
     out.touching.sort();
     out
 }
+/// The step in which the surface of a body is felt, mm.
+const STEP: f32 = 0.25;
+/// How far a body reaches over the edge of the board, or over a cut-out that is not its own.
+fn over(scene: &Scene, bodies: &Bodies, i: &Item) -> f32 {
+    let mid = [0, 1].map(|k| (i.lo[k] + i.hi[k]) / 2.0);
+    let around = (i.hi[0] - i.lo[0]).hypot(i.hi[1] - i.lo[1]) / 2.0;
+    if scene.inside_for(mid, Some(i.id)) && scene.edge_gap(mid, i.id) > around {
+        return 0.0;
+    }
+    let mut seen = HashSet::new();
+    let mut far = 0.0;
+    for t in bodies.triangles(i) {
+        let long = (0..3).map(|k| {
+            let d = minus(t[(k + 1) % 3], t[k]);
+            d[0].hypot(d[1])
+        });
+        // shortcut: a side is felt in 200 steps, more for parts above 50 mm if small cut-outs under them matter
+        let n = (long.fold(0.0, f32::max) / STEP).ceil().clamp(1.0, 200.0) as u16;
+        for a in 0..=n {
+            for b in 0..=n - a {
+                let w = [a, b, n - a - b].map(|v| f32::from(v) / f32::from(n));
+                let p = [0, 1].map(|k| w[0] * t[0][k] + w[1] * t[1][k] + w[2] * t[2][k]);
+                let place = p.map(|v| (v * 100.0).round() as i32);
+                if seen.insert(place) && !scene.inside_for(p, Some(i.id)) {
+                    far = f32::max(far, scene.edge_gap(p, i.id));
+                }
+            }
+        }
+    }
+    far
+}
+/// Less than this is a lead that stands a little low, mm.
+const DEEP: f32 = 0.15;
+/// How deep a body goes into the board where there is neither a hole nor a cut-out.
+fn sunk(scene: &Scene, bodies: &Bodies, i: &Item) -> f32 {
+    let half = scene.size[2] / 2.0;
+    let level = half - DEEP;
+    if i.lo[2] > level || i.hi[2] < -level {
+        return 0.0;
+    }
+    let front = i.lo[2] + i.hi[2] > 0.0;
+    let mut deep = 0.0;
+    for t in bodies.triangles(i) {
+        // Corners inside the board, and where a side goes through its middle.
+        let through = (0..3).filter_map(|k| {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let s = a[2] / (a[2] - b[2]);
+            ((a[2] > 0.0) != (b[2] > 0.0)).then(|| [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * s))
+        });
+        for p in t.into_iter().filter(|p| p[2].abs() < level).chain(through) {
+            let d = if front { half - p[2] } else { half + p[2] };
+            let at = [p[0], p[1]];
+            if d > deep && scene.inside(at) && !scene.drilled(at, DEEP) {
+                deep = d;
+            }
+        }
+    }
+    deep
+}
 /// Does a surface of one part cut one of the other inside the box, or is one inside the other?
 fn meet(bodies: &Bodies, a: &Item, b: &Item, lo: P, hi: P) -> bool {
     // `axes`: 3 for the box, 2 also for what is above and below it.
@@ -160,11 +220,22 @@ fn meet(bodies: &Bodies, a: &Item, b: &Item, lo: P, hi: P) -> bool {
         .collect()
     };
     let up = if a.hi[2] + a.lo[2] > 0.0 { 1.0 } else { -1.0 };
-    let (tall, other) = (near(a, 2), near(b, 2));
+    // Bodies of the same size line up, and faces in one plane never cross: one of them is a little smaller.
+    let mid = [0, 1, 2].map(|k| (a.lo[k] + a.hi[k]) / 2.0);
+    let less = |v: f32, k: usize| {
+        let half = (a.hi[k] - a.lo[k]) / 2.0;
+        // Not the same in every direction, so that edges do not meet either.
+        mid[k] + (v - mid[k]) * (1.0 - (SLACK * [0.31, 0.37, 0.43][k] / half.max(SLACK)))
+    };
+    let smaller = |all: Vec<[P; 3]>| -> Vec<[P; 3]> {
+        let one = |t: [P; 3]| t.map(|p| [0, 1, 2].map(|k| less(p[k], k)));
+        all.into_iter().map(one).collect()
+    };
+    let (tall, other) = (smaller(near(a, 2)), near(b, 2));
     if within(&tall, &other, up, lo, hi) || within(&other, &tall, up, lo, hi) {
         return true;
     }
-    let (a, b) = (near(a, 3), near(b, 3));
+    let (a, b) = (smaller(near(a, 3)), near(b, 3));
     a.iter().any(|s| {
         let apart = |t: &[P; 3]| {
             (0..3).any(|k| {
@@ -351,5 +422,114 @@ mod tests {
         assert_eq!(s.report.touching, [(ids[0], ids[1])]);
         assert_eq!(s.report.over.len(), 1);
         assert!(s.report.over[0].0 == ids[2] && s.report.over[0].1 > 0.3);
+    }
+    #[test]
+    fn bodies_that_line_up_collide_and_neighbours_do_not() {
+        let (ctx, p, mut s) = start();
+        let b = p.board.as_ref().unwrap();
+        let by_name = |n: &str| b.footprints.iter().find(|f| f.1.designator == n).unwrap();
+        let ((r1, one), (r2, _)) = (by_name("R1"), by_name("R2"));
+        let (r1, r2, at, rot) = (*r1, *r2, one.at, one.rot);
+        let size = (0..4).map(|n| top(&s, n)).find(|i| i.0 == r1).unwrap();
+        let mut hits = |by: Pt, turn: i32| {
+            let mut p = p.clone();
+            let b = Arc::make_mut(&mut p).board.as_mut().unwrap();
+            let f = b.footprints.get_mut(&r2).unwrap();
+            (f.at, f.rot) = (at + by, Angle((rot.0 + turn * 1000).rem_euclid(360_000)));
+            frame(&ctx, &p, &mut s, vec![]);
+            s.report.touching.contains(&(r1.min(r2), r1.max(r2)))
+        };
+        for turn in [0, 90, 180, 270] {
+            assert!(hits(Pt::default(), turn), "{turn}");
+        }
+        for (x, y) in [(0.0, 0.4), (0.4, 0.0), (0.0, -0.4), (0.3, 0.3), (0.0, 0.1)] {
+            for turn in [0, 90, 180] {
+                assert!(hits(Pt::mm(x, y), turn), "{x} {y} {turn}");
+            }
+        }
+        // Side by side, touching or nearly.
+        let [w, h] = [0, 1].map(|k| f64::from(size.2[k] - size.1[k]));
+        for gap in [0.0, 0.01, 0.5] {
+            assert!(!hits(Pt::mm(w + gap, 0.0), 0), "{gap}");
+            assert!(!hits(Pt::mm(0.0, h + gap), 0), "{gap}");
+            assert!(!hits(Pt::mm(0.0, h + gap), 180), "{gap}");
+        }
+    }
+    #[test]
+    fn overhang_is_measured_from_the_real_edge() {
+        let (ctx, mut p, mut s) = start();
+        let (id, lo, hi) = top(&s, 0);
+        assert!(s.report.over.is_empty() && s.report.sunk.is_empty());
+        let b = Arc::make_mut(&mut p).board.as_mut().unwrap();
+        let at = b.footprints[&id].at;
+        // A cut-out of 2 x 2 mm under the middle of the part: 1 mm from its middle to the edge.
+        let square = |c: Pt| {
+            DrawingKind::Poly(Poly {
+                outer: [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                    .map(|(x, y)| c + Pt::mm(x, y))
+                    .to_vec(),
+                holes: vec![],
+            })
+        };
+        let slot = |kind| Drawing {
+            layer: EDGE,
+            width: Nm(0),
+            kind,
+        };
+        assert!(hi[0] - lo[0] > 2.0 || hi[1] - lo[1] > 2.0);
+        b.drawings.insert(ShapeId(900), slot(square(at)));
+        frame(&ctx, &p, &mut s, vec![]);
+        let [(who, far)] = s.report.over[..] else {
+            panic!("{:?}", s.report.over)
+        };
+        assert!(who == id && (0.3..=1.0).contains(&far), "{far}");
+        // The slot that the part itself brings along is meant.
+        let b = Arc::make_mut(&mut p).board.as_mut().unwrap();
+        b.drawings.remove(&ShapeId(900));
+        let f = b.footprints.get_mut(&id).unwrap();
+        f.footprint.drawings.push(slot(square(Pt::default())));
+        frame(&ctx, &p, &mut s, vec![]);
+        assert_eq!(s.report.over, []);
+    }
+    #[test]
+    fn a_body_in_the_board_needs_a_hole() {
+        use super::super::scene::{self, Bodies, Item as Body};
+        let scene = scene::build(
+            samples::divider().board.as_ref().unwrap(),
+            &ViaRules::default(),
+            64,
+        );
+        let half = scene.size[2] / 2.0;
+        // A flat plate that stands from 2 mm above to `z`, at a place of the board.
+        let sunk = |x: f32, y: f32, z: f32| {
+            let at = [[x, y, 2.0], [x + 0.1, y, 2.0], [x, y, z]];
+            let simple = vec![raster::Tri {
+                at,
+                uv: [[0.0; 2]; 3],
+                normal: [[0.0; 3]; 3],
+                paint: raster::Paint::Metal,
+            }];
+            let item = Body {
+                id: FootprintId(1),
+                simple: 0..1,
+                real: 0..0,
+                lo: [x, y, z],
+                hi: [x + 0.1, y, 2.0],
+                base: [0.0; 4],
+                turn: [1.0, 0.0],
+            };
+            let all = Bodies {
+                simple,
+                items: vec![item],
+                ..Default::default()
+            };
+            hand::sunk(&scene, &all, &all.items[0])
+        };
+        assert_eq!(sunk(0.0, 10.0, half - 0.1), 0.0);
+        assert!((sunk(0.0, 10.0, half - 0.5) - 0.5).abs() < 1e-5);
+        assert!((sunk(0.0, 10.0, -5.0) - half).abs() < 1e-5, "right through");
+        // Beside the board, and in the hole of V1 at 5.73, 15 on the board of 40 x 30 mm.
+        assert_eq!(sunk(30.0, 10.0, -5.0), 0.0);
+        assert_eq!(sunk(5.73 - 20.0, 0.0, -5.0), 0.0);
     }
 }

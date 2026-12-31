@@ -2,7 +2,10 @@
 use super::{Sim, data, parse};
 use cc_canvas::plot::{self, si};
 use cc_look::tokens::Tokens;
-use cc_spice::{Figure, RunData, study::Summary};
+use cc_spice::{
+    Figure, RunData,
+    study::{Grid, Summary},
+};
 use cc_ui::{
     dock,
     table::{Column, table},
@@ -21,6 +24,8 @@ pub struct Run {
 pub struct Family {
     pub runs: Vec<Run>,
     pub measures: Vec<Summary>,
+    /// Of a sweep over two values.
+    pub grid: Option<Grid>,
     /// Monte Carlo, not a sweep.
     pub random: bool,
     pub log: bool,
@@ -37,7 +42,8 @@ impl Family {
     pub fn read(v: &Value, log: bool) -> Option<Family> {
         let axis = &v["axis"];
         let runs = v["runs"].as_array()?.iter().map(|r| {
-            let curves = r["x"].as_array().is_some_and(|x| x.len() > 1);
+            let some = r["vectors"].as_object().is_some_and(|v| !v.is_empty());
+            let curves = some && r["x"].as_array().is_some_and(|x| x.len() > 1);
             let data = curves.then(|| {
                 let mut d = parse(r);
                 d.axis = axis.as_str().unwrap_or_default().into();
@@ -57,10 +63,15 @@ impl Family {
         let notes = v["notes"].as_array().into_iter().flatten();
         Some(Family {
             measures: serde_json::from_value(v["measurements"].clone()).ok()?,
+            grid: serde_json::from_value(v["grid"].clone()).ok(),
             failed: v["failed"].as_u64().unwrap_or_default() as usize,
             tolerances: v["tolerances"].as_object().map_or(0, |t| t.len()),
             notes: notes.filter_map(|n| n.as_str().map(String::from)).collect(),
-            by_run: usize::from(!random),
+            by_run: if v["grid"].is_object() {
+                2
+            } else {
+                usize::from(!random)
+            },
             measure: 0,
             run: runs.iter().position(|r| r.data.is_some()).unwrap_or(0),
             random,
@@ -78,6 +89,9 @@ impl Family {
             };
             if self.random {
                 return out;
+            }
+            if let Some(g) = &self.grid {
+                return self.rows(g, out);
             }
             let at = v.and_then(|v| v["runs"].as_array()).into_iter().flatten();
             let at: Vec<Option<f64>> = at.map(|r| r["at"].as_f64()).collect();
@@ -105,8 +119,111 @@ impl Family {
             out
         })
     }
+    /// One line over the first value for each of the second.
+    fn rows(&self, g: &Grid, mut out: RunData) -> RunData {
+        let mut order: Vec<(f64, usize)> = Vec::new();
+        order.extend(
+            g.columns
+                .at
+                .iter()
+                .enumerate()
+                .filter_map(|(i, x)| Some(((*x)?, i))),
+        );
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.x = order.iter().map(|o| o.0).collect();
+        for (k, m) in self.measures.iter().enumerate() {
+            for (row, label) in g.rows.labels.iter().enumerate() {
+                let run = |i: usize| self.runs.get(row * g.columns.labels.len() + i);
+                let y = order
+                    .iter()
+                    .map(|o| run(o.1)?.measures.get(k).copied().flatten());
+                let name = format!("{}, {label}", m.name);
+                out.vectors
+                    .insert(name.clone(), y.map(|v| v.unwrap_or(f64::NAN)).collect());
+                let unit = m.unit.clone();
+                let figure = Figure {
+                    value: 0.0,
+                    unit,
+                    note: None,
+                };
+                out.figures.insert(name, figure);
+            }
+        }
+        out
+    }
     pub fn has_curves(&self) -> bool {
         self.runs.iter().any(|r| r.data.is_some())
+    }
+    /// One row for each sample of each run.
+    pub fn curves_csv(&self, shown: &[String]) -> Result<String, String> {
+        let mut out = String::new();
+        for r in &self.runs {
+            let Some(d) = &r.data else { continue };
+            let all: Vec<_> = r
+                .signals
+                .iter()
+                .filter(|q| shown.contains(&q.name))
+                .collect();
+            if all.is_empty() {
+                continue;
+            }
+            let part = data::csv(d, &all, (f64::NEG_INFINITY, f64::INFINITY));
+            let label = data::quote(r.label.clone());
+            for (i, line) in part.lines().enumerate() {
+                match (i, out.is_empty()) {
+                    (0, true) => out = format!("run,{line}\n"),
+                    (0, false) => {}
+                    _ => out += &format!("{label},{line}\n"),
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err("these runs kept no curves, or none is shown; choose Runs".into());
+        }
+        Ok(out)
+    }
+    pub fn runs_csv(&self) -> String {
+        let heads = self.measures.iter().map(|m| data::head(&m.name, &m.unit));
+        let heads: Vec<_> = ["run".into()]
+            .into_iter()
+            .chain(heads)
+            .chain(["problem".into()])
+            .collect();
+        let mut out = heads.join(",") + "\n";
+        for r in &self.runs {
+            let value = |i: usize| {
+                r.measures
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map_or(String::new(), |v| v.to_string())
+            };
+            let mut row = vec![data::quote(r.label.clone())];
+            row.extend((0..self.measures.len()).map(value));
+            row.push(data::quote(r.error.clone().unwrap_or_default()));
+            out += &(row.join(",") + "\n");
+        }
+        out
+    }
+    pub fn statistics_csv(&self) -> String {
+        let mut out =
+            "measurement,unit,runs,nominal,mean,sigma,min,max,worst min,worst max\n".to_string();
+        for m in &self.measures {
+            let worst = m.worst.as_ref();
+            let all = [
+                m.nominal,
+                m.mean,
+                m.sigma,
+                m.min,
+                m.max,
+                worst.and_then(|w| w.min),
+                worst.and_then(|w| w.max),
+            ];
+            let all = all.map(|v| v.map_or(String::new(), |v| v.to_string()));
+            let name = data::quote(m.name.clone());
+            out += &format!("{name},{},{},{}\n", m.unit, m.count, all.join(","));
+        }
+        out
     }
     pub fn rebuild(&mut self, exprs: &[String], decibel: bool) {
         for r in &mut self.runs {
@@ -144,12 +261,14 @@ pub fn show(ui: &mut Ui, sim: &mut Sim) {
     // The panel keeps its height when the table is short.
     ui.set_min_height(ui.available_height());
     ui.horizontal(|ui| {
-        dock::tabs(ui, &["Statistics", "Runs"], &mut f.by_run);
+        let views = ["Statistics", "Runs", "Map"];
+        let n = if f.grid.is_some() { 3 } else { 2 };
+        dock::tabs(ui, &views[..n], &mut f.by_run);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(12.0);
-            let mut text = format!("{} runs", f.runs.len() - usize::from(f.random));
+            let mut text = cc_look::text::count(f.runs.len() - usize::from(f.random), "run");
             if f.random {
-                text += &format!(", {} parts varied", f.tolerances);
+                text += &format!(", {} varied", cc_look::text::count(f.tolerances, "part"));
             }
             ui.colored_label(t.text_dim, text);
             if f.failed > 0 {
@@ -172,7 +291,19 @@ pub fn show(ui: &mut Ui, sim: &mut Sim) {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| histogram(ui, f));
     }
-    if f.by_run == 1 {
+    if let (2, Some(g)) = (f.by_run, &f.grid) {
+        if let Some(m) = f.measures.get(f.measure) {
+            let all: Vec<_> = f
+                .runs
+                .iter()
+                .map(|r| r.measures.get(f.measure).copied().flatten())
+                .collect();
+            let area = ui.available_rect_before_wrap().shrink2(vec2(12.0, 4.0));
+            let (columns, rows) = (&g.columns.labels, &g.rows.labels);
+            chosen = plot::more::map(ui, area, (&m.name, &m.unit), columns, rows, &all, f.run)
+                .filter(|i| f.runs.get(*i).is_some_and(|r| r.data.is_some()));
+        }
+    } else if f.by_run == 1 {
         let columns: Vec<_> = f
             .measures
             .iter()

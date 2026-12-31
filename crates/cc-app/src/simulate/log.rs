@@ -6,13 +6,11 @@ pub struct Entry {
     pub text: String,
 }
 
+/// Replaced by what to do on this system.
+const NO_ENGINE: &str = "ngspice was not found.";
 /// Part of a message in lower case, and the advice for it. The first match wins.
 const ADVICE: [(&str, bool, &str); 14] = [
-    (
-        "cannot start ngspice",
-        true,
-        "ngspice was not found. Install it (macOS: brew install ngspice) or set NGSPICE_PATH to its program file.",
-    ),
+    ("cannot start ngspice", true, NO_ENGINE),
     (
         "singular matrix",
         true,
@@ -106,11 +104,18 @@ pub fn explain(log: &str) -> Vec<Entry> {
             continue;
         }
         let Some((key, error, advice)) = ADVICE.iter().find(|a| low.contains(a.0)) else {
+            // Written in small letters it is our own, and says something about the circuit.
+            if let Some(text) = line.strip_prefix("warning: ") {
+                let text = format!("{text}.");
+                out.push(Entry { error: false, text });
+            }
             continue;
         };
         let named = low.contains("check node") || !error;
         let line = line.trim_start_matches("warning: ");
-        let text = if named {
+        let text = if *advice == NO_ENGINE {
+            format!("{NO_ENGINE} {}", cc_spice::install())
+        } else if named {
             format!("{line}. {advice}")
         } else {
             (*advice).to_string()
@@ -148,13 +153,16 @@ mod tests {
         );
         assert!(e[0].text.contains("check node out") && e[0].text.contains("DC path"));
         assert!(e[3].text.starts_with("J2 has no"));
+        // Our own warnings have no advice, and are shown all the same.
+        let own = explain("Warning: something of ngspice\nwarning: Q1: a loose line");
+        assert_eq!((own.len(), own[0].text.as_str()), (1, "Q1: a loose line."));
         let hinted = explain(&format!("ngspice failed\nhint: Look at Q1.\n{log}"));
         assert_eq!((hinted.len(), hinted[0].text.as_str()), (3, "Look at Q1."));
         assert!(explain("Doing analysis at TEMP = 27").is_empty());
         assert!(
             explain("Cannot start ngspice: No such file")[0]
                 .text
-                .contains("brew install")
+                .contains("NGSPICE_PATH")
         );
     }
 }

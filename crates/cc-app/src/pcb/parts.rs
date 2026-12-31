@@ -126,11 +126,9 @@ pub fn pick_up(s: &mut AppState, first: Option<FootprintId>) {
     let all = unplaced(s);
     let p = s.session.project().clone();
     let own = footprints(s);
-    let from_sheet: Vec<_> = (s.schematic.selected.iter())
-        .filter_map(|i| match i {
-            Item::Symbol(_, id) => p.footprint_of(*id),
-            _ => None,
-        })
+    let from_sheet: Vec<_> = crate::schematic::selected_here(s)
+        .into_iter()
+        .filter_map(|id| p.expanded().footprint_of(id))
         .collect();
     let some = |v: &[FootprintId]| -> Vec<FootprintId> {
         all.iter().filter(|id| v.contains(id)).copied().collect()
@@ -260,8 +258,8 @@ pub fn poll(ctx: &egui::Context, s: &mut AppState) {
                 v.filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
             };
             let mut text = format!(
-                "{} parts placed: a starting point to go on from by hand.",
-                v["placed"]
+                "{} placed: a starting point to go on from by hand.",
+                cc_look::text::count(v["placed"].as_u64().unwrap_or(0) as usize, "part")
             );
             let (left, stay) = (names("unplaced"), names("skipped"));
             if !left.is_empty() {

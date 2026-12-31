@@ -2,7 +2,8 @@
 pub use crate::base::keycap;
 use crate::base::{hit, icon_at, icon_button, line, tab as tab_button, text_width, tip};
 pub use crate::overlay::{
-    Command, Hit, Kind, Page, busy, command_palette, confirm, pages, progress, toast, window,
+    Command, Hit, Kind, Page, busy, command_palette, confirm, drag_label, drop_mark, pages,
+    progress, step, toast, window,
 };
 use cc_look::{Tokens, fonts};
 use egui::{

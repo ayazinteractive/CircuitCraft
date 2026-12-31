@@ -4,9 +4,11 @@ mod family;
 mod flow;
 mod form;
 mod log;
+mod power;
 mod saved;
 mod source;
 mod strip;
+mod view;
 use crate::state::{AppState, Done};
 use cc_canvas::plot::{self, si};
 use cc_look::tokens::{EdaTokens, Tokens};
@@ -89,6 +91,10 @@ pub struct Sim {
     failure: bool,
     waiting: bool,
     csv: Option<String>,
+    /// What the CSV file holds, of `TABLES`.
+    table: usize,
+    view: view::View,
+    power: power::Rows,
     /// This file exists and a second click overwrites it.
     confirm: Option<PathBuf>,
     /// The runs of a sweep or Monte Carlo; `data` is the one drawn in full.
@@ -133,6 +139,9 @@ impl Default for Sim {
             failure: false,
             waiting: false,
             csv: None,
+            table: 0,
+            view: Default::default(),
+            power: Default::default(),
             confirm: None,
             family: None,
             progress: Default::default(),
@@ -240,7 +249,12 @@ impl Sim {
                 _ => Group::Voltage,
             };
             let volts = self.signals.iter().filter(|s| s.group == want);
-            let volts: Vec<_> = volts.take(SHOWN).map(|s| s.base.clone()).collect();
+            let mut volts: Vec<_> = volts.take(SHOWN).map(|s| s.base.clone()).collect();
+            if volts.is_empty() {
+                // An impedance.
+                let all = self.signals.iter().filter(|s| s.group == Group::Calculated);
+                volts = all.take(SHOWN).map(|s| s.base.clone()).collect();
+            }
             self.panes = data::arrange(&self.signals, &volts);
         }
         self.runs += 1;
@@ -329,9 +343,35 @@ fn kept(sim: &Sim) -> Vec<String> {
     out.truncate(SHOWN);
     out
 }
-fn run(s: &mut AppState) {
+/// The form shows the analysis of the project.
+fn follow(s: &mut AppState) {
     s.sim.know(s.session.project(), s.session.revision());
-    let (id, ask) = match s.sim.form.request(&kept(&s.sim)) {
+    s.sim.form.follow(s.session.project(), &s.sim.nets.1);
+}
+/// What the user set in the form becomes the analysis of the project.
+fn keep(s: &mut AppState) {
+    let Some(a) = s.sim.form.changed() else {
+        return;
+    };
+    // The circuit is the same, so the results stay valid.
+    let fresh = s.sim.revision == s.session.revision();
+    if s.run("sim.set_analysis", serde_json::json!({"analysis": a}))
+        .is_some()
+        && fresh
+    {
+        s.sim.revision = s.session.revision();
+    }
+}
+fn run(s: &mut AppState) {
+    follow(s);
+    let project = s.session.project().clone();
+    s.sim.form.fill(&project, &s.sim.nets.1);
+    keep(s);
+    if let Some(e) = s.sim.form.problem.clone() {
+        s.warn(e);
+        return;
+    }
+    let (id, ask) = match s.sim.form.request(&project, &kept(&s.sim)) {
         Ok(a) => a,
         Err(e) => {
             s.warn(e);
@@ -352,8 +392,12 @@ pub fn finish(s: &mut AppState, v: &Value, revision: u64) {
     let sim = &mut s.sim;
     // Only one kind of result is shown, so an old family never stands beside a new run.
     let first = sim.family.is_none();
-    let log = sim.form.repeat == 1 && sim.form.log;
+    let log = matches!(sim.form.repeat, 1 | 3) && sim.form.vary[0].log;
     sim.family = family::Family::read(v, log);
+    if let (Some(f), Some(text)) = (&mut sim.family, answer(v)) {
+        f.notes.insert(0, text.clone());
+        s.notice = Some(text);
+    }
     let d = match &sim.family {
         Some(f) => f.data(Some(v)),
         None => parse(v),
@@ -373,12 +417,6 @@ pub fn finish(s: &mut AppState, v: &Value, revision: u64) {
     // The engine leaves the log out of a good result, so what can be known is said here.
     let mut lines = d.log.join("\n");
     if d.log.is_empty() {
-        lines.extend(
-            sim.family
-                .iter()
-                .flat_map(|f| &f.notes)
-                .map(|n| format!("{n}\n")),
-        );
         let project = s.session.project().expanded();
         let leads = project.leads();
         let all = project.sheets.values();
@@ -391,7 +429,15 @@ pub fn finish(s: &mut AppState, v: &Value, revision: u64) {
         }
     }
     sim.log = log::explain(&lines);
-    let silent = |d: &cc_spice::RunData| d.vectors.values().flatten().all(|v| *v == 0.0);
+    // What a study has to say about its numbers is not a message of ngspice: all of it is shown.
+    let notes = sim.family.iter().flat_map(|f| &f.notes);
+    sim.log.extend(notes.map(|n| log::Entry {
+        error: false,
+        text: n.clone(),
+    }));
+    let silent = |d: &cc_spice::RunData| {
+        !d.vectors.is_empty() && d.vectors.values().flatten().all(|v| *v == 0.0)
+    };
     if Kind::of(&d) == Kind::Ac && silent(&d) {
         sim.log.push(log::Entry {
             error: false,
@@ -425,6 +471,32 @@ fn failed(s: &mut AppState) {
         short
     });
     (s.sim.log, s.sim.raw, s.sim.failure) = (log, text, true);
+}
+
+/// What a search found, in words.
+fn answer(v: &Value) -> Option<String> {
+    let a: cc_spice::study::Answer = serde_json::from_value(v["seek"].clone()).ok()?;
+    let runs = v["runs"].as_array().into_iter().flatten();
+    let label = |r: &Value| r["at"].as_f64() == a.at;
+    let label = runs
+        .into_iter()
+        .find(|r| label(r))
+        .and_then(|r| r["label"].as_str());
+    let value = si(a.value.unwrap_or(f64::NAN), &a.unit);
+    Some(match (a.problem, label) {
+        (None, Some(l)) => {
+            let more = match a.others.len() {
+                0 => "",
+                _ => {
+                    " Other values in this range give it too: see where the curve passes it again."
+                }
+            };
+            let note = a.note.map_or(String::new(), |n| format!(" {n}."));
+            format!("{l} gives {value}.{more}{note}")
+        }
+        (Some(e), Some(l)) => format!("Not found. {e}. The closest is {l} with {value}."),
+        (e, None) => format!("Not found. {}.", e.unwrap_or_default()),
+    })
 }
 
 pub fn tabs(s: &AppState) -> Vec<Tab> {
@@ -467,6 +539,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                         curves,
                         sim.reference.is_some(),
                     ),
+                    button("sim.picture", "Copy picture", "export", curves, false),
                 ],
             ),
             section(
@@ -484,6 +557,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
 }
 
 pub fn action(s: &mut AppState, id: &str) -> bool {
+    follow(s);
     let sim = &mut s.sim;
     match id {
         "sim.run" => run(s),
@@ -498,6 +572,7 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
                 _ => None,
             }
         }
+        "sim.picture" => sim.view.shoot = true,
         "sim.schematic" => sim.strip_open = !sim.strip_open,
         _ => match KINDS.iter().position(|k| k.0 == id) {
             Some(kind) => sim.form.kind = kind,
@@ -552,11 +627,11 @@ pub fn show(ui: &mut Ui, s: &mut AppState) {
     if key(egui::Key::Escape) {
         s.sim.axis.cursors = [None; 2];
     }
+    follow(s);
     let stale = s.sim.data.is_some() && s.sim.revision != s.session.revision();
     let project = s.session.project().clone();
     status(ui, s, &project, stale);
     dock::left(ui, "sim_left", |ui| signals(ui, &mut s.sim));
-    s.sim.know(&project, s.session.revision());
     dock::right(ui, "sim_right", |ui| {
         dock::tabs(ui, &["Setup", "Results"], &mut s.sim.side);
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -573,12 +648,19 @@ pub fn show(ui: &mut Ui, s: &mut AppState) {
                 );
             }
             saved::noise(ui, &s.sim);
+            view::setup(ui, &mut s.sim);
             cursors(ui, &mut s.sim);
             measurements(ui, &mut s.sim);
             saved::show(ui, s, &project);
+            if !stale {
+                power::show(ui, &mut s.sim, &project);
+            }
             export(ui, s, &project.name);
         });
     });
+    if !ui.ctx().text_edit_focused() {
+        keep(s);
+    }
     let full = ui.available_rect_before_wrap();
     if s.sim.strip_open {
         let t = Tokens::get(ui.ctx());
@@ -601,7 +683,9 @@ pub fn show(ui: &mut Ui, s: &mut AppState) {
             .frame(egui::Frame::NONE.fill(t.panel))
             .show(ui, |ui| family::show(ui, &mut s.sim));
     }
+    s.sim.view.area = Some(ui.available_rect_before_wrap());
     centre(ui, s, stale);
+    view::copy(ui, &mut s.sim);
     s.sim.cursor = s.sim.axis.cursors[0];
 }
 
@@ -740,6 +824,11 @@ fn centre(ui: &mut Ui, s: &mut AppState, stale: bool) {
         family::histogram(&mut child, f);
         return;
     }
+    if kind == Kind::Op && sim.family.is_some() {
+        let text = "What was compared has no order, so there is no curve. The table below has the numbers.";
+        message(ui, rect, text, t.text_dim);
+        return;
+    }
     let silent = sim.log.iter().find(|e| e.text == NO_AC);
     if kind == Kind::Op {
         operating_point(ui, sim, stale);
@@ -749,7 +838,7 @@ fn centre(ui: &mut Ui, s: &mut AppState, stale: bool) {
         let text =
             "All signals are hidden. Turn one on in the list, or click a wire in the schematic.";
         message(ui, rect, text, t.text_dim);
-    } else {
+    } else if !view::show(ui, sim, rect) {
         plots(ui, sim, kind, rect);
     }
 }
@@ -1350,7 +1439,12 @@ fn export(ui: &mut Ui, s: &mut AppState, project: &str) {
         return;
     }
     let mut go = false;
-    dock::section(ui, "Export visible data", |ui| {
+    dock::section(ui, "Export", |ui| {
+        if s.sim.family.is_none() {
+            s.sim.table = 0;
+        } else if forms::choice_row(ui, "Data", &TABLES, &mut s.sim.table) {
+            s.sim.confirm = None;
+        }
         let file = s.sim.csv.get_or_insert_with(|| {
             let name: String = project
                 .chars()
@@ -1369,12 +1463,13 @@ fn export(ui: &mut Ui, s: &mut AppState, project: &str) {
         s.notice = Some(write_csv(&mut s.sim).unwrap_or_else(|e| format!("Nothing exported: {e}")));
     }
 }
+const TABLES: [&str; 4] = ["Visible curves", "Curves of all runs", "Runs", "Statistics"];
 /// Writes the shown signals; an existing file is replaced only by a second click.
 fn write_csv(sim: &mut Sim) -> Result<String, String> {
     let text = sim.csv.clone().unwrap_or_default();
     let text = text.trim();
     let path = match text.strip_prefix("~/") {
-        Some(rest) => std::env::home_dir().ok_or("No home folder")?.join(rest),
+        Some(rest) => crate::prefs::home().ok_or("No home folder")?.join(rest),
         None => PathBuf::from(text),
     };
     if !path.is_absolute() || path.file_name().is_none() {
@@ -1388,6 +1483,30 @@ fn write_csv(sim: &mut Sim) -> Result<String, String> {
         sim.confirm = Some(path);
         return Err(e);
     }
+    let body = match (&sim.family, sim.table) {
+        (Some(f), 1) => {
+            let shown = sim.panes.iter().flat_map(|p| p.names.iter().cloned());
+            f.curves_csv(&shown.collect::<Vec<_>>())?
+        }
+        (Some(f), 2) => f.runs_csv(),
+        (Some(f), 3) => f.statistics_csv(),
+        _ => visible_csv(sim)?,
+    };
+    let write = || {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, &body)
+    };
+    write().map_err(|e: std::io::Error| e.to_string())?;
+    sim.confirm = None;
+    Ok(format!(
+        "Exported {}: {}",
+        cc_look::text::count(body.lines().count().saturating_sub(1), "row"),
+        path.display()
+    ))
+}
+fn visible_csv(sim: &Sim) -> Result<String, String> {
     let d = sim.data.as_ref().ok_or("there are no results")?;
     let op = Kind::of(d) == Kind::Op;
     let mut shown: Vec<&Signal> = Vec::new();
@@ -1398,20 +1517,7 @@ fn write_csv(sim: &mut Sim) -> Result<String, String> {
         return Err("no signal is shown".into());
     }
     let range = sim.range().ok_or("there are no results")?;
-    let body = data::csv(d, &shown, range);
-    let write = || {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&path, &body)
-    };
-    write().map_err(|e: std::io::Error| e.to_string())?;
-    sim.confirm = None;
-    Ok(format!(
-        "Exported {} rows: {}",
-        body.lines().count().saturating_sub(1),
-        path.display()
-    ))
+    Ok(data::csv(d, &shown, range))
 }
 
 #[cfg(test)]

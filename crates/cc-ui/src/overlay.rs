@@ -172,7 +172,7 @@ pub fn pages(
 pub fn confirm(ctx: &Context, title: &str, text: &str, answers: &[&str]) -> Option<usize> {
     let tk = Tokens::get(ctx);
     let mut got = None;
-    let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    let mut focused = false;
     let shown = modal(ctx, Id::unique("cc_confirm")).show(ctx, |ui| {
         ui.set_width(400.0);
         Frame::NONE.inner_margin(Margin::same(20)).show(ui, |ui| {
@@ -183,14 +183,17 @@ pub fn confirm(ctx: &Context, title: &str, text: &str, answers: &[&str]) -> Opti
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 for (i, answer) in answers.iter().enumerate().rev() {
                     let main = i + 1 == answers.len();
-                    if forms::push_button(ui, answer, main) {
+                    let r = forms::button(ui, &tk, answer, main);
+                    focused |= r.has_focus();
+                    if r.clicked() {
                         got = Some(i);
                     }
                 }
             });
         });
     });
-    if enter {
+    // A button with the focus takes Enter for itself.
+    if !focused && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
         got = got.or(answers.len().checked_sub(1));
     }
     got.or(shown.should_close().then_some(0))
@@ -367,6 +370,24 @@ pub fn command_palette(
     chosen
 }
 
+/// The name of the thing that is being dragged, beside the pointer.
+pub fn drag_label(ctx: &Context, at: egui::Pos2, text: &str) {
+    egui::Area::new(Id::unique("cc_drag"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(at + vec2(12.0, 8.0))
+        .show(ctx, |ui| {
+            let frame = raised(ctx).inner_margin(Margin::symmetric(8, 4));
+            frame.show(ui, |ui| ui.label(text));
+        });
+}
+/// Marks the place where a dragged thing may be dropped.
+pub fn drop_mark(ui: &Ui, area: Rect) {
+    let tk = Tokens::get(ui.ctx());
+    let edge = Stroke::new(2.0, tk.accent);
+    ui.painter()
+        .rect_stroke(area.shrink(1.0), 0.0, edge, egui::StrokeKind::Inside);
+}
 /// The place of notices: the bottom center, above the status bar and the zoom buttons.
 fn bottom(ctx: &Context, id: &str, body: impl FnOnce(&mut Ui)) -> egui::Response {
     egui::Area::new(Id::unique(id))
@@ -378,6 +399,33 @@ fn bottom(ctx: &Context, id: &str, body: impl FnOnce(&mut Ui)) -> egui::Response
                 .show(ui, body);
         })
         .response
+}
+/// A card of a guided tour in the place of the notices. `Some(true)` goes on, `Some(false)` ends the tour.
+pub fn step(ctx: &Context, title: &str, text: &str, at: usize, of: usize) -> Option<bool> {
+    let tk = Tokens::get(ctx);
+    let mut hit = None;
+    bottom(ctx, "cc_step", |ui| {
+        ui.set_width(380.0);
+        ui.add_space(6.0);
+        let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
+        ui.label(RichText::new(title).font(font).color(tk.text));
+        ui.add(egui::Label::new(RichText::new(text).color(tk.text)).wrap());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} of {of}", at + 1)).color(tk.text_dim));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let last = at + 1 >= of;
+                if forms::push_button(ui, if last { "Done" } else { "Next" }, true) {
+                    hit = Some(!last);
+                }
+                if !last && forms::push_button(ui, "Skip the tour", false) {
+                    hit = Some(false);
+                }
+            });
+        });
+        ui.add_space(4.0);
+    });
+    hit
 }
 /// What the user did with a notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -581,5 +629,23 @@ pub(crate) mod tests {
             });
         }
         assert_eq!(got, Some(2));
+        // Unless Tab went to another one: right to left, so the second is "Discard".
+        let ctx = Context::default();
+        got = None;
+        for events in [
+            vec![],
+            key(Key::Tab),
+            vec![],
+            key(Key::Tab),
+            vec![],
+            key(Key::Enter),
+            vec![],
+        ] {
+            frame(&ctx, events, |ui| {
+                let answers = ["Cancel", "Discard", "Save"];
+                got = got.or(confirm(ui.ctx(), "Save?", "Text", &answers));
+            });
+        }
+        assert_eq!(got, Some(1));
     }
 }

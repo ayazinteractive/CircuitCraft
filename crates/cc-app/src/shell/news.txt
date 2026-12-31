@@ -1,0 +1,12 @@
+## 0.1.0
+- Pick and place: parts on the bottom now have the angle that KiCad gives them, 180 degrees from earlier exports.
+- PCB: voltage drop and current in the copper, and estimates of impedance, skew and crosstalk, in the Check tab.
+- PCB: vias can be open, covered, plugged, filled or capped. Finished tracks can be improved.
+- Schematic: signal harnesses, and channels with values or a sheet of their own.
+- Simulate: sweeps over two values, and a search for the value that reaches a goal.
+- Export: panels in IPC-2581, ODB++ and STEP, and jobs that report what changed since the last run.
+- My libraries: rename them, and copy, move or remove their parts. Drag a part of the project into a library.
+- Paste a pin table from a spreadsheet, and give a part fields of your own.
+- Unsaved parts of the Library come back after a crash.
+- Preferences: text size, less motion, layer colors that are easy to tell apart, and settings as a file.
+- A key that is in use already can be taken over in Preferences, Shortcuts.

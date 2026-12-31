@@ -243,6 +243,14 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
                 s.schematic.selected.clear();
             }
         }
+        "tidy" => {
+            let items = movable(&s.schematic.selected);
+            if let Some(v) = s.run("edit.tidy", json!({"items": items}))
+                && (v["moved"].as_u64(), v["wires"].as_u64()) == (Some(0), Some(0))
+            {
+                s.notice = Some("The selection is tidy already.".into());
+            }
+        }
         "duplicate" => {
             let items = movable(&s.schematic.selected);
             if !items.is_empty() {
@@ -282,7 +290,7 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
 }
 /// The footprint of the only selected symbol, if the board has it.
 fn on_board(s: &AppState) -> Option<(FootprintId, Pt)> {
-    let [id] = in_channel(s, &symbols(&s.schematic.selected))[..] else {
+    let [id] = selected_here(s)[..] else {
         return None;
     };
     let p = s.session.project();
@@ -301,9 +309,17 @@ fn show_on_board(s: &mut AppState) {
 }
 /// Says which pins lost a connection; moving a part off a wire is allowed, but never silent.
 fn report_cut(s: &mut AppState, replies: &[Value]) {
+    if let Some(own) = replies.iter().find_map(|v| v["on_their_own"].as_array()) {
+        let own: Vec<&str> = own.iter().filter_map(Value::as_str).collect();
+        let own = own.join(", ");
+        s.notice = Some(format!("Not in the box, with a sheet of their own: {own}"));
+    }
     if let Some(nets) = replies.iter().find_map(|v| v["joined"].as_array()) {
         let nets: Vec<&str> = nets.iter().filter_map(Value::as_str).collect();
-        s.notice = Some(format!("Now connected: {}", nets.join(" and ")));
+        s.notice = Some(format!(
+            "Now connected: {}",
+            nets.join(if nets.len() > 2 { ", " } else { " and " })
+        ));
         return;
     }
     let all = replies.iter().filter_map(|v| v["disconnected"].as_array());
@@ -725,25 +741,29 @@ fn in_channel(s: &AppState, ids: &[SymbolId]) -> Vec<SymbolId> {
     let of = |id: &SymbolId| here.map_or(*id, |u| u.symbol(*id));
     ids.iter().map(of).collect()
 }
+/// The selected parts, by the ids they have in the nets and on the board.
+pub(crate) fn selected_here(s: &AppState) -> Vec<SymbolId> {
+    in_channel(s, &symbols(&s.schematic.selected))
+}
 fn copy_layout(s: &mut AppState, from: &str) {
     let Some(v) = s.run("board.copy_layout", json!({"from": from})) else {
         return;
     };
     let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
     let mut text = format!(
-        "Copied the layout of {} to {} channels.",
+        "Copied the layout of {} to {}.",
         from,
-        len("copied")
+        cc_look::text::count(len("copied"), "channel")
     );
-    for (k, what) in [
-        ("left_out", "nets have copper that did not fit"),
-        ("overlaps", "pairs of parts overlap"),
-        ("clashes", "places break a clearance"),
-        ("locked", "locked parts stayed"),
-        ("not_on_board", "parts are not on the board yet"),
+    for (k, one, what) in [
+        ("left_out", "net", "with copper that did not fit"),
+        ("overlaps", "pair", "of overlapping parts"),
+        ("clashes", "place", "too close to other copper"),
+        ("locked", "part", "stayed, being locked"),
+        ("not_on_board", "part", "not on the board yet"),
     ] {
         if len(k) > 0 {
-            text += &format!("\n{} {what}", len(k));
+            text += &format!("\n{} {what}", cc_look::text::count(len(k), one));
         }
     }
     s.notice = Some(text);
@@ -910,6 +930,15 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     dock::right(ui, "schematic.right", |ui| props::show(ui, s, l, &derived));
 
     sync_ghost(s);
+    let own = &s.session.project().channels;
+    let here = channel(&derived.uses, s.schematic.sheet, s.schematic.channel);
+    s.schematic.differs = match (here, p.sheets.get(&s.schematic.sheet)) {
+        (Some(u), Some(x)) if !own.is_empty() => {
+            let all = x.symbols.keys().copied();
+            all.filter(|k| own.contains_key(&u.symbol(*k))).collect()
+        }
+        _ => BTreeSet::new(),
+    };
     // The docks may have changed it, and a new paper is fitted only once.
     let on = (s.schematic.sheet, s.schematic.channel);
     let p = shown(l, s.session.project(), on);

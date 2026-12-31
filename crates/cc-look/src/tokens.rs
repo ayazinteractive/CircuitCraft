@@ -1,4 +1,5 @@
 use egui::Color32;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 /// The colors of the interface around the drawing. Surfaces from back to front: `control_fill`, `app_bar`, `panel`,
 /// `panel_header`, `raised`; `hover`, `pressed` and `accent_soft` lie on any of them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -229,8 +230,46 @@ pub struct EdaTokens {
     pub drc: Color32,
     pub plot: [Color32; 8],
 }
+/// The colors of the layers are ones that people with a color vision deficiency can tell apart.
+static SAFE: AtomicBool = AtomicBool::new(false);
 impl EdaTokens {
-    pub const fn dark() -> Self {
+    /// Chooses the layer colors for the whole program; `dark` and `light` follow.
+    pub fn set_safe(on: bool) {
+        SAFE.store(on, Relaxed);
+    }
+    pub fn dark() -> Self {
+        Self::plain_dark().layers(SAFE.load(Relaxed))
+    }
+    pub fn light() -> Self {
+        Self::plain_light().layers(SAFE.load(Relaxed))
+    }
+    /// After the palette of Okabe and Ito; darker on white.
+    fn layers(self, safe: bool) -> Self {
+        if !safe {
+            return self;
+        }
+        let shade = |x: Color32| {
+            if self.board == Self::plain_dark().board {
+                return x;
+            }
+            x.lerp_to_gamma(Color32::BLACK, 0.35)
+        };
+        EdaTokens {
+            f_cu: shade(c(230, 100, 10)),
+            b_cu: shade(c(86, 180, 233)),
+            inner: [
+                c(240, 228, 66),
+                c(0, 158, 115),
+                c(204, 121, 167),
+                c(120, 120, 255),
+                c(255, 190, 150),
+                c(150, 220, 200),
+            ]
+            .map(shade),
+            ..self
+        }
+    }
+    const fn plain_dark() -> Self {
         EdaTokens {
             wire: c(98, 205, 135),
             symbol: c(200, 206, 218),
@@ -269,7 +308,7 @@ impl EdaTokens {
             ],
         }
     }
-    pub const fn light() -> Self {
+    const fn plain_light() -> Self {
         EdaTokens {
             wire: c(5, 127, 69),
             symbol: c(38, 42, 50),
@@ -366,6 +405,50 @@ mod tests {
             assert!(contrast(t.on_accent, t.accent_fill) >= 4.5);
             // Quiet, but visible: off is not on, and a line is not a gap.
             assert!(contrast(t.disabled, t.panel) >= 2.0 && contrast(t.border, t.panel) >= 1.2);
+        }
+    }
+    /// What an eye without the red or the green receptor sees (Viénot, Brettel and Mollon 1999).
+    fn seen(x: Color32, red: bool) -> [f32; 3] {
+        let [r, g, b, _] = egui::Rgba::from(x).to_array();
+        let y = if red {
+            0.1124 * r + 0.8876 * g
+        } else {
+            0.2927 * r + 0.7073 * g
+        };
+        let z = if red {
+            0.004 * (r - g) + b
+        } else {
+            0.0223 * (g - r) + b
+        };
+        [y, y, z].map(|v| v.max(0.0).powf(1.0 / 2.2))
+    }
+    #[test]
+    fn safe_layers_differ_for_every_eye() {
+        for e in [EdaTokens::plain_dark(), EdaTokens::plain_light()] {
+            let least = |e: &EdaTokens| {
+                let all = [e.f_cu, e.b_cu, e.inner[0], e.inner[1]];
+                let mut least = f32::MAX;
+                for (i, a) in all.iter().enumerate() {
+                    for b in &all[..i] {
+                        for red in [false, true] {
+                            let (a, b) = (seen(*a, red), seen(*b, red));
+                            let d = a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>();
+                            least = least.min(d.sqrt());
+                        }
+                    }
+                }
+                least
+            };
+            let safe = e.layers(true);
+            assert!(
+                least(&safe) > 0.18 && least(&safe) > least(&e),
+                "{} {}",
+                least(&safe),
+                least(&e)
+            );
+            for ink in [safe.f_cu, safe.b_cu, safe.inner[0], safe.inner[1]] {
+                assert!(contrast(ink, e.board) >= 3.0, "{ink:?}");
+            }
         }
     }
     #[test]
