@@ -294,11 +294,14 @@ fn parse(v: &Value) -> cc_spice::RunData {
         x: floats(&v["x"]),
         vectors: map(&v["vectors"]),
         phase: map(&v["phase"]),
+        window: v["window"].as_str().unwrap_or_default().into(),
+        down: false,
         figures: serde_json::from_value(v["figures"].clone()).unwrap_or_default(),
         log: lines.filter_map(|l| l.as_str().map(String::from)).collect(),
     };
     // Plots and measurements expect a rising axis; a sweep may run down.
     if d.x.first() > d.x.last() {
+        d.down = true;
         let all = d.vectors.values_mut().chain(d.phase.values_mut());
         all.chain([&mut d.x]).for_each(|y| y.reverse());
     }
@@ -1255,9 +1258,11 @@ fn measure(sim: &Sim, name: &str, range: (f64, f64)) -> Measured {
             let phase = sim.signal(&data::phase_name(&q.base));
             let phase = phase.map_or(&[][..], |p| p.y(d));
             if let Some(r) = measure::response(&d.x, y, phase, range) {
-                row("Highest gain", Some(r.peak), "dB", "");
-                row("Peak at", Some(r.peak_at), "Hz", "");
+                let doubt = r.doubt.unwrap_or_default();
+                row("Highest gain", Some(r.peak), "dB", doubt);
+                row("Peak at", Some(r.peak_at), "Hz", doubt);
                 let tip = "3 dB below the highest gain in the visible range";
+                let tip = r.doubt.unwrap_or(tip);
                 row("-3 dB, lower", r.low, "Hz", tip);
                 row("-3 dB, upper", r.high, "Hz", tip);
                 let tip = "How far the gain is below 0 dB where the phase passes -180°. It has a meaning only for a loop gain.";
@@ -1268,11 +1273,17 @@ fn measure(sim: &Sim, name: &str, range: (f64, f64)) -> Measured {
             }
         } else if let Some(m) = measure::time(&d.x, y, range) {
             if let Some(raw) = d.vectors.get(&q.base).filter(|_| kind == Kind::Spectrum)
-                && let Some((thd, base)) = measure::distortion(&d.x, raw, None)
+                && let Ok(found) = measure::distortion(&d.x, raw, None, &d.window)
             {
-                row("Fundamental", Some(base), "Hz", "The strongest frequency");
+                row(
+                    "Fundamental",
+                    Some(found.base),
+                    "Hz",
+                    "The strongest frequency",
+                );
                 let tip = "Harmonics 2 to 10 against the fundamental (THD)";
-                row("Distortion", Some(thd), "%", tip);
+                let tip = found.note.unwrap_or(tip);
+                row("Distortion", Some(found.percent), "%", tip);
             }
             row("Minimum", Some(m.min), unit, "");
             row("Maximum", Some(m.max), unit, "");

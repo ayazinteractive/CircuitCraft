@@ -134,7 +134,8 @@ fn read(mut input: impl BufRead, mut send: impl FnMut(Event) -> bool) {
     }
 }
 /// Tool calls run one after the other on a thread of their own, so that a call can be cancelled and everything else
-/// is answered while one runs. When the input ends, the calls that are open are still finished.
+/// is answered while one runs. When the input ends, the calls that are open have `PROGRESS` to finish: input from a
+/// pipe is answered, and a long simulation does not outlive its client.
 fn serve(
     s: &mut (impl Host + Send),
     input: impl BufRead + Send + 'static,
@@ -160,9 +161,13 @@ fn serve(
         });
         let mut open: VecDeque<Call> = VecDeque::new();
         let mut write = |line: &str| writeln!(out, "{line}").and_then(|()| out.flush());
-        let (mut ended, mut told) = (false, Instant::now());
+        let (mut ended, mut told) = (None, Instant::now());
         let mut each = |open: &mut VecDeque<Call>| -> io::Result<bool> {
-            match events.recv_timeout(PROGRESS) {
+            let left = ended.map_or(PROGRESS, |t: Instant| PROGRESS.saturating_sub(t.elapsed()));
+            if left.is_zero() {
+                return Ok(false);
+            }
+            match events.recv_timeout(left) {
                 Ok(Event::Line(line)) => match route(&line) {
                     Some(Step::Reply(r)) => write(&r)?,
                     Some(Step::Run(call)) => {
@@ -177,7 +182,7 @@ fn serve(
                     None => {}
                 },
                 Ok(Event::Bad(code, why)) => write(&error(Value::Null, code, why))?,
-                Ok(Event::End) => ended = true,
+                Ok(Event::End) => ended = Some(Instant::now()),
                 Ok(Event::Done(reply)) => {
                     let call = open.pop_front();
                     // Nobody waits for the answer to a cancelled call.
@@ -189,7 +194,7 @@ fn serve(
                     return Err(io::Error::other("the command stopped unexpectedly"));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => ended = true,
+                Err(RecvTimeoutError::Disconnected) => return Ok(false),
             }
             if told.elapsed() >= PROGRESS {
                 told = Instant::now();
@@ -201,7 +206,7 @@ fn serve(
                         {"progressToken": token, "progress": s, "message": format!("{}: {s} s", c.name)}}).to_string())?;
                 }
             }
-            Ok(!ended || !open.is_empty())
+            Ok(ended.is_none() || !open.is_empty())
         };
         let mut result = Ok(());
         loop {
@@ -1116,6 +1121,28 @@ mod tests {
         drop(client);
         thread.join().unwrap().unwrap();
         assert!(lines.next().is_none());
+    }
+
+    #[test]
+    fn the_end_of_the_input_ends_long_calls_and_answers_short_ones() {
+        let call = |id: u32, tool: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool}});
+        let input = format!(
+            "{}\n{}\n{}\n",
+            call(1, "search_parts"),
+            call(2, "autoroute"),
+            call(3, "autoroute")
+        );
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let mut host = Slow(Cancel::default());
+        serve(&mut host, io::Cursor::new(input), &mut out).unwrap();
+        assert!(started.elapsed() < PROGRESS * 2);
+        let out = String::from_utf8(out).unwrap();
+        let ids: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone())
+            .collect();
+        assert_eq!(ids, [json!(1)]);
     }
 
     #[test]

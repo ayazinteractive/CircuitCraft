@@ -42,7 +42,7 @@ pub struct MonteCarlo {
     pub spread: Spread,
     /// Percent for parts without a tolerance of their own, by element: 'R', 'C', 'L', 'V', 'I'.
     pub defaults: BTreeMap<char, f64>,
-    /// Also find the worst values, with every part at the end of its tolerance that makes it worse.
+    /// Also find the worst values, with every part where in its tolerance it makes them worse.
     pub worst: bool,
 }
 /// Percent; sources are exact unless they say otherwise.
@@ -301,6 +301,15 @@ fn loose<'a>(
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     for y in symbols(p) {
         let Some((element, text)) = value_of(p, y) else {
+            // A tolerance that somebody wrote down is not left out in silence.
+            let asked = y.fields.get("tolerance").map(|t| t.trim());
+            let simulated = p.parts.get(&y.part).is_some_and(|q| q.spice.is_some());
+            if let Some(t) = asked.filter(|t| simulated && !t.is_empty()) {
+                notes.push(format!(
+                    "{}: its tolerance {t} is not used, because its value is a model and not a number",
+                    y.designator
+                ));
+            }
             continue;
         };
         let percent = tolerance(y, element, text, usual)?;
@@ -337,16 +346,16 @@ pub fn monte_carlo(s: &Study, m: &MonteCarlo) -> Result<Report, String> {
     usual.extend(&m.defaults);
     let (parts, notes) = loose(s.project, &usual)?;
     if parts.is_empty() {
-        return Err(
-            "No part has a tolerance; set the field \"tolerance\" of a part, for example to 5%"
-                .into(),
-        );
+        let why =
+            "No part has a tolerance; set the field \"tolerance\" of a part, for example to 5%";
+        let all: Vec<String> = [why.into()].into_iter().chain(notes).collect();
+        return Err(all.join(". "));
     }
     let corners = m.worst && !s.measure.is_empty();
     let all = 1
         + m.runs
         + if corners {
-            parts.len() + 2 * s.measure.len()
+            2 * (parts.len() + s.measure.len())
         } else {
             0
         };
@@ -375,54 +384,104 @@ pub fn monte_carlo(s: &Study, m: &MonteCarlo) -> Result<Report, String> {
         })
     }));
     let got = run_all(s, &cases, true)?;
+    let mut unsure = Vec::new();
     let worst = if corners {
-        Some(worst_case(s, &parts, &got, &set)?)
+        let (worst, notes) = worst_case(s, &parts, &got, &set)?;
+        unsure = notes;
+        Some(worst)
     } else {
         None
     };
     let mut out = report(s, got, worst)?;
     out.tolerances = parts.iter().map(|l| (l.name.into(), l.percent)).collect();
-    out.notes = notes;
+    out.notes.extend(notes);
+    out.notes.extend(unsure);
     Ok(out)
 }
 type Set<'a> = dyn Fn(String, &dyn Fn(usize) -> f64) -> Case + 'a;
-/// Every part alone at the top of its tolerance gives its direction; then all of them at the bad end together.
-fn worst_case(s: &Study, parts: &[Loose], got: &[Got], set: &Set) -> Result<Vec<Worst>, String> {
+/// Every part alone at both ends of its tolerance gives its direction; then all of them at the bad place together. The
+/// worst values are those of all runs, because the bad place of parts together can be another one: that is what the
+/// notes say.
+fn worst_case(
+    s: &Study,
+    parts: &[Loose],
+    got: &[Got],
+    set: &Set,
+) -> Result<(Vec<Worst>, Vec<String>), String> {
     let nominal: Vec<Option<f64>> = got
         .first()
         .map(|g| g.run.measures.clone())
         .unwrap_or_default();
+    let ends = [-1.0, 1.0];
     let alone: Vec<Case> = (0..parts.len())
-        .map(|k| set(parts[k].name.into(), &|i| f64::from(u8::from(i == k))))
+        .flat_map(|k| ends.map(|end| (k, end)))
+        .map(|(k, end)| set(parts[k].name.into(), &|i| if i == k { end } else { 0.0 }))
         .collect();
     let alone = run_all(s, &alone, false)?;
-    let effect = |m: usize, k: usize| Some(alone[k].run.measures[m]? - nominal[m]?);
+    // At the bottom and at the top of the tolerance.
+    let effect = |m: usize, k: usize| {
+        let at = |run: usize| Some(alone[run].run.measures[m]? - nominal[m]?);
+        [at(2 * k), at(2 * k + 1)]
+    };
     let mut corners = Vec::new();
     for m in 0..s.measure.len() {
-        for end in [-1.0, 1.0] {
+        for sign in ends {
             corners.push(set(String::new(), &|i| {
-                effect(m, i)
-                    .filter(|e| *e != 0.0)
-                    .map_or(0.0, |e| e.signum() * end)
+                let [low, high] = effect(m, i).map(|e| e.unwrap_or_default() * sign);
+                match () {
+                    _ if high > 0.0 && high >= low => 1.0,
+                    _ if low > 0.0 => -1.0,
+                    // The middle is the bad place.
+                    _ => 0.0,
+                }
             }));
         }
     }
     let corners = run_all(s, &corners, false)?;
-    Ok((0..s.measure.len())
+    let mut notes = Vec::new();
+    let worst = (0..s.measure.len())
         .map(|m| {
             let mut list: Vec<_> = (0..parts.len())
-                .filter_map(|k| Some((parts[k].name.to_string(), effect(m, k)?)))
+                .filter_map(|k| Some((parts[k].name.to_string(), effect(m, k)[1]?)))
                 .filter(|e| e.1 != 0.0)
                 .collect();
             list.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
             list.truncate(10);
+            // Both ends on one side of the middle, by more than the solver's last digits.
+            let least = 1e-6 * nominal[m].unwrap_or_default().abs();
+            let turns = |k: &usize| match effect(m, *k) {
+                [Some(a), Some(b)] => a * b > 0.0 && a.abs().min(b.abs()) > least,
+                _ => nominal[m].is_some(),
+            };
+            let odd: Vec<&str> = (0..parts.len())
+                .filter(turns)
+                .map(|k| parts[k].name)
+                .collect();
+            if !odd.is_empty() {
+                let more = odd.len().saturating_sub(5);
+                let more = if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                };
+                notes.push(format!(
+                    "{}: the worst case is not certain, it is only the worst of all runs. {}{more} moves the number the \
+                     same way at both ends of its tolerance, or leaves none; use more runs to come closer",
+                    s.measure[m].name,
+                    odd.iter().take(5).copied().collect::<Vec<_>>().join(", "),
+                ));
+            }
+            let all = got.iter().chain(&alone).chain(&corners);
+            let all = all.filter_map(|g| g.run.measures[m]);
+            let all: Vec<f64> = all.filter(|v| v.is_finite()).collect();
             Worst {
-                min: corners[2 * m].run.measures[m],
-                max: corners[2 * m + 1].run.measures[m],
+                min: all.iter().copied().min_by(f64::total_cmp),
+                max: all.iter().copied().max_by(f64::total_cmp),
                 parts: list,
             }
         })
-        .collect())
+        .collect();
+    Ok((worst, notes))
 }
 
 /// Every case in its own ngspice, several at a time.
@@ -432,12 +491,18 @@ fn run_all(s: &Study, cases: &[Case], curves: bool) -> Result<Vec<Got>, String> 
     let next = AtomicUsize::new(0);
     let points = POINTS / cases.len().max(1) / s.signals.len().max(1);
     let points = if curves { points.clamp(100, 4000) } else { 0 };
+    // The runs that took too much. After three the others are not tried: each would fill the disk again.
+    let heavy = AtomicUsize::new(0);
     let work = || {
         let mut out = Vec::new();
-        while !s.cancel.is_cancelled() {
+        while !s.cancel.is_cancelled() && heavy.load(Relaxed) < 3 {
             let i = next.fetch_add(1, Relaxed);
             let Some(case) = cases.get(i) else { break };
-            out.push((i, run_one(s, case, points)));
+            let got = run_one(s, case, points);
+            if too_big(&got).is_some() {
+                heavy.fetch_add(1, Relaxed);
+            }
+            out.push((i, got));
             s.progress[0].fetch_add(1, Relaxed);
         }
         out
@@ -453,11 +518,20 @@ fn run_all(s: &Study, cases: &[Case], curves: bool) -> Result<Vec<Got>, String> 
     if s.cancel.is_cancelled() {
         return Err("Simulation cancelled".into());
     }
+    if heavy.load(Relaxed) >= 3
+        && let Some(why) = all.iter().find_map(|g| too_big(&g.1))
+    {
+        return Err(why.into());
+    }
     if all.len() != cases.len() {
         return Err("A simulation stopped unexpectedly".into());
     }
     all.sort_by_key(|g| g.0);
     Ok(all.into_iter().map(|g| g.1).collect())
+}
+fn too_big(g: &Got) -> Option<&str> {
+    let e = g.run.error.as_deref()?;
+    e.starts_with(crate::job::STOPPED).then_some(e)
 }
 fn run_one(s: &Study, case: &Case, points: usize) -> Got {
     let mut got = Got {
@@ -552,6 +626,7 @@ fn report(s: &Study, got: Vec<Got>, worst: Option<Vec<Worst>>) -> Result<Report,
     // The nominal run is not one of the random ones.
     let nominal = got.first().filter(|g| g.run.label == "nominal").is_some();
     let mut worst = worst.map(Vec::into_iter);
+    let mut notes = Vec::new();
     let measurements = s
         .measure
         .iter()
@@ -575,6 +650,12 @@ fn report(s: &Study, got: Vec<Got>, worst: Option<Vec<Worst>>) -> Result<Report,
                 let square: f64 = values.iter().map(|v| (v.0 - m) * (v.0 - m)).sum();
                 (square / (n - 1.0)).sqrt()
             });
+            let note = |g: &Got| g.figures.get(i)?.as_ref().ok()?.note.clone();
+            notes.extend(
+                got.iter()
+                    .find_map(note)
+                    .map(|n| format!("{}: {n}", m.name)),
+            );
             let problem = got
                 .iter()
                 .find_map(|g| g.figures.get(i)?.as_ref().err().cloned());
@@ -608,6 +689,7 @@ fn report(s: &Study, got: Vec<Got>, worst: Option<Vec<Worst>>) -> Result<Report,
         measurements,
         failed,
         runs: got.into_iter().map(|g| g.run).collect(),
+        notes,
         ..Report::default()
     })
 }

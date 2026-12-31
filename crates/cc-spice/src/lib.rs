@@ -7,9 +7,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::Once;
 mod check;
 pub mod expr;
+mod job;
 pub mod measure;
 pub mod models;
 mod names;
@@ -25,6 +26,10 @@ pub struct RunData {
     pub x: Vec<f64>,
     /// Keys are "v(net)" and "i(r1.1)"; magnitude for AC.
     pub vectors: BTreeMap<String, Vec<f64>>,
+    /// The window of a spectrum.
+    pub window: String,
+    /// The samples were turned round, because the sweep ran down.
+    pub down: bool,
     /// AC only, in degrees.
     pub phase: BTreeMap<String, Vec<f64>>,
     /// Results that are one number, such as "gain", "onoise_total" and "noise(r1)".
@@ -35,6 +40,9 @@ pub struct RunData {
 pub struct Figure {
     pub value: f64,
     pub unit: String,
+    /// Why the value may be off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// What is changed about the solver; everything left out is ngspice's own choice.
@@ -132,13 +140,39 @@ fn is_word(s: &str) -> bool {
 
 /// Net name as a node name; "." is left out because ngspice uses it for nodes inside subcircuits.
 fn node_name(net: &str) -> String {
-    net.chars()
+    let name: String = net
+        .chars()
         .map(|c| match c {
             '+' | '-' => c,
             c if c.is_ascii_alphanumeric() => c,
             _ => '_',
         })
-        .collect()
+        .collect();
+    if reserved(&name.to_ascii_lowercase()) {
+        // Without "probe_int_" inside.
+        format!("net_{}", name.replace('_', "-"))
+    } else {
+        name
+    }
+}
+/// Names that ngspice has another use for: "temper" as a node destroys its memory, and the others are left out of the
+/// results or written as something that is not a voltage.
+fn reserved(name: &str) -> bool {
+    const WORDS: [&str; 8] = [
+        "temper",
+        "time",
+        "frequency",
+        "speedcheck",
+        "deltacheck",
+        "lin-tstart",
+        "lin-tstop",
+        "lin-tstep",
+    ];
+    WORDS.contains(&name)
+        || name.starts_with("onoise")
+        || name.starts_with("inoise")
+        || name.ends_with("-sweep")
+        || name.contains("probe_int_")
 }
 
 /// Short and exact in the notation of ngspice: "4.7k", "1Meg".
@@ -650,16 +684,10 @@ pub fn run(deck: &str, cancel: &Cancel) -> Result<RunData, String> {
     let [plot] = plots[..] else {
         return Err("Deck must have exactly one analysis".into());
     };
-    let dir = std::env::temp_dir().join(format!("circuitcraft-{}", String::from(SheetId::new())));
-    let mut private = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
-    private
-        .create(&dir)
-        .map_err(|e| format!("Cannot create temporary folder: {e}"))?;
-    let result = run_in(&dir, deck, &cards, plot, cancel);
-    let _ = fs::remove_dir_all(&dir);
-    result
+    static OLD: Once = Once::new();
+    OLD.call_once(|| job::sweep(&std::env::temp_dir()));
+    let dir = job::Folder::new().map_err(|e| format!("Cannot create temporary folder: {e}"))?;
+    run_in(&dir.path, deck, &cards, plot, cancel)
 }
 
 /// The name ngspice gives the result of an analysis card.
@@ -733,9 +761,14 @@ fn figure(value: f64, unit: &str) -> Figure {
     Figure {
         value,
         unit: unit.into(),
+        note: None,
     }
 }
-fn noise_figures(all: BTreeMap<String, Vec<f64>>, cards: &[String]) -> BTreeMap<String, Figure> {
+fn noise_figures(
+    all: BTreeMap<String, Vec<f64>>,
+    cards: &[String],
+    names: &raw::Names,
+) -> BTreeMap<String, Figure> {
     let input = if from_current(cards) { "A" } else { "V" };
     let parts: HashSet<String> = cards
         .iter()
@@ -754,8 +787,12 @@ fn noise_figures(all: BTreeMap<String, Vec<f64>>, cards: &[String]) -> BTreeMap<
             let part = d.split('.').nth(1).unwrap_or(d);
             let source = k.rsplit_once('_').is_some_and(|w| all.contains_key(w.0));
             if parts.contains(part) && (part == d || !source) {
+                // "i(HEAT.1)" is the current of the device "rheat".
+                let shown = names.get(&format!("i(vpin.{part}.0)"));
+                let shown = shown.and_then(|s| s.first()?.0.strip_prefix("i(")?.rsplit_once('.'));
+                let shown = shown.map_or(part, |s| s.0);
                 let f = out
-                    .entry(format!("noise({part})"))
+                    .entry(format!("noise({shown})"))
                     .or_insert(figure(0.0, "V"));
                 // Independent sources of noise add as powers.
                 f.value = f.value.hypot(v);
@@ -798,7 +835,9 @@ fn run_in(
                 shown.extend(w.next().map(|n| (n.to_lowercase(), sign)));
             }
         } else if let Some(rest) = line.strip_prefix(SPECTRUM) {
-            spectrum = Some(spectrum_script(rest).ok_or("The deck has a bad spectrum request")?);
+            let script = spectrum_script(rest).ok_or("The deck has a bad spectrum request")?;
+            let window = rest.split(' ').next().unwrap_or_default().to_string();
+            spectrum = Some((script, window));
         } else if let Some(d) = line.strip_prefix(SKIPPED) {
             log.push(format!("warning: {d} has no simulation model, skipped"));
         } else if let Some(w) = line.strip_prefix(WARNING) {
@@ -807,21 +846,27 @@ fn run_in(
     }
     let mut text = format!("* CircuitCraft\n{}\n", cards.join("\n"));
     // Without quit, -b mode runs the analysis a second time.
-    text += ".control\nset filetype=binary\nrun\n";
+    text += ".control\nset filetype=binary\n";
     let noise = plot.starts_with("Noise");
+    let window = spectrum.as_ref().map(|s| s.1.clone());
     let plot = if spectrum.is_some() { "Spectrum" } else { plot };
     if noise {
-        text += "setplot noise2\nwrite total.raw\nsetplot noise1\nwrite out.raw onoise_spectrum inoise_spectrum\n";
+        text += "run\nsetplot noise2\nwrite total.raw\nsetplot noise1\nwrite out.raw onoise_spectrum inoise_spectrum\n";
+    } else if let Some((script, _)) = spectrum {
+        text += &format!("run\n{script}write out.raw\n");
+    } else if plot == "Transfer Function" {
+        text += "run\nwrite out.raw\n";
     } else {
-        text += &spectrum.unwrap_or_default();
-        text += "write out.raw\n";
+        // Straight into the file: the simulator does not hold the results, and their size can be watched.
+        text += "run out.raw\n";
     }
     text += "quit\n.endc\n.end\n";
     fs::write(dir.join("deck.cir"), text).map_err(io)?;
     // Output goes to a file: a full pipe cannot block the process.
     let out = fs::File::create(dir.join("log")).map_err(io)?;
     let err = out.try_clone().map_err(io)?;
-    let mut child = ngspice()
+    let mut command = ngspice();
+    command
         // PSpice dialect: without it IF() is unknown and LIMIT(x, a, b) is 0, without any message.
         .args(["-D", "ngbehavior=psa", "-b", "deck.cir"])
         .env("HOME", dir)
@@ -829,23 +874,14 @@ fn run_in(
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(out)
-        .stderr(err)
-        .spawn()
-        .map_err(|e| format!("Cannot start ngspice: {e}"))?;
-    let status = loop {
-        let state = child.try_wait();
-        if let Ok(Some(s)) = state {
-            break s;
-        }
-        if cancel.is_cancelled() || state.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Simulation cancelled".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+        .stderr(err);
+    let mut usage = job::Usage::default();
+    let status = job::run(&mut command, dir, cancel, &mut usage)?;
     let text = String::from_utf8_lossy(&fs::read(dir.join("log")).map_err(io)?).into_owned();
-    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    // ngspice says this of the numbers that "linearize" is told, and uses them all the same.
+    let ours = |l: &str| l.starts_with("Warning: lin-tst") && l.contains("is a scalar");
+    let lines = text.lines().map(str::trim);
+    let lines = lines.filter(|l| !l.is_empty() && !ours(l));
     log.extend(lines.take(200).map(String::from));
     let failed = |why: String| {
         let hint = trouble::explain(&text, deck).map(|h| format!("hint: {h}"));
@@ -864,7 +900,7 @@ fn run_in(
     if noise {
         let bytes = fs::read(dir.join("total.raw")).map_err(io)?;
         let total = raw::parse(&bytes, &names, "Integrated Noise").map_err(failed)?;
-        data.figures = noise_figures(total.vectors, cards);
+        data.figures = noise_figures(total.vectors, cards, &names);
         data.vectors = std::mem::take(&mut data.vectors)
             .into_iter()
             .map(|(k, v)| (k.replace("_spectrum", ""), v))
@@ -873,13 +909,16 @@ fn run_in(
         data.figures = transfer_figures(std::mem::take(&mut data.vectors), cards);
     }
     data.log = log;
+    data.window = window.unwrap_or_default();
     Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
     mod analyses;
+    mod reviewed;
     use super::*;
+    use std::time::Duration;
     fn near(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() < tol, "{a} != {b}");
     }

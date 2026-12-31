@@ -53,6 +53,12 @@ With KiCad 10.0.9 and ngspice 47 on macOS:
 - Speed (release): 500 parts edit in milliseconds, 20,000 tracks draw in about 5 ms per frame, the 3D view of 2,000 parts
   in about 4 ms on the graphics card, a 32 MB KiCad board opens in 0.4 s.
 
+## Limits of a simulation
+
+One run may write 512 MB and use 2 GB of memory, all runs together 4 GB; a larger one stops and says what to change. When
+CircuitCraft ends, however that happens, its ngspice processes and temporary folders go too (on Windows the folders go at the
+next start). THD needs at least 5 periods for the Hanning, Hamming and Blackman windows and 10 for flat top.
+
 ## Where things are kept
 
 | What | Where |

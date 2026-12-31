@@ -91,7 +91,16 @@ pub(crate) fn clean(text: &str, analyses: bool) -> Result<Vec<String>, String> {
     }
     let lines = logical(text).into_iter();
     lines
-        .map(|l| card(&l, analyses).ok_or(format!("Deck has a line that is not allowed: {l}")))
+        .map(|l| {
+            card(&l, analyses).ok_or_else(|| {
+                let why = if temper(&l.to_ascii_lowercase()) {
+                    " (a node or model called \"temper\" crashes the simulator; rename it)"
+                } else {
+                    ""
+                };
+                format!("Deck has a line that is not allowed{why}: {l}")
+            })
+        })
         .collect()
 }
 
@@ -205,6 +214,38 @@ fn no_file(line: &str, first: &str) -> bool {
     })
 }
 
+/// Is "temper" the name of a node or a model in this line? As one, ngspice writes past its memory; in an expression it
+/// is the temperature.
+fn temper(line: &str) -> bool {
+    let is = |w: &str| w == "temper";
+    let split = |c: char| c.is_ascii_whitespace() || "(),=".contains(c);
+    let words = |text: &str| -> Vec<String> {
+        let all = text.split(split).filter(|w| !w.is_empty());
+        all.map(String::from).collect()
+    };
+    // v(temper) and v(a, temper), also in an expression.
+    let tight = line.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+    let tight = tight.replace(" (", "(");
+    let voltage = tight.match_indices("v(").any(|(i, _)| {
+        let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let inner = tight[i + 2..].split(')').next().unwrap_or_default();
+        !tight[..i].ends_with(name) && inner.split(',').any(|w| is(w.trim()))
+    });
+    let word = line.split(split).next().unwrap_or_default();
+    if word.starts_with('.') && !matches!(word, ".subckt" | ".global") {
+        return false;
+    }
+    // What comes before the first value, and in any case two nodes: ngspice reads "=" as a space there.
+    let end = line.find(['=', '{', '\'']);
+    let mut head = words(&line[..end.unwrap_or(line.len())]);
+    if end.is_some_and(|i| line[i..].starts_with('=')) {
+        // The name of a parameter.
+        head.pop();
+    }
+    let mut first = words(line).into_iter().skip(1).take(2);
+    voltage || head.iter().skip(1).any(|w| is(w)) || first.any(|w| is(&w))
+}
+
 /// `line` is ASCII, or refused.
 fn allowed(line: &str, analyses: bool) -> bool {
     // A "\\" at the end joins lines, a quoted text can be put in place of a word later, and "]" adds a parameter to
@@ -212,7 +253,7 @@ fn allowed(line: &str, analyses: bool) -> bool {
     let odd = |c: char| !(c == '\t' || c == ' ' || c.is_ascii_graphic()) || "\\\"`[]".contains(c);
     let lower = line.to_ascii_lowercase();
     let (word, rest) = lower.split_once([' ', '\t']).unwrap_or((&lower, ""));
-    if line.contains(odd) || !no_file(&lower, word) {
+    if line.contains(odd) || !no_file(&lower, word) || temper(&lower) {
         return false;
     }
     match word {

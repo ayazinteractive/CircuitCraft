@@ -125,7 +125,9 @@ fn spectrum_of_a_square_wave() {
         .flat_map(|dc| crate::WINDOWS.map(|w| (dc, w)))
     {
         let sine = solve(&divider(&format!("SIN({dc} 1 1k)"), ""), &fft(window));
-        let (thd, base) = measure::distortion(&sine.x, &sine.vectors["v(a/b+)"], None).unwrap();
+        let d = measure::distortion(&sine.x, &sine.vectors["v(a/b+)"], None, window).unwrap();
+        let (thd, base) = (d.percent, d.base);
+        assert_eq!((d.note, sine.window.as_str()), (None, window));
         assert!(
             thd < 0.05 && (base - 1000.0).abs() < 1.0,
             "{dc} {window}: {thd} {base}"

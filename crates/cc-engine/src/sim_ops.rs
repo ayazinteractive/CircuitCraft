@@ -109,7 +109,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         piece!(measure),
         ",",
         piece!(signals),
-        r#","runs":{"type":"integer","minimum":1,"maximum":2000,"description":"Default 100"},"seed":{"type":"integer","minimum":0,"description":"Default 1"},"distribution":{"enum":["gaussian","uniform"],"description":"gaussian: the tolerance is three standard deviations"},"tolerances":{"type":"object","description":"Percent for parts without the field","properties":{"R":{"type":"number"},"C":{"type":"number"},"L":{"type":"number"},"V":{"type":"number"},"I":{"type":"number"}},"additionalProperties":false},"worst_case":{"type":"boolean","description":"Also put every part at the bad end of its tolerance; default true"}},"additionalProperties":false}"#
+        r#","runs":{"type":"integer","minimum":1,"maximum":2000,"description":"Default 100"},"seed":{"type":"integer","minimum":0,"description":"Default 1"},"distribution":{"enum":["gaussian","uniform"],"description":"gaussian: the tolerance is three standard deviations"},"tolerances":{"type":"object","description":"Percent for parts without the field","properties":{"R":{"type":"number"},"C":{"type":"number"},"L":{"type":"number"},"V":{"type":"number"},"I":{"type":"number"}},"additionalProperties":false},"worst_case":{"type":"boolean","description":"Also run every part at both ends of its tolerance and all of them at the bad ends; default true"}},"additionalProperties":false}"#
     ),
     command!(
         "measure.set",
@@ -249,12 +249,21 @@ fn once(p: &Project, q: Run, access: &Access) -> Res<Value> {
     let measured: Vec<Value> = measure
         .iter()
         .map(|m| match measure::evaluate(&r, m) {
-            Ok(f) => json!({"name": m.name, "value": f.value, "unit": f.unit}),
+            Ok(f) => {
+                let mut out = json!({"name": m.name, "value": f.value, "unit": f.unit});
+                if let Some(note) = f.note {
+                    out["note"] = json!(note);
+                }
+                out
+            }
             Err(e) => json!({"name": m.name, "problem": e}),
         })
         .collect();
     let mut out =
         json!({"axis": r.axis, "x": r.x, "vectors": r.vectors, "phase": r.phase, "log": r.log});
+    if !r.window.is_empty() {
+        out["window"] = json!(r.window);
+    }
     if !r.figures.is_empty() {
         out["figures"] = json!(r.figures);
     }

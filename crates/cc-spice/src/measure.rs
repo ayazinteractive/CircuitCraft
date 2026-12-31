@@ -4,6 +4,14 @@ use cc_model::{Analysis, Measure, Measurement};
 
 /// Straight between the two samples around `c`; `None` outside the trace.
 pub fn sample(x: &[f64], y: &[f64], c: f64) -> Option<f64> {
+    let (first, last) = (*x.first()?, *x.last()?);
+    // The solver adds steps up, so an end is off in its last digits.
+    let near = 1e-9 * (last - first).abs();
+    let c = if c >= first - near && c <= last + near {
+        c.clamp(first, last.max(first))
+    } else {
+        c
+    };
     let i = x.partition_point(|v| *v < c);
     let (x1, y1) = (*x.get(i)?, *y.get(i)?);
     if x1 == c {
@@ -84,8 +92,12 @@ pub fn evaluate(d: &RunData, m: &Measurement) -> Result<Figure, String> {
         return Err(need("a range that is inside the run"));
     }
     if m.kind == Thd {
-        let (v, _) = distortion(&x, &y, m.at).ok_or_else(|| need("a fundamental wave"))?;
-        return Ok(crate::figure(v, "%"));
+        let d = distortion(&x, &y, m.at, &d.window).map_err(|e| need(&e))?;
+        let note = d.note.map(String::from);
+        return Ok(Figure {
+            note,
+            ..crate::figure(d.percent, "%")
+        });
     }
     if m.kind >= Gain && m.kind <= PhaseMargin {
         let db: Vec<f64> = if unit == "dB" {
@@ -110,10 +122,22 @@ pub fn evaluate(d: &RunData, m: &Measurement) -> Result<Figure, String> {
             ),
             _ => (r.margin.map(|m| m.0), "°", loops),
         };
-        return v.map(|v| crate::figure(v, unit)).ok_or_else(|| need(what));
+        let inverted =
+            "The gain starts turned by 180°, so it is read as the loop gain with the other sign";
+        let note = match m.kind {
+            GainMargin | PhaseMargin => r.inverted.then_some(inverted),
+            UnityGain => None,
+            _ => r.doubt,
+        };
+        let figure = |v| Figure {
+            note: note.map(String::from),
+            ..crate::figure(v, unit)
+        };
+        return v.map(figure).ok_or_else(|| need(what));
     }
     if m.kind == Value {
-        let at = m.at.unwrap_or(if turned { first } else { last });
+        // Where the sweep ended.
+        let at = m.at.unwrap_or(if d.down { first } else { last });
         let v = sample(&x, &y, at).filter(|v| v.is_finite());
         return v
             .map(|v| crate::figure(v, &unit))
@@ -135,19 +159,38 @@ pub fn evaluate(d: &RunData, m: &Measurement) -> Result<Figure, String> {
     v.map(|v| crate::figure(v, unit)).ok_or_else(|| need(what))
 }
 
-/// Total harmonic distortion in percent and the fundamental, from a spectrum. `known`: the fundamental, if it is
-/// not the strongest line.
-pub fn distortion(f: &[f64], y: &[f64], known: Option<f64>) -> Option<(f64, f64)> {
-    let df = f.get(1)? - f.first()?;
+pub struct Distortion {
+    pub percent: f64,
+    /// The frequency of the fundamental.
+    pub base: f64,
+    /// Why the number may be off.
+    pub note: Option<&'static str>,
+}
+/// Total harmonic distortion, from a spectrum. `known`: the fundamental, if it is not the strongest line. `window`: how
+/// the spectrum was made; empty for none. The error is what is missing.
+pub fn distortion(
+    f: &[f64],
+    y: &[f64],
+    known: Option<f64>,
+    window: &str,
+) -> Result<Distortion, String> {
+    let none = || "a fundamental wave".to_string();
+    let get = |i: usize| y.get(i).copied().unwrap_or_default();
+    let df = f.get(1).zip(f.first()).map(|(b, a)| b - a);
+    let df = df.filter(|d| *d > 0.0).ok_or_else(none)?;
     // Down from the constant part. A window puts this much of it into the next line: Hanning, Hamming, Blackman and
     // flat top; anything else there is a wave of its own.
-    let next = y.get(1)? / y.first()?;
+    let next = get(1) / get(0);
     let leaks = [1.0, 0.852, 1.19, 1.933].map(|r| (next / r - 1.0).abs() < 0.05);
     let from = usize::from(leaks.contains(&true));
-    let foot = from + y.get(from..)?.windows(2).position(|w| w[1] >= w[0])?;
+    let rest = y.get(from..).unwrap_or_default();
+    let foot = rest.windows(2).position(|w| w[1] >= w[0]);
+    let foot = from + foot.ok_or_else(none)?;
     let at = match known {
         Some(k) => (k / df).round() as usize,
-        None => (foot..y.len()).max_by(|a, b| y[*a].total_cmp(&y[*b]))?,
+        None => (foot..y.len())
+            .max_by(|a, b| y[*a].total_cmp(&y[*b]))
+            .ok_or_else(none)?,
     };
     // A window spreads a line over at most five neighbours on each side.
     let half = (at / 2).min(5);
@@ -161,12 +204,45 @@ pub fn distortion(f: &[f64], y: &[f64], known: Option<f64>) -> Option<(f64, f64)
     };
     let (power, center) = lobe(at);
     if at == 0 || power <= 0.0 {
-        return None;
+        return Err(none());
+    }
+    let plain = matches!(window, "" | "none");
+    // Below these the lines of the fundamental and of its harmonics run into each other.
+    let least = match window {
+        _ if plain => 1,
+        "flattop" => 10,
+        _ => 5,
+    };
+    if at < least {
+        return Err(format!(
+            "at least {least} periods in the time that is analysed with the window {window}, and there are about {at}; \
+             simulate longer, or use the window none with whole periods"
+        ));
     }
     let base = center / power;
     let harmonics = (2..=10).map(|k| (base * f64::from(k)).round() as usize);
     let rest: f64 = harmonics.filter(|k| *k < y.len()).map(|k| lobe(k).0).sum();
-    Some(((rest / power).sqrt() * 100.0, base * df))
+    let periods = known.map_or(base, |k| k / df);
+    let parted = (periods - periods.round()).abs();
+    // Without a window, whole periods leave nothing beside the line. Beside the first line is the first harmonic.
+    let beside = get(at - 1).max(get(at + 1)) > 0.005 * get(at);
+    let note = match () {
+        _ if plain && known.is_none() && at == 1 => Some(
+            "There is only one period, and this is right only if the time is exactly one; simulate more periods",
+        ),
+        _ if plain && (parted > 0.005 || (at > 1 && beside)) => Some(
+            "The time does not hold whole periods, which reads as distortion; change the stop time, or use a window",
+        ),
+        _ if !plain && at < 10 && parted > 0.02 => Some(
+            "Few periods, and not whole ones: up to 2 % of this can come from the window; simulate 10 periods or more",
+        ),
+        _ => None,
+    };
+    Ok(Distortion {
+        percent: (rest / power).sqrt() * 100.0,
+        base: base * df,
+        note,
+    })
 }
 
 pub type Range = (f64, f64);
@@ -299,20 +375,37 @@ fn edge(p: impl Iterator<Item = (f64, f64)>, lo: f64, hi: f64) -> Option<f64> {
 /// `margin` around the level keeps noise from counting as a crossing.
 fn period(p: &[(f64, f64)], level: f64, margin: f64) -> Option<f64> {
     let (mut low, mut at) = (false, None);
-    let (mut first, mut last, mut count) = (None, None, 0_u32);
-    for w in p.windows(2) {
+    // The samples before the rising crossings.
+    let mut all: Vec<usize> = Vec::new();
+    for (i, w) in p.windows(2).enumerate() {
         if w[0].1 < level - margin {
             low = true;
         }
         if low && w[0].1 < level && w[1].1 >= level {
-            at = Some(cross(w[0], w[1], level));
+            at = Some(i);
         }
-        if low && w[1].1 > level + margin && at.is_some() {
-            (first, last, low) = (first.or(at), at, false);
-            count += 1;
+        if low && w[1].1 > level + margin {
+            all.extend(at.take());
+            low = false;
         }
     }
-    (count > 1).then(|| (last.zip(first)).map(|(b, a)| (b - a) / f64::from(count - 1)))?
+    let crossing = |i: usize, level: f64| cross(p[i], p[i + 1], level);
+    let mean = |t: &[f64]| Some((t.last()? - t.first()?) / (t.len().checked_sub(1)? as f64));
+    // Of a wave that decays, a fixed level is met a little later in every period. The middle between the valley before
+    // and the peak after a crossing is not, but both must be there as a whole.
+    let own = all.iter().enumerate().filter_map(|(k, &i)| {
+        let from = k.checked_sub(1).map_or(0, |k| all[k]);
+        let to = all.get(k + 1).copied().unwrap_or(p.len() - 1);
+        let low = (from..=i).min_by(|a, b| p[*a].1.total_cmp(&p[*b].1))?;
+        let high = (i + 1..=to).max_by(|a, b| p[*a].1.total_cmp(&p[*b].1))?;
+        let level = (p[low].1 + p[high].1) / 2.0;
+        let j = (low..high).find(|j| p[*j].1 < level && p[j + 1].1 >= level)?;
+        (low > 0 && high + 1 < p.len()).then(|| crossing(j, level))
+    });
+    let own: Vec<f64> = own.collect();
+    let fixed: Vec<f64> = all.iter().map(|i| crossing(*i, level)).collect();
+    let best = if own.len() > 1 { &own } else { &fixed };
+    mean(best).filter(|_| best.len() > 1)
 }
 
 /// What a Bode plot is read for. Frequencies are in Hz, levels in dB.
@@ -329,30 +422,140 @@ pub struct Response {
     pub unity: Option<f64>,
     /// Gain margin in dB and the frequency where the phase passes -180°.
     pub gain_margin: Option<(f64, f64)>,
+    /// The margins are those of the gain with the other sign.
+    pub inverted: bool,
+    /// Why the peak and the corners may be off.
+    pub doubt: Option<&'static str>,
+}
+
+/// 1 / |H|² around a sample as a resonance has it: (a + b w + c w²) / wᵐ with w = f², which is exact for a low-pass,
+/// a band-pass and a high-pass of second order (m = 0, 1, 2). `p` holds frequency and 1 / |H|².
+struct Curve {
+    /// The frequency of the middle sample.
+    f: f64,
+    m: i32,
+    terms: [f64; 3],
+}
+impl Curve {
+    fn at(&self, f: f64) -> f64 {
+        let w = (f / self.f).powi(2);
+        let [a, b, c] = self.terms;
+        (a + (b + c * (w - 1.0)) * (w - 1.0)) / w.powi(self.m)
+    }
+    /// Through the samples `i` - 1, `i` and `i` + 1; the samples beside them choose the kind.
+    fn new(p: &[(f64, f64)], i: usize) -> Option<Curve> {
+        let near = p.get(i.checked_sub(1)?..i + 2)?;
+        let wide = p.get(i.saturating_sub(2)..(i + 3).min(p.len()))?;
+        let f = near[1].0;
+        let kinds = [1, 0, 2].map(|m| {
+            // Offset and value of the numerator.
+            let [l, c, r] = [0, 1, 2].map(|k| {
+                let w = (near[k].0 / f).powi(2);
+                (w - 1.0, near[k].1 * w.powi(m))
+            });
+            let (d1, d2) = ((l.1 - c.1) / l.0, (r.1 - c.1) / r.0);
+            let k = (d2 - d1) / (r.0 - l.0);
+            let terms = [c.1, d1 - k * l.0, k];
+            let curve = Curve { f, m, terms };
+            let off: f64 = wide.iter().map(|q| (curve.at(q.0) / q.1 - 1.0).abs()).sum();
+            (off, curve)
+        });
+        let best = kinds.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
+        best.0.is_finite().then_some(best.1)
+    }
+    /// The lowest point between two frequencies.
+    fn lowest(&self, (mut a, mut b): (f64, f64)) -> (f64, f64) {
+        for _ in 0..100 {
+            let (l, r) = (a + (b - a) / 3.0, b - (b - a) / 3.0);
+            if self.at(l) < self.at(r) {
+                b = r;
+            } else {
+                a = l;
+            }
+        }
+        let f = (a + b) / 2.0;
+        (f, self.at(f))
+    }
+    /// Where it passes `level` between a frequency below it and one above it.
+    fn passes(&self, mut below: f64, mut above: f64, level: f64) -> f64 {
+        for _ in 0..60 {
+            let f = (below + above) / 2.0;
+            if self.at(f) > level {
+                above = f;
+            } else {
+                below = f;
+            }
+        }
+        (below + above) / 2.0
+    }
 }
 
 /// `db` and `phase` over frequency. The margin has a meaning only for a loop gain, so it is given only
 /// when the gain starts above 1 and then falls below it.
 pub fn response(f: &[f64], db: &[f64], phase: &[f64], range: Range) -> Option<Response> {
     let p = window(f, db, range);
-    let peak = p.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max);
+    let mut peak = p.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max);
     // The first of equally high points: rounding decides nothing on a flat curve.
-    let (i, &(peak_at, _)) = p.iter().enumerate().find(|q| q.1.1 >= peak - 1e-6)?;
-    let level = peak - 20.0 * std::f64::consts::SQRT_2.log10();
+    let (i, &(mut peak_at, _)) = p.iter().enumerate().find(|q| q.1.1 >= peak - 1e-6)?;
     // Straight between samples on the logarithmic axis.
     let at = |a: (f64, f64), b: (f64, f64), v| {
         10f64.powf(cross((a.0.log10(), a.1), (b.0.log10(), b.1), v))
     };
     let falls = |w: &&[(f64, f64)], v: f64| w[0].1 >= v && w[1].1 < v;
-    let high = p.get(i..)?.windows(2).find(|w| falls(w, level));
-    let low = p.get(..=i)?.windows(2).rev();
-    let low = low.into_iter().find(|w| w[1].1 >= level && w[0].1 < level);
+    // 1 / |H|² against the highest sample: a sharp peak lies between the samples.
+    let q: Vec<_> = p
+        .iter()
+        .map(|s| (s.0, 10f64.powf((peak - s.1) / 10.0)))
+        .collect();
+    let mut limit = 2.0;
+    let mut doubt = None;
+    let top = Curve::new(&q, i);
+    if let Some(c) = &top {
+        const FEW: &str = "The peak lies between two samples and is calculated from those around it; use more points \
+            per decade";
+        let (f, v) = c.lowest((q[i - 1].0, q[i + 1].0));
+        if v > 0.0 && v < 1.0 - 1e-9 {
+            peak -= 10.0 * v.log10();
+            (peak_at, limit) = (f, 2.0 * v);
+        }
+        // A sharper peak than the samples can tell has no height here.
+        doubt = (v < 0.89).then_some(FEW);
+    }
+    let level = peak - 10.0 * 2f64.log10();
+    let top = top.filter(|_| limit < 2.0);
+    // Away from the peak on one side: the first corner on that side.
+    let corner = |side: &mut dyn Iterator<Item = usize>| {
+        let mut last = i;
+        for k in side {
+            if q[k].1 > limit {
+                let curve = Curve::new(&q, last);
+                return Some(match (&top, curve) {
+                    (Some(c), _) if last == i => c.passes(peak_at, q[k].0, limit),
+                    (_, Some(c)) => c.passes(q[last].0, q[k].0, limit),
+                    _ => at(p[last], p[k], level),
+                });
+            }
+            last = k;
+        }
+        None
+    };
+    let high = corner(&mut (i + 1..q.len()));
+    let low = corner(&mut (0..i).rev());
     let unity = p.windows(2).find(|w| falls(w, 0.0));
     let unity = unity
         .filter(|_| p.first().is_some_and(|q| q.1 > 1.0))
         .map(|w| at(w[0], w[1], 0.0));
-    // Without jumps of 360°, starting from the value nearest to 0.
-    let mut turn = 0.0;
+    // Without jumps of 360°. Where it starts follows from the slope there: 90° for every 20 dB per decade. Half a turn
+    // away from that is a gain measured with the other sign, as v(out)/v(in) of a loop that is cut open.
+    let start = f.iter().zip(db).zip(phase);
+    let mut start = start.filter(|((f, d), p)| **f > 0.0 && d.is_finite() && p.is_finite());
+    let halves = start.next().zip(start.next()).map(|(a, b)| {
+        let (((fa, da), pa), ((fb, db), _)) = (a, b);
+        let slope = (db - da) / (fb / fa).log10();
+        ((pa - slope / 20.0 * 90.0) / 180.0).round()
+    });
+    let halves = halves.filter(|h| h.is_finite()).unwrap_or_default();
+    let mut turn = -180.0 * halves;
     let mut last: Option<f64> = None;
     let whole: Vec<f64> = phase
         .iter()
@@ -375,11 +578,13 @@ pub fn response(f: &[f64], db: &[f64], phase: &[f64], range: Range) -> Option<Re
     Some(Response {
         peak,
         peak_at,
-        low: low.map(|w| at(w[0], w[1], level)),
-        high: high.map(|w| at(w[0], w[1], level)),
+        low,
+        high,
         margin,
         unity,
         gain_margin,
+        inverted: halves % 2.0 != 0.0,
+        doubt,
     })
 }
 
@@ -527,5 +732,123 @@ mod tests {
             1e3 * (4_f64.powf(2.0 / 3.0) - 1.0).sqrt(),
             2.0,
         );
+    }
+    /// A resonance with the sampling of a usual AC analysis: |H|² of a low-pass, a band-pass and a high-pass.
+    #[test]
+    fn a_resonance_between_the_samples() {
+        for (q, shift) in [2.0, 5.0, 20.0, 50.0]
+            .into_iter()
+            .flat_map(|q| [0.0, 0.3, 0.5, 0.8].map(|s| (q, s)))
+        {
+            for kind in 0..3 {
+                let f0 = 1e3 * 10f64.powf(shift / 20.0);
+                let h = |f: f64| {
+                    let r = f / f0;
+                    r.powi(kind) / (1.0 - r * r).hypot(r / q)
+                };
+                let f: Vec<f64> = (0..=80)
+                    .map(|i| 10f64.powf(1.0 + f64::from(i) / 20.0))
+                    .collect();
+                let db: Vec<f64> = f.iter().map(|f| 20.0 * h(*f).log10()).collect();
+                let r = response(&f, &db, &[], (10.0, 1e5)).unwrap();
+                // The same with a sample every 0.001 %.
+                let n = 400_000;
+                let fine: Vec<f64> = (0..n)
+                    .map(|i| f0 * 0.1 * 100f64.powf(f64::from(i) / f64::from(n)))
+                    .collect();
+                let top = fine.iter().map(|f| h(*f)).fold(0.0, f64::max);
+                let inside = |f: &&f64| h(**f) >= top / 2f64.sqrt();
+                let low = fine.iter().find(inside).unwrap();
+                let high = fine.iter().rfind(inside).unwrap();
+                let width = high - low;
+                near(r.peak, 20.0 * top.log10(), 0.01);
+                near(r.high.unwrap() - r.low.unwrap(), width, 0.01 * width);
+                // What the samples alone say.
+                let seen = db.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert_eq!(
+                    r.doubt.is_some(),
+                    r.peak - seen > 0.51,
+                    "{q} {shift} {kind}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn an_inverted_loop_has_the_same_margins() {
+        // 1000 / (1 + jf/10) / (1 + jf/1k)², and with an integrator or two in front.
+        for poles in 0..3 {
+            let phase = |f: f64| {
+                let a = (f / 10.0).atan() + 2.0 * (f / 1e4).atan();
+                -a.to_degrees() - 90.0 * f64::from(poles)
+            };
+            let gain = |f: f64| {
+                let a = (f / 10.0).hypot(1.0) * (f / 1e4).hypot(1.0).powi(2);
+                1000.0 / a / (f / 10.0).powi(poles)
+            };
+            let wrap = |p: f64| p - 360.0 * (p / 360.0).round();
+            let [f, db, straight] = sweep(|f| (gain(f), wrap(phase(f))));
+            let turned: Vec<f64> = f.iter().map(|f| wrap(phase(*f) + 180.0)).collect();
+            let a = response(&f, &db, &straight, (1.0, 1e6)).unwrap();
+            let b = response(&f, &db, &turned, (1.0, 1e6)).unwrap();
+            let (m, at) = a.margin.unwrap();
+            near(m, 180.0 + phase(at), 0.1);
+            near(b.margin.unwrap().0, m, 1e-6);
+            assert_eq!(
+                a.gain_margin.map(|m| m.1.round()),
+                b.gain_margin.map(|m| m.1.round())
+            );
+            assert!(!a.inverted && b.inverted, "{poles}");
+        }
+    }
+    #[test]
+    fn a_decaying_wave_keeps_its_period() {
+        for (offset, phase) in [(0.0, 0.0), (3.0, 1.0), (-1.0, 4.0)] {
+            let wave = |t: f64| offset + (-t * 200.0).exp() * (2.0 * PI * 1e3 * t + phase).sin();
+            let (x, y) = trace(10_000, 6.3e-3, wave);
+            let m = time(&x, &y, (0.0, 6.3e-3)).unwrap();
+            near(m.period.unwrap(), 1e-3, 1e-7);
+        }
+        // An edge has one level, also at the ends of the trace.
+        let square = |t: f64| f64::from(u8::from((t * 1e3).fract() >= 0.5));
+        let (x, y) = trace(100_000, 2.2e-3, square);
+        near(
+            time(&x, &y, (0.0, 2.2e-3)).unwrap().period.unwrap(),
+            1e-3,
+            1e-7,
+        );
+    }
+    #[test]
+    fn the_ends_of_a_sweep_can_be_read() {
+        let mut d = RunData {
+            axis: "v-sweep".into(),
+            // Three steps of 0.1 and the last digits they leave.
+            x: vec![0.3, 0.199_999_999_999_999_98, 0.1, 1e-17],
+            vectors: [("v(out)".to_string(), vec![3.0, 2.0, 1.0, 0.0])].into(),
+            ..RunData::default()
+        };
+        let mut m = Measurement {
+            name: "m".into(),
+            kind: Measure::Value,
+            signal: "v(out)".into(),
+            at: None,
+            from: None,
+            to: None,
+        };
+        let value = |d: &RunData, m: &Measurement| evaluate(d, m).map(|f| f.value);
+        // The end of a sweep that runs down is its last value, also when the app has turned it round.
+        near(value(&d, &m).unwrap(), 0.0, 1e-9);
+        for at in [0.0, 0.3, 0.300_000_000_000_000_04] {
+            m.at = Some(at);
+            near(value(&d, &m).unwrap(), at * 10.0, 1e-9);
+        }
+        m.at = Some(0.31);
+        assert!(value(&d, &m).is_err());
+        m.at = None;
+        d.x.reverse();
+        d.vectors.values_mut().for_each(|y| y.reverse());
+        d.down = true;
+        near(value(&d, &m).unwrap(), 0.0, 1e-9);
+        d.down = false;
+        near(value(&d, &m).unwrap(), 3.0, 1e-9);
     }
 }

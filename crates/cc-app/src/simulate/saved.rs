@@ -37,8 +37,8 @@ pub struct Draft {
     kind: usize,
     signal: String,
 }
-/// Name, value, and whether it is a problem instead.
-type Row = (String, String, bool);
+/// Name, value, whether it is a problem instead, and why the value may be off.
+type Row = (String, String, bool, String);
 /// Redone only when the results or the measurements change.
 #[derive(Default)]
 pub struct Rows {
@@ -55,11 +55,14 @@ fn rows(sim: &mut Sim, p: &Project) {
         let d = sim.data.as_ref().filter(|_| sim.family.is_none())?;
         fits(m, &d.axis).ok()?;
         Some(match evaluate(d, m) {
-            Ok(f) => (m.name.clone(), si(f.value, &f.unit), false),
-            Err(e) => (m.name.clone(), e, true),
+            Ok(f) => {
+                let note = f.note.unwrap_or_default();
+                (m.name.clone(), si(f.value, &f.unit), false, note)
+            }
+            Err(e) => (m.name.clone(), e, true, String::new()),
         })
     };
-    let none = |m: &Measurement| (m.name.clone(), String::new(), false);
+    let none = |m: &Measurement| (m.name.clone(), String::new(), false, String::new());
     let rows = p
         .measurements
         .iter()
@@ -76,7 +79,7 @@ pub fn show(ui: &mut Ui, s: &mut AppState, p: &Project) {
             let text = "Kept in the project. Every run, sweep and Monte Carlo reports them.";
             ui.add(egui::Label::new(egui::RichText::new(text).color(t.text_dim)).wrap());
         }
-        for (name, value, problem) in &s.sim.saved.rows {
+        for (name, value, problem, note) in &s.sim.saved.rows {
             ui.horizontal(|ui| {
                 ui.set_height(Tokens::ROW);
                 ui.add(egui::Label::new(name).truncate());
@@ -86,6 +89,9 @@ pub fn show(ui: &mut Ui, s: &mut AppState, p: &Project) {
                     }
                     if *problem {
                         ui.colored_label(t.warning, "no value").on_hover_text(value);
+                    } else if !note.is_empty() {
+                        let text = egui::RichText::new(value).monospace().color(t.warning);
+                        ui.label(text).on_hover_text(note);
                     } else {
                         ui.label(egui::RichText::new(value).monospace());
                     }

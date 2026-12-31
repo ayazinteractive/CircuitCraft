@@ -93,8 +93,14 @@ impl Family {
                 let y = y.map(|v| v.unwrap_or(f64::NAN)).collect();
                 out.vectors.insert(m.name.clone(), y);
                 let unit = m.unit.clone();
-                out.figures
-                    .insert(m.name.clone(), Figure { value: 0.0, unit });
+                out.figures.insert(
+                    m.name.clone(),
+                    Figure {
+                        value: 0.0,
+                        unit,
+                        note: None,
+                    },
+                );
             }
             out
         })
