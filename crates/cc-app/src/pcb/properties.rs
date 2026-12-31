@@ -250,7 +250,7 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
                 let (mut x, mut y) = (Some(f.at.x), Some(f.at.y));
                 let hit = length_row(ui, "X", &mut x) | length_row(ui, "Y", &mut y);
                 if hit && let (Some(x), Some(y)) = (x, y) {
-                    s.run("board.move", json!({"id": id, "to": Pt { x, y }}));
+                    parts::shift(s, &[Item::Footprint(id)], Pt { x, y } - f.at, 0);
                 }
             }
             let turn = |f: &Placed| f.rot.0.rem_euclid(360_000);
@@ -261,14 +261,15 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
                 forms::info_row(ui, "Angle now", &format!("{}°", f64::from(r) / 1000.0));
             }
             if forms::segmented_row(ui, "Rotation", &TURNS, &mut i) {
-                let mut cmds = Vec::new();
+                let start = s.session.undo_depth();
                 for (id, f) in &all {
-                    // Each turn adds a quarter.
                     let by = (i as i32 * 90_000 - turn(f)).rem_euclid(360_000);
-                    let step = ("board.rotate".to_string(), json!({"id": id}));
-                    cmds.extend(std::iter::repeat_n(step, (by / 90_000) as usize));
+                    let turns = (by / 90_000) as usize;
+                    parts::shift(s, &[Item::Footprint(*id)], Pt::default(), turns);
                 }
-                s.batch(&cmds);
+                if s.session.undo_depth() > start + 1 {
+                    s.session.squash(start);
+                }
             }
             let side = same(all.iter().map(|x| x.1.back));
             let mut i = side.map_or(usize::MAX, usize::from);
@@ -277,10 +278,13 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
                 let cmds: Vec<_> = wrong
                     .map(|x| ("board.flip".to_string(), json!({"id": x.0})))
                     .collect();
-                s.batch(&cmds);
+                if let Some(v) = s.batch(&cmds) {
+                    v.iter().for_each(|v| parts::tell(s, v));
+                }
             }
         });
         lock_row(ui, s, locked);
+        forms::check_row(ui, "Tracks follow  (Alt: not)", &mut s.prefs.drag_tracks);
     });
     if all.len() > 1 {
         align_section(ui, s);
@@ -512,6 +516,7 @@ fn net_panel(ui: &mut Ui, s: &mut AppState, b: &Board, n: &NetName) {
         let open = open.map_or("checking…".into(), |n| n.to_string());
         forms::info_row(ui, "Unrouted", &open);
     });
+    nets::sections(ui, s, b, n);
     dock::section(ui, "Actions", |ui| {
         ui.horizontal_wrapped(|ui| {
             if forms::push_button(ui, "Route this net", false) {

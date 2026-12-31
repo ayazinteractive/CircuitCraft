@@ -55,7 +55,8 @@ pub fn groups(p: &Project) -> Vec<Group> {
         .collect();
     // Sheet, place of the anchor on it, and the anchor; what has no symbol comes last.
     type Key = (usize, Option<(Nm, Nm)>, Option<FootprintId>);
-    let mut out: BTreeMap<Key, Vec<(bool, (String, u64), FootprintId)>> = BTreeMap::new();
+    type Member = (bool, (String, u64), FootprintId);
+    let mut out: BTreeMap<Key, Vec<Member>> = BTreeMap::new();
     for (id, f) in &b.footprints {
         let Some((sheet, q)) = at(f) else {
             let key = (usize::MAX, None, None);
@@ -90,7 +91,8 @@ pub fn groups(p: &Project) -> Vec<Group> {
         .collect()
 }
 
-/// Puts `ids` to the right of everything else, group by group, without overlaps.
+/// Puts `ids` to the right of everything else, group by group, without overlaps. A board without an edge yet will get
+/// one that starts at the origin and goes right, so there they go to the left of it.
 pub fn arrange(groups: Vec<Vec<FootprintId>>, b: &mut Board, ids: &[FootprintId]) {
     const GAP: i64 = 500_000;
     const GROUP_GAP: i64 = 3_000_000;
@@ -108,7 +110,8 @@ pub fn arrange(groups: Vec<Vec<FootprintId>>, b: &mut Board, ids: &[FootprintId]
         (r.1.x.0 - r.0.x.0, r.1.y.0 - r.0.y.0)
     };
     // Each group as offsets of its boxes: the anchor on the left, columns of small parts beside it.
-    let mut blocks: Vec<(i64, i64, Vec<(FootprintId, Pt)>)> = Vec::new();
+    type Block = (i64, i64, Vec<(FootprintId, Pt)>);
+    let mut blocks: Vec<Block> = Vec::new();
     for g in groups {
         let g: Vec<_> = g.into_iter().filter(|id| wanted.contains(id)).collect();
         let sizes: Vec<_> = g.iter().map(|id| size(b, id)).collect();
@@ -151,6 +154,13 @@ pub fn arrange(groups: Vec<Vec<FootprintId>>, b: &mut Board, ids: &[FootprintId]
         }
         wide = wide.max(w);
         y += h + GROUP_GAP;
+    }
+    if edge.is_empty() && wanted.len() == b.footprints.len() {
+        let by = x + wide + 2 * GROUP_GAP;
+        let by = (by + GRID - 1).div_euclid(GRID) * GRID;
+        for f in b.footprints.values_mut() {
+            f.at.x.0 -= by;
+        }
     }
 }
 /// Turned by a quarter: the courtyard and pads around the origin.

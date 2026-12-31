@@ -109,7 +109,7 @@ fn list(ui: &mut Ui, id: &str, n: usize, mut each: impl FnMut(&mut Ui, usize)) {
             range.for_each(|i| each(ui, i));
         });
 }
-fn matches(filter: &str, text: &str) -> bool {
+pub fn matches(filter: &str, text: &str) -> bool {
     let text = text.to_lowercase();
     let filter = filter.to_lowercase();
     filter.split_whitespace().all(|w| text.contains(w))
@@ -133,7 +133,7 @@ pub fn show(ui: &mut Ui, s: &mut AppState, b: Option<&Board>) {
     match tab {
         Shown::Layers => layers(ui, s, b),
         Shown::Components => parts(ui, s, b),
-        Shown::Nets => nets(ui, s),
+        Shown::Nets => nets(ui, s, b),
         Shown::Checks => checks(ui, s),
     }
 }
@@ -203,7 +203,49 @@ fn layers(ui: &mut Ui, s: &mut AppState, b: &Board) {
         });
 }
 
+/// The parts beside the board, in the order of the schematic; a click hangs one on the pointer.
+fn unplaced(ui: &mut Ui, s: &mut AppState, b: &Board) {
+    let all = super::parts::unplaced(s);
+    if all.is_empty() {
+        return;
+    }
+    dock::section(ui, &format!("Not on the board: {}", all.len()), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if forms::push_button(ui, "Place one by one", true) {
+                super::action(s, "tool.place");
+            }
+            if forms::push_button(ui, "Arrange", false) {
+                s.board.selected.clear();
+                super::action(s, "board.arrange");
+            }
+        });
+        let room = (all.len() as f32 * Tokens::ROW).min(168.0);
+        ui.allocate_ui(vec2(ui.available_width(), room), |ui| {
+            list(ui, "pcb_unplaced", all.len(), |ui, i| {
+                let Some(f) = b.footprints.get(&all[i]) else {
+                    return;
+                };
+                let t = Tokens::get(ui.ctx());
+                // Without the library, and only as much as fits next to the name.
+                let kind = f.footprint.name.rsplit(':').next().unwrap_or("");
+                let kind: String = kind.chars().take(18).collect();
+                let r = Row {
+                    label: &f.designator,
+                    end: &kind,
+                    icon: Some(("component", t.text_dim)),
+                    selected: s.board.selected.contains(&Item::Footprint(all[i])),
+                    ..Default::default()
+                };
+                let hit = row(ui, &r).0.on_hover_text("Place it with the pointer");
+                if hit.clicked() {
+                    super::parts::pick_up(s, Some(all[i]));
+                }
+            });
+        });
+    });
+}
 fn parts(ui: &mut Ui, s: &mut AppState, b: &Board) {
+    unplaced(ui, s, b);
     let mut filter = local(|l| std::mem::take(&mut l.left.parts));
     dock::filter(ui, "Filter parts", &mut filter);
     let mut found: Vec<_> = b
@@ -254,47 +296,10 @@ fn parts(ui: &mut Ui, s: &mut AppState, b: &Board) {
     local(|l| l.left.parts = filter);
 }
 
-fn nets(ui: &mut Ui, s: &mut AppState) {
-    let (mut filter, nets, open) = local(|l| {
-        let filter = std::mem::take(&mut l.left.nets);
-        (filter, l.nets.clone(), l.open.clone())
-    });
-    dock::filter(ui, "Filter nets", &mut filter);
-    let mut found: Vec<_> = nets.iter().filter(|n| matches(&filter, &n.0)).collect();
-    // What is left to do comes first.
-    found.sort_by_key(|n| std::cmp::Reverse(open.get(n).copied().unwrap_or(0)));
-    if found.is_empty() {
-        let text = if nets.is_empty() {
-            "No nets on the board yet."
-        } else {
-            "No net matches the filter."
-        };
-        dock::empty(ui, text, None);
-    }
-    list(ui, "pcb_nets", found.len(), |ui, i| {
-        let t = Tokens::get(ui.ctx());
-        let n = open.get(found[i]).copied().unwrap_or(0);
-        let item = Item::Net(found[i].clone());
-        let end = if n > 0 {
-            format!("{n} unrouted")
-        } else {
-            String::new()
-        };
-        let r = Row {
-            label: &found[i].0,
-            end: &end,
-            icon: Some(if n > 0 {
-                ("net", t.warning)
-            } else {
-                ("check", t.success)
-            }),
-            selected: s.board.selected.contains(&item),
-            ..Default::default()
-        };
-        if row(ui, &r).0.clicked() {
-            select_item(ui, s, item);
-        }
-    });
+fn nets(ui: &mut Ui, s: &mut AppState, b: &Board) {
+    let mut filter = local(|l| std::mem::take(&mut l.left.nets));
+    dock::filter(ui, "Filter nets and classes", &mut filter);
+    super::nets::list(ui, s, b, &filter);
     local(|l| l.left.nets = filter);
 }
 

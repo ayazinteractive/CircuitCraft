@@ -571,10 +571,8 @@ fn improve(l: &mut Layout, followers: &[Vec<usize>], seed: u64, cancel: &Cancel)
     // shortcut: a fixed number of tries, thousands of parts would need a budget that grows with them
     let tries = (live.len() * 16_000).clamp(20_000, 3_000_000);
     let wide = (l.floor.w.max(l.floor.h) as i64 * l.floor.cell) as f64;
-    let all: f64 = |l: &Layout| -> f64 {
-        let own: f64 = live.iter().map(|i| l.own_cost(*i)).sum();
-        own + (0..l.nets.len()).map(|n| l.net_cost(n)).sum::<f64>()
-    }(l);
+    let all = live.iter().map(|i| l.own_cost(*i)).sum::<f64>()
+        + (0..l.nets.len()).map(|n| l.net_cost(n)).sum::<f64>();
     let (mut now, mut least, mut kept) = (all, all, l.at.clone());
     for n in 0..tries {
         if n % 1024 == 0 {

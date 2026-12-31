@@ -1,5 +1,5 @@
 //! The hand tools: their options in the right dock, and the commands behind what the canvas reports.
-use super::{Window, action, copper_layers, ground, length_row, local, mm, rules, stale};
+use super::{Window, action, copper_layers, ground, length_row, local, mm, parts, rules, stale};
 use crate::state::AppState;
 use cc_canvas::board::{self, Event, Piece, Slide};
 use cc_look::Tokens;
@@ -10,8 +10,13 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Every tool: its id, its name, and what to do with it in one or two sentences.
-const TOOLS: [(&str, &str, &str); 17] = [
+const TOOLS: [(&str, &str, &str); 18] = [
     ("select", "Select", ""),
+    (
+        "place",
+        "Place parts",
+        "Click where the part goes; the next one follows in the order of the schematic.\nR: rotate   F: flip   Esc: stop",
+    ),
     (
         "track",
         "Route track",
@@ -391,10 +396,14 @@ pub fn apply(s: &mut AppState, e: Event) {
     match e {
         Event::Select(i) => s.board.selected = i.into_iter().collect(),
         Event::Moved { footprint, to } => {
-            s.run("board.move", json!({"id": footprint, "to": to}));
+            let b = s.session.project().board.as_ref();
+            let from = b.and_then(|b| Some(b.footprints.get(&footprint)?.at));
+            if let Some(from) = from {
+                parts::shift(s, &[Item::Footprint(footprint)], to - from, 0);
+            }
         }
         Event::MovedItems { items, by } => {
-            s.run("edit.move", json!({"items": items, "by": by}));
+            parts::shift(s, &items, by, 0);
         }
         Event::TrackDone { layer, net, path } => {
             finish_track(s, layer, net, path);
@@ -415,6 +424,7 @@ pub fn apply(s: &mut AppState, e: Event) {
             }
             s.run("route.via", p);
         }
+        Event::Click(at) if s.board.tool == "place" => parts::put(s, at),
         Event::Click(at) if s.board.tool == "hole" => {
             let mut p = o(|o| json!({"drill": o.drill, "size": o.drill + o.ring + o.ring}));
             p["at"] = json!(at);
@@ -563,6 +573,13 @@ pub fn options(ui: &mut Ui, s: &mut AppState, b: &Board) {
             layer_row(ui, "Layer", &copper, &mut s.board.active);
             forms::check_row(ui, "Push other tracks aside", &mut s.prefs.push);
             forms::check_row(ui, "Replace the old track", &mut o.replace);
+        }
+        "place" => {
+            let name = super::footprints(s)
+                .first()
+                .and_then(|id| b.footprints.get(id));
+            forms::info_row(ui, "Part", name.map_or("—", |f| &f.designator));
+            forms::info_row(ui, "Waiting", &parts::waiting().to_string());
         }
         "pair" => pair(ui, s),
         "tune" => run = tune_form(ui, s, &mut o),

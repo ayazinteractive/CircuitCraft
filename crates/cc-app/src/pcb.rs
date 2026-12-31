@@ -1,7 +1,9 @@
 //! The PCB workspace: toolbar, keys, docks and status bar around the board canvas.
 mod check;
 mod left;
+mod nets;
 mod output;
+mod parts;
 mod probe;
 mod properties;
 mod refill;
@@ -29,6 +31,7 @@ enum Window {
     Stackup,
     Output,
 }
+type NetRows = (Arc<Project>, String, (Vec<NetName>, Vec<Vec<String>>));
 /// Temporary state of this view only; the UI runs on a single thread.
 #[derive(Default)]
 struct Local {
@@ -57,6 +60,9 @@ struct Local {
     drag: Option<usize>,
     refill: refill::Refill,
     probe: probe::Probe,
+    parts: parts::Parts,
+    /// The lines of the net table, and the project and filter they were made for.
+    net_rows: Option<NetRows>,
     /// When the results of the last check stopped describing the board.
     since: Option<f64>,
     checked: bool,
@@ -119,6 +125,19 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                         b("board.flip", "Flip to the other side", "flip", parts),
                         b("lock", "Lock or unlock", "lock", !sel.is_empty()),
                         b("edit.delete", "Delete", "delete", !sel.is_empty()),
+                    ],
+                ),
+                sec(
+                    "Place",
+                    vec![
+                        b("tool.place", "Place parts one by one", "component", true),
+                        b("board.arrange", "Arrange beside the board", "stackup", true),
+                        b(
+                            "board.place",
+                            "Place automatically: a starting point",
+                            "autoroute",
+                            parts::busy().is_none() && !routing,
+                        ),
                     ],
                 ),
                 sec(
@@ -281,6 +300,14 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
     edits(s, |s| run_action(s, id))
 }
 fn run_action(s: &mut AppState, id: &str) -> bool {
+    if id == "tool.place" {
+        parts::pick_up(s, None);
+        return true;
+    }
+    if let Some(how) = id.strip_prefix("similar.") {
+        parts::similar(s, how);
+        return true;
+    }
     if let Some(tool) = tool_of(id) {
         return tools::start(s, tool);
     }
@@ -293,7 +320,24 @@ fn run_action(s: &mut AppState, id: &str) -> bool {
         "flip" | "board.flip" => {
             let each = |f| ("board.flip".to_string(), json!({"id": f}));
             let cmds: Vec<_> = footprints(s).into_iter().map(each).collect();
-            run_all(s, &cmds);
+            if let Some(v) = run_all(s, &cmds) {
+                v.iter().for_each(|v| parts::tell(s, v));
+            }
+        }
+        "board.place" => parts::place(s),
+        "board.arrange" => {
+            let mut q = json!({});
+            let picked: Vec<_> = footprints(s).into_iter().map(Item::Footprint).collect();
+            if !picked.is_empty() {
+                q["items"] = json!(picked);
+            }
+            if let Some(v) = s.run(id, q) {
+                s.notice = Some(match v["arranged"].as_u64() {
+                    Some(0) => "Every part is on the board already".into(),
+                    n => format!("{} parts arranged beside the board", n.unwrap_or(0)),
+                });
+                s.board.fitted = false;
+            }
         }
         "delete" | "edit.delete" => {
             let list = items(s);
@@ -405,33 +449,16 @@ fn select_new(s: &mut AppState, v: &Value) {
 }
 /// A group turns around its middle, a single part around its own origin.
 fn rotate(s: &mut AppState) {
-    let p = s.session.project().clone();
-    let Some(b) = &p.board else { return };
-    let parts = footprints(s);
-    let at: Vec<_> = parts
-        .iter()
-        .filter_map(|id| Some((*id, b.footprints.get(id)?.at)))
-        .collect();
-    let mid = |f: fn(&Pt) -> i64| {
-        let v = at.iter().map(|x| f(&x.1));
-        v.clone().min().zip(v.max()).map_or(0, |(a, z)| (a + z) / 2)
-    };
-    let c = Pt::new(mid(|p| p.x.0), mid(|p| p.y.0));
-    let mut cmds = Vec::new();
-    for (id, q) in &at {
-        cmds.push(("board.rotate".to_string(), json!({"id": id})));
-        let to = cc_geom::place(*q - c, c, Angle(90_000), false);
-        if to != *q {
-            cmds.push(("board.move".to_string(), json!({"id": id, "to": to})));
-        }
+    let list: Vec<_> = footprints(s).into_iter().map(Item::Footprint).collect();
+    if !list.is_empty() {
+        parts::shift(s, &list, Pt::default(), 1);
     }
-    run_all(s, &cmds);
 }
 /// One step. An error in a single command is reported without its number.
-fn run_all(s: &mut AppState, cmds: &[(String, Value)]) {
+fn run_all(s: &mut AppState, cmds: &[(String, Value)]) -> Option<Vec<Value>> {
     match cmds {
-        [(id, p)] => drop(s.run(id, p.clone())),
-        _ => drop(s.batch(cmds)),
+        [(id, p)] => s.run(id, p.clone()).map(|v| vec![v]),
+        _ => s.batch(cmds),
     }
 }
 
@@ -646,10 +673,7 @@ fn nudge(ctx: &egui::Context, s: &mut AppState) {
             let list = items(s);
             // With nothing selected the arrows stay free for the focused list.
             if !list.is_empty() && ctx.input_mut(|i| i.consume_key(m, key)) {
-                s.run(
-                    "edit.move",
-                    json!({"items": list, "by": Pt::new(x * n, y * n)}),
-                );
+                parts::shift(s, &list, Pt::new(x * n, y * n), 0);
             }
         }
     }
@@ -706,6 +730,7 @@ fn menu(s: &AppState) -> Vec<board::MenuItem> {
         return vec![
             item("select.all", "Select all", ""),
             item("tool.track", "Route track", "route.track"),
+            item("tool.place", "Place parts one by one", ""),
             item("tool.measure", "Measure", ""),
             line(),
             item("window.rules", "Design rules…", ""),
@@ -717,6 +742,16 @@ fn menu(s: &AppState) -> Vec<board::MenuItem> {
         out.push(item("rotate", "Rotate", "board.rotate"));
         out.push(item("flip", "Flip", "board.flip"));
         out.push(item("show.schematic", "Show in schematic", ""));
+        out.push(line());
+        out.push(item("similar.footprint", "Select same footprint", ""));
+        out.push(item("similar.value", "Select same value", ""));
+        out.push(line());
+    }
+    if (list.iter()).any(|i| matches!(i, Item::Track(_) | Item::Via(_))) {
+        out.push(item("similar.width", "Select same width", ""));
+        out.push(item("similar.layer", "Select same layer", ""));
+        out.push(item("similar.net", "Select tracks of this net", ""));
+        out.push(line());
     }
     if selected_net(s).is_some() {
         out.push(item("select.net", "Select net", ""));
@@ -773,6 +808,9 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
         };
         add("work.cancel", text, Tone::Busy);
     }
+    if let Some(text) = parts::busy() {
+        add("place.cancel", text.into(), Tone::Busy);
+    }
     let grid = grid(s);
     if let Some(b) = b {
         // What comes and goes is on the left, so the rest keeps its place.
@@ -825,6 +863,7 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
                 w.cancel.cancel();
             }
         }
+        Some("place.cancel") => parts::cancel(),
         Some("checks") => left::open(s, left::Shown::Checks),
         Some("nets") => left::open(s, left::Shown::Nets),
         Some("pour.fill") => drop(action(s, "pour.fill")),
@@ -844,13 +883,18 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     edits(s, |s| workspace(ui, s));
 }
 fn workspace(ui: &mut egui::Ui, s: &mut AppState) {
+    let alt = ui.input(|i| i.modifiers.alt);
+    local(|l| l.parts.other = alt);
+    parts::poll(ui.ctx(), s);
     keys(ui, s);
+    nets::dress(s);
     s.board.hide_grid = !s.prefs.board_grid;
     s.board.menu = menu(s);
     tools::prepare(s);
     let mut probe = local(|l| std::mem::take(&mut l.probe));
     probe.poll(ui.ctx(), s);
     local(|l| l.probe = probe);
+    parts::preview(s);
     let p = s.session.project().clone();
     prune(s, p.board.as_ref());
 

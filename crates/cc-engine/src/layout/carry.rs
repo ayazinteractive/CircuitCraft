@@ -33,6 +33,8 @@ enum Spot {
     Via(ViaId),
     At(LayerId, Pt),
 }
+/// A pad: how its part moves, its index, where it is and how far it reaches.
+type Land<'a> = (Option<usize>, usize, &'a Placed, &'a Pad, Pt, f64);
 /// A track between two contacts.
 struct Piece {
     of: TrackId,
@@ -187,8 +189,7 @@ pub fn carry(
     );
 
     // Pads, tracks and vias of those nets.
-    let mut pads: HashMap<Net, Vec<(Option<usize>, usize, &Placed, &Pad, Pt, f64)>> =
-        HashMap::new();
+    let mut pads: HashMap<Net, Vec<Land>> = HashMap::new();
     for (id, f) in &old.footprints {
         for (k, p) in f.footprint.pads.iter().enumerate() {
             let net = net_of(f, p);
@@ -238,14 +239,35 @@ pub fn carry(
         let f = moves[m].1.old;
         format!("{}.{}", f.designator, f.footprint.pads[k].number)
     };
+    // Vias that touch each other are one, under the id of the first.
+    let mut heap: BTreeMap<ViaId, ViaId> = BTreeMap::new();
+    for (i, (id, v)) in vias.iter().enumerate() {
+        let touch = |w: &Via| {
+            let reach = (w.size.0 + v.size.0) as f64 / 2.0;
+            w.net == v.net
+                && dist(w.at, v.at) <= reach
+                && (spans(w, v.from) || spans(w, v.to) || spans(v, w.from))
+        };
+        let near = vias[..i].iter().filter(|x| touch(x.1));
+        let roots: Vec<ViaId> = near.filter_map(|x| heap.get(x.0).copied()).collect();
+        let root = roots.iter().min().copied().unwrap_or(**id);
+        heap.insert(**id, root);
+        for r in heap.values_mut().filter(|r| roots.contains(r)) {
+            *r = root;
+        }
+    }
+    // Places on a pad that moves and on one that stays: the copper stays and a new piece reaches for the first pad.
+    let tied = std::cell::RefCell::new(BTreeMap::new());
     let spot = |net: &Net, l: LayerId, q: Pt| -> Spot {
-        let mut fixed = false;
+        let (mut fixed, mut moved) = (false, None);
         for (m, k, f, p, at, reach) in pads.get(net).into_iter().flatten() {
             if dist(*at, q) > *reach || !on_layer(f, p, l) || !on_pad(f, p, q) {
                 continue;
             }
             match m {
-                Some(m) if on_layer(moves[*m].1.new, p, l) => return Spot::Pad(*m, *k),
+                Some(m) if on_layer(moves[*m].1.new, p, l) => {
+                    moved = moved.or(Some((*m, *k)));
+                }
                 Some(m) => {
                     left.borrow_mut().insert(name(*m, *k));
                     fixed = true;
@@ -253,14 +275,21 @@ pub fn carry(
                 None => fixed = true,
             }
         }
-        if fixed {
-            return Spot::Fixed;
+        match (moved, fixed) {
+            (Some(x), true) => {
+                tied.borrow_mut().insert((l, q), x);
+                return Spot::Fixed;
+            }
+            (Some((m, k)), false) => return Spot::Pad(m, k),
+            (None, true) => return Spot::Fixed,
+            (None, false) => {}
         }
-        if let Some((id, v)) = vias.iter().find(|(_, v)| v.net == *net && on_via(v, l, q)) {
+        let on = vias.iter().find(|(_, v)| v.net == *net && on_via(v, l, q));
+        if let Some((id, v)) = on {
             return if v.locked {
                 Spot::Fixed
             } else {
-                Spot::Via(**id)
+                Spot::Via(heap[*id])
             };
         }
         let held = pinned.iter().filter(|t| t.layer == l && t.net == *net);
@@ -278,23 +307,44 @@ pub fn carry(
         Spot::At(l, at)
     };
 
-    // Vias on a pad go with it.
+    // Vias on a pad go with it, and what touches them off centre turns with them.
+    let mut via_with: BTreeMap<ViaId, usize> = BTreeMap::new();
+    // What a via on a pad is on all its layers.
+    let mut via_is: BTreeMap<ViaId, Spot> = BTreeMap::new();
+    let mut heaps: BTreeMap<ViaId, Vec<(ViaId, &Via)>> = BTreeMap::new();
     for (id, v) in &vias {
-        let mut layers = [v.from, v.to].into_iter().map(|l| spot(&v.net, l, v.at));
-        if via_by.contains_key(*id) {
-            // A picked via on a pad that stays would be torn off.
-            if layers.any(|s| s == Spot::Fixed) {
-                via_by.remove(*id);
-                b.vias.extend([(**id, (*v).clone())]);
+        heaps.entry(heap[*id]).or_default().push((**id, *v));
+    }
+    for (root, all) in &heaps {
+        let on = |v: &Via| [v.from, v.to].map(|l| spot(&v.net, l, v.at));
+        let spots: Vec<Spot> = all.iter().flat_map(|x| on(x.1)).collect();
+        let pad = spots.iter().find(|s| matches!(s, Spot::Pad(..)));
+        let stays = spots.contains(&Spot::Fixed) || all.iter().any(|x| x.1.locked);
+        let picked = all.iter().filter(|x| via_by.contains_key(&x.0)).count();
+        if stays {
+            via_is.insert(*root, Spot::Fixed);
+            for (_, v) in all {
+                for (l, s) in [v.from, v.to].into_iter().zip(on(v)) {
+                    if let Spot::Pad(m, k) = s {
+                        tied.borrow_mut().insert((l, v.at), (m, k));
+                    }
+                }
             }
-            continue;
         }
-        if let Some(Spot::Pad(m, k)) = layers.find(|s| matches!(s, Spot::Pad(..))) {
-            if v.locked {
-                left.borrow_mut().insert(name(m, k));
-            } else {
-                via_by.insert(**id, moves[m].1.go(v.at) - v.at);
+        if stays || (picked > 0 && picked < all.len()) {
+            // A picked via on a pad or via that stays would be torn off.
+            for (id, v) in all {
+                if via_by.remove(id).is_some() {
+                    b.vias.insert(*id, (*v).clone());
+                }
             }
+        }
+        if let (Some(Spot::Pad(m, k)), false) = (pad, stays) {
+            for (id, v) in all {
+                via_by.insert(*id, moves[*m].1.go(v.at) - v.at);
+            }
+            via_with.insert(*root, *m);
+            via_is.insert(*root, Spot::Pad(*m, *k));
         }
     }
     // Every track, cut where something else touches it on the way.
@@ -348,7 +398,10 @@ pub fn carry(
         }
         for w in at.windows(2) {
             let ends = [w[0].1, w[1].1];
-            let spots = ends.map(|q| spot(&t.net, t.layer, q));
+            let spots = ends.map(|q| match spot(&t.net, t.layer, q) {
+                Spot::Via(id) => via_is.get(&id).copied().unwrap_or(Spot::Via(id)),
+                s => s,
+            });
             pieces.push(Piece {
                 of: **id,
                 ends,
@@ -364,10 +417,11 @@ pub fn carry(
         _ => false,
     };
     for p in &pieces {
-        if p.spots.iter().any(stays) && took.remove(&p.of).is_some() {
-            if let (Some(now), Some(was)) = (b.tracks.get_mut(&p.of), old.tracks.get(&p.of)) {
-                now.seg = was.seg.clone();
-            }
+        if p.spots.iter().any(stays)
+            && took.remove(&p.of).is_some()
+            && let (Some(now), Some(was)) = (b.tracks.get_mut(&p.of), old.tracks.get(&p.of))
+        {
+            now.seg = was.seg.clone();
         }
     }
 
@@ -433,10 +487,11 @@ pub fn carry(
         stiff.retain(|i| hold[&root(&mut group, *i)].len() > 1);
         for i in &stiff {
             for s in pieces[*i].spots {
-                if let Spot::Via(id) = s
-                    && let Some(v) = old.vias.get(&id)
-                {
-                    via_by.entry(id).or_insert(moves[0].1.go(v.at) - v.at);
+                if let Spot::Via(root) = s {
+                    via_with.insert(root, 0);
+                    for (id, v) in heaps.get(&root).into_iter().flatten() {
+                        via_by.entry(*id).or_insert(moves[0].1.go(v.at) - v.at);
+                    }
                 }
             }
         }
@@ -454,7 +509,10 @@ pub fn carry(
         match s {
             Spot::Pad(m, _) => Some(moves[*m].1.go(q)),
             Spot::Fixed => None,
-            Spot::Via(id) => via_by.get(id).map(|by| q + *by),
+            Spot::Via(id) => match via_with.get(id) {
+                Some(m) => Some(moves[*m].1.go(q)),
+                None => via_by.get(id).map(|by| q + *by),
+            },
             s => goes.get(s).map(|by| match by {
                 Some(by) => q + *by,
                 None => moves[0].1.go(q),
@@ -539,6 +597,36 @@ pub fn carry(
                 }
                 open.push((vec![i], vec![p.ends[near], p.ends[1 - near]], q));
             }
+        }
+    }
+    let mut tied = tied.into_inner();
+    for p in &pieces {
+        let t = &old.tracks[&p.of];
+        for q in p.ends {
+            if let Some((m, _)) = tied.remove(&(t.layer, q)) {
+                let new = line(&path45(q, moves[m].1.go(q), false)).into_iter();
+                extra.extend(new.map(|seg| Track {
+                    seg,
+                    locked: false,
+                    ..t.clone()
+                }));
+            }
+        }
+    }
+    for ((layer, q), (m, k)) in tied {
+        // Only a via was there; half its size makes a good track.
+        let Some((_, v)) = vias.iter().find(|x| x.1.at == q) else {
+            left.borrow_mut().insert(name(m, k));
+            continue;
+        };
+        for seg in line(&path45(q, moves[m].1.go(q), false)) {
+            extra.push(Track {
+                net: v.net.clone(),
+                layer,
+                width: Nm(v.size.0 / 2),
+                seg,
+                locked: false,
+            });
         }
     }
     // Corners with nothing else on them may move too.

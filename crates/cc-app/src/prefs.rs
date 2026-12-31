@@ -29,6 +29,10 @@ pub struct Prefs {
     pub board_grid: bool,
     /// Push other tracks aside while routing by hand.
     pub push: bool,
+    /// Tracks follow the parts they hang on. Alt does the opposite during a drag.
+    pub drag_tracks: bool,
+    /// How nets look on the board, by net name or "class:" and the name of a net class.
+    pub nets: std::collections::BTreeMap<String, NetLook>,
     /// Command id to key, for shortcuts the user changed.
     pub shortcuts: std::collections::BTreeMap<String, String>,
     /// The 3D view: index into `MaskColor::ALL`, and seeing through the laminate.
@@ -41,6 +45,14 @@ pub struct Prefs {
     /// Folders of recently opened or saved projects, newest first.
     pub recent: Vec<String>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetLook {
+    /// Index into the colors the board view offers.
+    pub color: Option<usize>,
+    /// Its missing connections are not drawn.
+    pub hide: bool,
+}
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
@@ -50,6 +62,8 @@ impl Default for Prefs {
             schematic_grid: true,
             board_grid: true,
             push: true,
+            drag_tracks: true,
+            nets: Default::default(),
             shortcuts: Default::default(),
             mask: 0,
             transparent: false,

@@ -267,7 +267,19 @@ fn rows(p: &Project, classes: bool) -> Vec<(Target, Vec<String>)> {
         };
         (Target::Rule(Some(*id)), cells(&r.name, scope, &r.limits))
     };
-    p.rules.iter().map(row).collect()
+    let mut out: Vec<_> = p.rules.iter().map(row).collect();
+    // What the check uses where nothing else is said. A rule for the whole board takes its place.
+    let base = cells(
+        "Built-in",
+        "Where nothing is set".into(),
+        &cc_engine::default_limits(),
+    );
+    out.push((Target::Rule(None), base));
+    out
+}
+/// The built-in value of each field, for the ones left empty.
+fn built_in() -> [String; 10] {
+    texts(&cc_engine::default_limits())
 }
 
 /// The fields of the selected entry. Returns what a button asked for.
@@ -316,7 +328,20 @@ fn form(ui: &mut Ui, d: &mut Draft) -> Option<&'static str> {
             forms::text_row(ui, label, text);
         }
     });
-    dock::empty(ui, "An empty field sets no limit.", None);
+    let base = built_in();
+    let left = FIELDS.iter().zip(&d.fields).zip(&base);
+    let left: Vec<_> = left
+        .filter(|((_, own), base)| own.trim().is_empty() && !base.is_empty())
+        .collect();
+    if left.is_empty() {
+        dock::empty(ui, "An empty field sets no limit.", None);
+    } else {
+        dock::section(ui, "Built-in where no other rule sets it", |ui| {
+            for ((label, _), base) in left {
+                forms::info_row(ui, label, &format!("{base} mm"));
+            }
+        });
+    }
     hit
 }
 /// The buttons under the form; they stay in view while it scrolls.
@@ -356,6 +381,7 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
     if draft.is_none() {
         draft = rows(&p, false).first().and_then(|r| Draft::load(&p, r.0));
     }
+    let mut from_base = false;
     let mut hit = None;
     let open = shell::window(ctx, "rule", "Design rules", 880.0, |ui| {
         let was = matches!(&draft, Some(d) if matches!(d.target, Target::Class(_)));
@@ -395,17 +421,28 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
                         col(if classes { "Nets" } else { "Applies to" }, 2.2, false),
                         col("Clearance", 1.2, true),
                         col("Width", 1.0, true),
-                        col("Via / drill", 1.4, true),
+                        col("Via / drill", 1.7, true),
                         col("Length", 1.4, true),
                     ];
                     let now = draft.as_ref().map(|d| d.target);
+                    let stored = |t: &Target| !matches!(t, Target::Rule(None) | Target::Class(None));
+                    let now = now.filter(stored);
                     let at = list.iter().position(|r| Some(r.0) == now);
                     let id = if classes { "pcb_classes" } else { "pcb_rules" };
                     ui.allocate_ui(vec2(wide, height - 80.0), |ui| {
                         if let Some(i) = table::table(ui, id, &columns, &text, at) {
                             draft = Draft::load(&p, list[i].0);
+                            from_base = draft.is_none();
                         }
                     });
+                    if from_base {
+                        // The built-in values as the start of a rule that replaces them.
+                        draft = Some(Draft {
+                            name: "Whole board".into(),
+                            fields: built_in(),
+                            ..Draft::new(Target::Rule(None))
+                        });
+                    }
                     let (what, add) = if classes {
                         ("A net class gives several nets the same limits.", "New class")
                     } else {

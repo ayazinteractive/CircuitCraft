@@ -110,12 +110,22 @@ fn random_moves_never_cut_a_connection() {
         s.execute("route.auto", &json!({})).unwrap();
         all.push(s);
     }
+    // The same again with a part of the copper locked.
+    for i in 0..all.len() {
+        let mut s = all[i].clone();
+        let b = board_of(&s);
+        let tracks = b.tracks.keys().step_by(5).map(|t| Item::Track(*t));
+        let vias = b.vias.keys().step_by(3).map(|v| Item::Via(*v));
+        let q = json!({"items": tracks.chain(vias).collect::<Vec<_>>(), "locked": true});
+        s.execute("edit.lock", &q).unwrap();
+        all.push(s);
+    }
     let mut n = 0x1234_5678_9ABC_u64;
     for first in all {
         let was = open(board_of(&first));
         let crooked = askew(board_of(&first));
         let ids: Vec<_> = board_of(&first).footprints.keys().copied().collect();
-        for round in 0..150 {
+        for round in 0..60 {
             let mut s = first.clone();
             // Several moves in a row, of one part or a few.
             for _ in 0..3 {
@@ -126,8 +136,10 @@ fn random_moves_never_cut_a_connection() {
                 items.retain(|i| matches!(i, Item::Footprint(id) if !b.footprints[id].locked));
                 if round % 3 == 0 {
                     // With some of the tracks and vias picked too.
-                    items.extend(b.tracks.keys().step_by(3).map(|t| Item::Track(*t)));
-                    items.extend(b.vias.keys().step_by(2).map(|t| Item::Via(*t)));
+                    let free = b.tracks.iter().filter(|t| !t.1.locked);
+                    items.extend(free.step_by(3).map(|t| Item::Track(*t.0)));
+                    let free = b.vias.iter().filter(|v| !v.1.locked);
+                    items.extend(free.step_by(2).map(|v| Item::Via(*v.0)));
                 }
                 if items.is_empty() {
                     continue;
@@ -466,12 +478,12 @@ fn only_new_parts_are_arranged_by_an_update() {
 #[test]
 #[ignore = "a measurement"]
 fn one_step_of_a_drag() {
-    // 500 parts and 6000 tracks, a third of them on one net that the parts are on too.
+    // 500 parts and 20000 tracks, a third of them on one net that the parts are on too.
     let mut s = many(125);
     s.execute("board.arrange", &json!({})).unwrap();
     let mut p = (**s.project()).clone();
     let b = p.board.as_mut().unwrap();
-    for i in 0..6000_i64 {
+    for i in 0..20_000_i64 {
         let a = Pt::new((i % 80) * 1_500_000, (i / 80) * 1_500_000);
         let name = if i % 3 == 0 {
             "VCC".into()

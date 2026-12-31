@@ -99,6 +99,24 @@ pub fn follow(id: &str, old: &Arc<Project>, next: &mut Arc<Project>, out: &mut V
     }
     Ok(())
 }
+/// The parts outside the board edge that can be placed, in the order of the schematic.
+pub fn unplaced(p: &Project) -> Vec<FootprintId> {
+    let Some(b) = &p.board else { return Vec::new() };
+    let edge = edges(b);
+    let out = |id: &FootprintId| {
+        let f = b.footprints.get(id);
+        f.is_some_and(|f| !f.locked && !inside(&edge, middle(f)))
+    };
+    // Sorting them by the schematic costs more than looking for them.
+    if edge.is_empty() || !b.footprints.keys().any(out) {
+        return Vec::new();
+    }
+    board_groups(p).into_iter().flatten().filter(out).collect()
+}
+/// The limits that hold where no rule and no net class sets one.
+pub fn default_limits() -> Limits {
+    Drc::new(&Project::default()).limits_for(None, F_CU, Pt::default())
+}
 fn board_groups(p: &Project) -> Vec<Vec<FootprintId>> {
     groups::groups(p).into_iter().map(|g| g.parts).collect()
 }
@@ -350,7 +368,7 @@ fn sides(f: &Placed) -> [bool; 2] {
     [through || !f.back, through || f.back]
 }
 /// Pairs of parts whose courtyards overlap, where one of them is in `ids`.
-pub fn overlaps(b: &Board, ids: &BTreeSet<FootprintId>) -> Vec<(FootprintId, FootprintId)> {
+fn overlaps(b: &Board, ids: &BTreeSet<FootprintId>) -> Vec<(FootprintId, FootprintId)> {
     let all: Vec<_> = (b.footprints.iter())
         .map(|(id, f)| (*id, sides(f), world(f), corners(f)))
         .collect();

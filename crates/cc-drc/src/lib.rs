@@ -8,6 +8,7 @@ use rstar::{
 use std::collections::{BTreeMap, HashMap};
 
 mod area;
+mod courtyard;
 mod art;
 pub mod impedance;
 mod nets;
@@ -720,6 +721,7 @@ impl Drc {
         self.check_keepouts(b, &mut out);
         self.check_pours(b, cancel, &mut out);
         check_holes(b, cancel, &mut out);
+        courtyard::check(b, cancel, &mut out);
         self.check_pairs(cancel, &mut out);
         self.check_lengths(b, &mut out);
         if cancel.is_cancelled() {

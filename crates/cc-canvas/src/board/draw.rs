@@ -557,6 +557,8 @@ impl Draw {
         } else {
             quiet * 0.45
         };
+        let one = s.selected.iter().any(|i| matches!(i, Item::Net(_)));
+        let quiet = if one { quiet * 0.35 } else { quiet };
         for (net, a, z) in rats.iter() {
             let end = |q: &Pt| match by {
                 Some(by) if own.contains(q) => *q + by,
@@ -652,7 +654,8 @@ impl Draw {
         for (a, z) in &s.guides {
             self.dashed(&[*a, *z], 1.0, self.e.selection);
         }
-        for f in s.overlaps.iter().filter_map(|id| b.footprints.get(id)) {
+        let under = |id: &&FootprintId| !s.selected.contains(&Item::Footprint(**id));
+        for f in (s.overlaps.iter().filter(under)).filter_map(|id| b.footprints.get(id)) {
             let (lo, hi) = fp_bounds(f);
             let r = Rect::from_two_pos(self.at(lo), self.at(hi));
             self.p.rect_filled(r, 0, self.e.drc.gamma_multiply(0.25));

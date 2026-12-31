@@ -281,11 +281,7 @@ fn a_finding_is_found_and_the_files_are_written_twice() {
     h.drag(a, z);
     h.settle();
     let errors = h.s.board.findings.len();
-    assert!(
-        errors > 0 && h.sees(&format!("DRC: {errors} error")),
-        "{}",
-        h.all()
-    );
+    assert!(errors > 0 && h.sees(&verdict(&h.s)), "{}", h.all());
     let row = h.texts.iter().find(|t| t.0.starts_with("DRC:")).unwrap();
     h.click_at(row.1.center());
     h.wait(2);
