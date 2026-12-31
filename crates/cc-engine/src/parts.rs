@@ -89,8 +89,14 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
             if !part.contains(':') || find(next, part).is_some() {
                 return None;
             }
+            // A further unit is of its component's part, which may have got a footprint of its own.
+            let own = v["designator"].as_str().and_then(|d| {
+                let id = next.symbols().find(|x| x.1.designator == d)?.1.part;
+                (next.parts.get(&id)?.fields.get("library")? == part).then_some(id)
+            });
             // Through the project, so the second resistor uses the part of the first.
-            add(next, part, None, access).and_then(|id| {
+            let id = own.map_or_else(|| add(next, part, None, access), Ok);
+            id.and_then(|id| {
                 let mut v = v.clone();
                 v["part"] = json!(id);
                 crate::run::run("schematic.place", &v, next, 0, access)
@@ -611,6 +617,25 @@ mod tests {
             "{erc}"
         );
     }
+    #[test]
+    fn units_follow_the_footprint_of_their_component() {
+        if !installed_libraries() {
+            return;
+        }
+        let mut s = session();
+        let run = |s: &mut Session, id: &str, v: Value| s.execute(id, &v).unwrap();
+        let unit = |n: u8| json!({"part": "Amplifier_Operational:LM358", "unit": n, "at": Pt::new(i64::from(n) * 25_400_000, 0), "designator": "U7"});
+        let a = run(&mut s, "schematic.place", unit(1));
+        let soic = "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm";
+        run(
+            &mut s,
+            "schematic.set_footprint",
+            json!({"ids": [a["id"]], "footprint": soic}),
+        );
+        let b = run(&mut s, "schematic.place", unit(2));
+        assert!(std::ptr::eq(part_of(&s, &a), part_of(&s, &b)));
+    }
+
     #[test]
     fn a_footprint_changes_only_the_named_symbols() {
         if !installed_libraries() {

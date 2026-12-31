@@ -602,10 +602,15 @@ pub(crate) fn path_ok(path: &mut Vec<Pt>) -> Res<()> {
 }
 fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
     let p = Arc::make_mut(next);
+    // A further unit is of the same part as its component, which may have got a footprint of its own.
+    let own = p.symbols().map(|x| x.1);
+    let own = own.filter(|s| q.designator.as_ref() == Some(&s.designator));
+    let own: Vec<PartId> = own.map(|s| s.part).collect();
     let known = p
         .parts
         .iter()
-        .find(|(id, x)| x.name == q.part || String::from(**id) == q.part)
+        .filter(|(id, x)| x.name == q.part || String::from(**id) == q.part)
+        .min_by_key(|(id, _)| !own.contains(id))
         .map(|(id, x)| (*id, x.clone()));
     let (pid, part) = match known {
         Some(x) => x,
