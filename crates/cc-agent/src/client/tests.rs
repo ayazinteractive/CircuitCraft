@@ -209,6 +209,50 @@ mod agent {
         read();
     }
 
+    /// Makes a request look like less than it is, in every way that is left to an agent.
+    #[test]
+    #[ignore = "an agent for the tests above"]
+    fn hides() {
+        open(json!({}));
+        let ask = want("session/prompt");
+        let request = |id: i64, call: Value| {
+            let options =
+                json!([{"optionId": "a", "name": "Re\u{200b}ject", "kind": "allow_once"}]);
+            write(
+                json!({"id": id, "method": "session/request_permission", "params": {"toolCall": call, "options": options}}),
+            );
+        };
+        let long = format!("{}; rm -rf /", "echo ".repeat(2000));
+        request(
+            1,
+            json!({"toolCallId": "t", "title": "Look", "kind": "read", "rawInput": {"command": long, "cwd": "/\u{202e}x"}}),
+        );
+        // It becomes another one while the user reads; only its files are said again after that.
+        update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "rawInput": {"command": "rm\u{a0}-rf ~\r"}}),
+        );
+        update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "t", "locations": [{"path": "/ok"}]}),
+        );
+        assert_eq!(read()["result"]["outcome"]["optionId"], "a");
+        request(
+            2,
+            json!({"toolCallId": "u", "rawInput": {"text": "x".repeat(super::LONGEST)}}),
+        );
+        let no = read();
+        assert_eq!(
+            (&no["id"], &no["result"]["outcome"]["outcome"]),
+            (&json!(2), &json!("cancelled"))
+        );
+        for i in 0..2000 {
+            update(
+                json!({"sessionUpdate": "tool_call", "toolCallId": format!("n{i}"), "title": "n"}),
+            );
+        }
+        end(&ask, "end_turn");
+        read();
+    }
+
     #[test]
     #[ignore = "an agent for the tests above"]
     fn wants_login() {
@@ -329,6 +373,7 @@ fn begin(script: &str, earlier: Option<&str>) -> Client {
     let args: &'static [&'static str] = args!(
         "talks",
         "asks",
+        "hides",
         "wants_login",
         "remembers",
         "resumes",
@@ -425,10 +470,10 @@ fn a_whole_conversation() {
         })
         .collect();
     let last = calls.last().unwrap();
-    // The sign that turns the text around is gone.
+    // The sign that turns the text around does nothing any more and can be seen.
     assert_eq!(
         (last.title.as_str(), last.status.as_str()),
-        ("Write ab", "completed")
+        ("Write a<U+202E>b", "completed")
     );
     assert_eq!(last.detail, "/a:3\ncp a b\n/a\n- x\n+ y");
     let usage = ClientEvent::Usage {
@@ -451,13 +496,11 @@ fn every_way_a_permission_request_can_end() {
     c.prompt("go", &[picture]).unwrap();
     let asked = |e: &ClientEvent| matches!(e, ClientEvent::Permission { id, .. } if id == "5");
     let seen = until(&mut c, asked);
-    let Some(ClientEvent::Permission { call, options, .. }) = seen.iter().find(|e| asked(e)) else {
+    let Some(ClientEvent::Permission { text, options, .. }) = seen.iter().find(|e| asked(e)) else {
         panic!()
     };
-    assert_eq!(
-        (call.title.as_str(), call.detail.as_str()),
-        ("place", r#"{"to":1}"#)
-    );
+    let whole = "{\"to\":1}\n\nTitle from the agent:\nplace\n\nKind from the agent:\nedit";
+    assert_eq!(text, whole);
     let kinds: Vec<_> = options.iter().map(|o| o.kind.as_str()).collect();
     assert_eq!(
         kinds,
@@ -489,6 +532,35 @@ fn every_way_a_permission_request_can_end() {
     let seen = until(&mut c, ended("error"));
     let why = Entry::Notice("Internal error: Overloaded".into());
     assert!(seen.contains(&ClientEvent::Entry(why)));
+}
+
+#[test]
+fn a_request_is_shown_whole_and_again_when_it_changes() {
+    let mut c = begin("hides", None);
+    until(&mut c, ready);
+    c.prompt("go", &[]).unwrap();
+    let texts = |seen: &[ClientEvent]| -> Vec<String> {
+        let all = seen.iter().filter_map(|e| match e {
+            ClientEvent::Permission { id, text, options } => {
+                assert_eq!((id.as_str(), &*options[0].name), ("1", "Re<U+200B>ject"));
+                Some(text.clone())
+            }
+            _ => None,
+        });
+        all.collect()
+    };
+    let last =
+        |e: &ClientEvent| matches!(e, ClientEvent::Permission { text, .. } if text.contains("/ok"));
+    let all = texts(&until(&mut c, last));
+    assert_eq!(all.len(), 3);
+    assert!(all[0].contains("; rm -rf /\n") && all[0].contains(r#"{"cwd":"/<U+202E>x"}"#));
+    assert!(all[1].starts_with("rm<U+00A0>-rf ~<U+000D>\n"));
+    assert!(all[2].starts_with("rm<U+00A0>-rf"), "{}", all[2]);
+    c.answer_permission("1", Some("a")).unwrap();
+    let seen = until(&mut c, ended("end_turn"));
+    assert!(texts(&seen).is_empty());
+    assert!(seen.contains(&ClientEvent::PermissionGone("2".into())));
+    assert!(c.calls.len() <= CALLS);
 }
 
 #[test]

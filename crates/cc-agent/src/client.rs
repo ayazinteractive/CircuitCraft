@@ -14,6 +14,14 @@ const AUTH_REQUIRED: i64 = -32000;
 const MAX_LINE: u64 = 32 * 1024 * 1024;
 /// Characters of a tool call's input or output that are kept.
 const DETAIL: usize = 4000;
+/// Bytes of a request that can be shown whole. The user cannot judge a longer one, so it is refused.
+pub const LONGEST: usize = 200_000;
+/// Bytes of one piece of an answer.
+const CHUNK: usize = 100_000;
+/// Tool calls that are remembered, permission requests that wait and steps of a plan.
+const CALLS: usize = 500;
+const WAITING: usize = 50;
+const STEPS: usize = 200;
 /// How long an agent may take to leave after its input was closed.
 const GRACE: Duration = Duration::from_millis(400);
 /// What the agent has to know about the place it runs in.
@@ -71,7 +79,8 @@ pub enum ClientEvent {
     Entry(Entry),
     Permission {
         id: String,
-        call: Call,
+        /// All the agent said about it, never shortened. The same id comes again when the agent changes it.
+        text: String,
         options: Vec<PermissionOption>,
     },
     /// The agent no longer waits for this answer.
@@ -130,15 +139,74 @@ pub struct Client {
     cancelled: bool,
     /// The agent was told where it runs.
     introduced: bool,
-    permissions: Vec<Value>,
-    /// Every tool call with its input and its output, which arrive apart.
-    calls: HashMap<String, (Call, String, String)>,
+    permissions: Vec<Waiting>,
+    calls: HashMap<String, Told>,
     /// Message id of the last chunk of text.
     message: Option<String>,
     closed: Option<Instant>,
     exited: bool,
 }
 
+/// A permission request the user has not answered yet.
+struct Waiting {
+    id: Value,
+    /// The id of its tool call.
+    call: String,
+    options: Vec<PermissionOption>,
+    text: String,
+}
+/// What the agent said about a tool call; the parts arrive apart.
+#[derive(Default)]
+struct Told {
+    call: Call,
+    files: String,
+    input: String,
+    output: String,
+}
+impl Told {
+    /// For a permission request: what will happen comes before the words the agent chose for it.
+    fn whole(&self) -> String {
+        let input = match self.input.as_str() {
+            "" => "The agent did not say what exactly it will do.",
+            s => s,
+        };
+        let mut out = input.to_owned();
+        for (name, part) in [
+            ("Files", &self.files),
+            ("Title from the agent", &self.call.title),
+            ("Kind from the agent", &self.call.kind),
+            ("More from the agent", &self.output),
+        ] {
+            if !part.is_empty() {
+                out += &format!("\n\n{name}:\n{part}");
+            }
+        }
+        out
+    }
+}
+
+/// Text with every character that is invisible, moves the cursor or reorders the line written as its code.
+pub fn visible(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let hidden = matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');
+        let plain = matches!(c, ' ' | '\n' | '\t');
+        if hidden || (!plain && (c.is_control() || c.is_whitespace())) {
+            out += &format!("<U+{:04X}>", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+/// Keeps enough to see that a text is longer than `most` bytes.
+fn bound(mut s: String, most: usize) -> String {
+    s.truncate(s.floor_char_boundary(most + 4));
+    s
+}
 /// Text from the agent without characters that hide or reorder what is shown.
 fn clean(s: &str) -> String {
     s.chars()
@@ -180,29 +248,40 @@ fn block(v: &Value) -> String {
         None => String::new(),
     }
 }
-/// What a tool call is about to do: its files and its input.
+/// The files a tool call is about.
+fn files(v: &Value) -> String {
+    let all = list(&v["locations"]).map(|l| {
+        let line = l["line"].as_u64().map(|n| format!(":{n}"));
+        visible(l["path"].as_str().unwrap_or_default()) + &line.unwrap_or_default()
+    });
+    all.collect::<Vec<_>>().join("\n")
+}
+/// The input of a tool call: a command as it is, then everything else.
 fn input(v: &Value) -> String {
-    let mut out: Vec<String> = list(&v["locations"])
-        .map(|l| {
-            let line = l["line"].as_u64().map(|n| format!(":{n}"));
-            text(&l["path"]) + &line.unwrap_or_default()
-        })
-        .collect();
-    let raw = &v["rawInput"];
-    let empty = raw.is_null() || raw.as_object().is_some_and(|o| o.is_empty());
-    if !empty {
-        let command = raw["command"].as_str().map(clean);
-        out.push(command.unwrap_or_else(|| clean(&raw.to_string())));
+    let mut raw = v["rawInput"].clone();
+    let mut out = Vec::new();
+    if let Some(o) = raw.as_object_mut() {
+        if let Some(Value::String(command)) = o.get("command") {
+            out.push(visible(command));
+            o.remove("command");
+        }
+        if o.is_empty() {
+            raw = Value::Null;
+        }
     }
-    cut(&out.join("\n"))
+    if !raw.is_null() {
+        out.push(visible(&raw.to_string()));
+    }
+    out.join("\n")
 }
 /// What came out of a tool call, changes to files included.
 fn output(v: &Value) -> String {
     let parts = list(&v["content"]).map(|c| match c["type"].as_str() {
         Some("diff") => {
-            let mut s = text(&c["path"]);
+            let shown = |v: &Value| visible(v.as_str().unwrap_or_default());
+            let mut s = shown(&c["path"]);
             for (sign, key) in [('-', "oldText"), ('+', "newText")] {
-                for l in text(&c[key]).lines() {
+                for l in shown(&c[key]).lines() {
                     s += &format!("\n{sign} {l}");
                 }
             }
@@ -212,7 +291,7 @@ fn output(v: &Value) -> String {
         _ => block(&c["content"]),
     });
     let parts: Vec<String> = parts.filter(|s| !s.trim().is_empty()).collect();
-    cut(&parts.join("\n"))
+    parts.join("\n")
 }
 /// The message of a JSON-RPC error with the reason some agents put in its data.
 fn reason(error: &Value) -> String {
@@ -438,8 +517,8 @@ impl Client {
 
     /// Tells the agent that nobody will answer its open questions.
     fn withdraw(&mut self) -> io::Result<()> {
-        for id in std::mem::take(&mut self.permissions) {
-            self.send(json!({"id": id, "result": {"outcome": {"outcome": "cancelled"}}}))?;
+        for p in std::mem::take(&mut self.permissions) {
+            self.send(json!({"id": p.id, "result": {"outcome": {"outcome": "cancelled"}}}))?;
         }
         Ok(())
     }
@@ -448,12 +527,12 @@ impl Client {
     pub fn answer_permission(&mut self, id: &str, option_id: Option<&str>) -> io::Result<()> {
         // `id` is the JSON text of the request id, so a string id carries its quotes.
         #[allow(clippy::cmp_owned)]
-        let Some(at) = self.permissions.iter().position(|p| p.to_string() == id) else {
+        let Some(at) = self.permissions.iter().position(|p| p.id.to_string() == id) else {
             return Err(io::Error::other(
                 "this permission request is no longer pending",
             ));
         };
-        let id = self.permissions.remove(at);
+        let id = self.permissions.remove(at).id;
         let outcome = match option_id {
             Some(option) => json!({"outcome": "selected", "optionId": option}),
             None => json!({"outcome": "cancelled"}),
@@ -539,10 +618,12 @@ impl Client {
         // Sessions the agent starts for itself are not ours to show.
         let foreign = matches!((params["sessionId"].as_str(), &self.session), (Some(theirs), Some(ours)) if theirs != ours);
         match (msg["method"].as_str(), id) {
-            (Some("session/update"), None) if !foreign => self.update(&params["update"], out),
+            (Some("session/update"), None) if !foreign => {
+                self.update(&params["update"], out)?;
+            }
             (Some("$/cancel_request"), None) => {
                 let gone = &params["requestId"];
-                if let Some(at) = self.permissions.iter().position(|p| p == gone) {
+                if let Some(at) = self.permissions.iter().position(|p| p.id == *gone) {
                     let id = gone.to_string();
                     self.permissions.remove(at);
                     self.send(
@@ -552,22 +633,26 @@ impl Client {
                 }
             }
             (Some("session/request_permission"), Some(id)) => {
-                self.permissions.push(id.clone());
-                if self.cancelled {
-                    return self.withdraw();
+                let no = json!({"id": id, "result": {"outcome": {"outcome": "cancelled"}}});
+                // The same id again replaces the request.
+                self.permissions.retain(|p| p.id != *id);
+                if self.cancelled || self.permissions.len() >= WAITING {
+                    return self.send(no);
                 }
-                let call = self.call(&params["toolCall"]);
-                out.push(ClientEvent::Permission {
-                    id: id.to_string(),
-                    call,
+                self.permissions.push(Waiting {
+                    id: id.clone(),
+                    call: key(&params["toolCall"]["toolCallId"]),
                     options: list(&params["options"])
                         .map(|o| PermissionOption {
                             id: key(&o["optionId"]),
-                            name: text(&o["name"]),
-                            kind: text(&o["kind"]),
+                            name: visible(o["name"].as_str().unwrap_or_default()),
+                            kind: key(&o["kind"]),
                         })
                         .collect(),
+                    text: String::new(),
                 });
+                self.call(&params["toolCall"]);
+                self.renew(out)?;
             }
             (Some(_), Some(id)) => {
                 self.send(
@@ -733,38 +818,83 @@ impl Client {
         out.push(ClientEvent::Settings(self.settings.clone()));
     }
 
+    /// Shows the requests again whose tool call the agent described in another way since: the user decides about what
+    /// is on the screen.
+    fn renew(&mut self, out: &mut Vec<ClientEvent>) -> io::Result<()> {
+        let mut refused = Vec::new();
+        for p in &mut self.permissions {
+            let text = self.calls.get(&p.call).map(Told::whole);
+            let text = text.unwrap_or_default();
+            if text.len() > LONGEST {
+                refused.push(p.id.clone());
+            } else if p.text != text {
+                p.text.clone_from(&text);
+                out.push(ClientEvent::Permission {
+                    id: p.id.to_string(),
+                    text,
+                    options: p.options.clone(),
+                });
+            }
+        }
+        for id in refused {
+            self.permissions.retain(|p| p.id != id);
+            out.push(ClientEvent::PermissionGone(id.to_string()));
+            out.push(ClientEvent::Entry(Entry::Notice(
+                "The agent asked for permission with a text too long to show, so it was refused. Ask it to take smaller steps.".into(),
+            )));
+            self.send(json!({"id": id, "result": {"outcome": {"outcome": "cancelled"}}}))?;
+        }
+        Ok(())
+    }
+
     /// Merges what is new about a tool call: an update carries only the changed fields.
     fn call(&mut self, v: &Value) -> Call {
         let id = key(&v["toolCallId"]);
-        let entry = self.calls.entry(id.clone());
-        let (call, before, after) = entry.or_insert_with(|| {
-            let status = "pending".into();
-            let call = Call {
+        if self.calls.len() >= CALLS && !self.calls.contains_key(&id) {
+            let asked = |id: &String| self.permissions.iter().any(|p| p.call == *id);
+            let open = |t: &Told| ["pending", "in_progress"].contains(&t.call.status.as_str());
+            self.calls.retain(|id, t| open(t) || asked(id));
+            if self.calls.len() >= CALLS {
+                self.calls.retain(|id, _| asked(id));
+            }
+        }
+        let told = self.calls.entry(id.clone()).or_insert_with(|| Told {
+            call: Call {
                 id,
-                status,
+                status: "pending".into(),
+                // What the protocol means by a missing kind.
+                kind: "other".into(),
                 ..Default::default()
-            };
-            (call, String::new(), String::new())
+            },
+            ..Default::default()
         });
         for (field, key) in [
-            (&mut call.title, "title"),
-            (&mut call.kind, "kind"),
-            (&mut call.status, "status"),
+            (&mut told.call.title, "title"),
+            (&mut told.call.kind, "kind"),
+            (&mut told.call.status, "status"),
         ] {
-            if v[key].is_string() {
-                *field = text(&v[key]);
+            if let Some(s) = v[key].as_str() {
+                *field = bound(visible(s), LONGEST);
             }
         }
-        for (kept, new) in [(&mut *before, input(v)), (&mut *after, output(v))] {
+        for (kept, new) in [
+            (&mut told.files, files(v)),
+            (&mut told.input, input(v)),
+            (&mut told.output, output(v)),
+        ] {
             if !new.is_empty() {
-                *kept = new;
+                *kept = bound(new, LONGEST);
             }
         }
-        call.detail = format!("{before}\n{after}").trim().to_owned();
-        call.clone()
+        let before = format!("{}\n{}", told.files, told.input);
+        let detail = format!("{}\n{}", cut(before.trim()), cut(&told.output));
+        let mut call = told.call.clone();
+        call.title = cut(&call.title);
+        call.detail = detail.trim().to_owned();
+        call
     }
 
-    fn update(&mut self, update: &Value, out: &mut Vec<ClientEvent>) {
+    fn update(&mut self, update: &Value, out: &mut Vec<ClientEvent>) -> io::Result<()> {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         match kind {
             "current_mode_update" => {
@@ -794,7 +924,7 @@ impl Client {
             // While a session is loaded the agent repeats the conversation, which we have already.
             _ if self.session.is_none() => {}
             "agent_message_chunk" | "agent_thought_chunk" => {
-                let mut t = block(&update["content"]);
+                let mut t = bound(block(&update["content"]), CHUNK);
                 let id = update["messageId"].as_str().map(str::to_owned);
                 if id.is_some() && self.message.is_some() && id != self.message {
                     // Another message, not the rest of the last one.
@@ -812,14 +942,16 @@ impl Client {
             "tool_call" | "tool_call_update" => {
                 let call = self.call(update);
                 out.push(ClientEvent::Entry(Entry::Tool(call)));
+                self.renew(out)?;
             }
             "plan" => {
-                let all = list(&update["entries"]);
+                let all = list(&update["entries"]).take(STEPS);
                 let all = all.map(|e| (text(&e["content"]), text(&e["status"])));
                 out.push(ClientEvent::Entry(Entry::Plan(all.collect())));
             }
             _ => {}
         }
+        Ok(())
     }
 }
 /// Is this a mode in which the agent only plans? Some agents use a URI as the id of a mode.

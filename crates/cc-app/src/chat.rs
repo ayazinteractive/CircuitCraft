@@ -10,6 +10,7 @@ use cc_ui::chat::{Event, Item};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 pub const MODES: [(&str, Mode); 3] = [
     ("Ask first", Mode::AskFirst),
     ("Make edits", Mode::MakeEdits),
@@ -22,8 +23,15 @@ const ATTACH: [&str; 4] = [
     "Picture of the sheet",
     "Picture of the board",
 ];
-/// Entries of a conversation that are kept.
+/// Entries of a conversation that are kept on disk, and while the app runs.
 const KEPT: usize = 400;
+const MOST: usize = 1000;
+/// Bytes of text in one entry; what follows starts another one.
+const LONG: usize = 100_000;
+/// Answers to a permission request that get a button.
+const ANSWERS: usize = 8;
+/// Seconds a question has to stand still before a click counts.
+const SETTLE: f64 = 0.5;
 const STOPPED: &str = "The user stopped this turn";
 
 #[derive(Default)]
@@ -31,6 +39,8 @@ pub struct Chat {
     pub open: bool,
     pub draft: String,
     pub entries: Vec<Entry>,
+    /// The number of the first entry: it grows as old ones go, so that a row keeps its number.
+    first: usize,
     /// The agents we know; searched for when the panel opens.
     pub agents: Option<Vec<cc_agent::AgentKind>>,
     /// Index of the agent in use or used last.
@@ -64,9 +74,16 @@ pub struct Chat {
     resend: bool,
     /// The project revision right after the last answer, while its changes are one undo step on top.
     undo: Option<u64>,
-    undone: bool,
+    /// The project before the answer in progress.
+    before: Option<Arc<Project>>,
+    /// The user changed the project during the answer.
+    mixed: bool,
+    /// The project as the last answer left it, once the user has undone that.
+    undone: Option<Arc<Project>>,
     /// The project this conversation belongs to: its main sheet and its folder.
     project: Option<(SheetId, Option<PathBuf>)>,
+    /// Where the project was just saved. Only this tells "Save as" from opening a copy of the folder.
+    pub saved: Option<PathBuf>,
     /// The agent's own command opens another project, so the conversation goes along.
     moves: bool,
     /// The agent's name for the conversation, to go on with it later.
@@ -100,27 +117,56 @@ fn verdict(mode: Mode, planning: bool, cmds: &[(String, serde_json::Value)]) -> 
 }
 struct Permission {
     id: String,
-    call: Call,
+    text: String,
     options: Vec<PermissionOption>,
+    /// It became another one while it was on the screen.
+    changed: bool,
+}
+/// The words of a button for an answer the agent offers, and its place. What it does comes from its kind; the name
+/// the agent gave it is only quoted.
+fn answer(o: &PermissionOption, all: &[PermissionOption]) -> (u8, &'static str) {
+    // One id with two meanings: the agent reads it as it likes.
+    if all.iter().any(|x| x.id == o.id && x.kind != o.kind) {
+        return (4, "May allow");
+    }
+    match o.kind.as_str() {
+        "allow_once" => (0, "Allow once"),
+        "allow_always" => (1, "Always allow"),
+        "reject_once" => (2, "Reject"),
+        "reject_always" => (3, "Always reject"),
+        _ => (4, "May allow"),
+    }
+}
+/// A request of the agent's tools as text, command by command.
+fn requested(r: &Request) -> String {
+    let all = r.commands.iter().map(|(id, p)| format!("{id} {p}"));
+    cc_agent::client::visible(&all.collect::<Vec<_>>().join("\n"))
 }
 fn label(id: &str) -> &str {
     let found = cc_engine::commands().iter().find(|c| c.id == id);
     found.map_or(id, |c| c.label)
 }
-/// The name of a tool call: a command of ours by its label, everything else as the agent calls it.
+/// The name of a tool call in the conversation: a tool of ours in plain words, everything else as the agent calls it.
+/// Only a whole name counts, and never for a kind that acts outside the app. Permission requests do not use it.
 fn title(call: &Call) -> String {
     let name = &call.title;
-    let Some(at) = name.to_lowercase().find("circuitcraft") else {
-        return label(name).to_owned();
+    let bare = name.strip_prefix("Tool: ").unwrap_or(name);
+    let tool = ["mcp__circuitcraft__", "circuitcraft/"];
+    let tool = tool.iter().find_map(|p| bare.strip_prefix(p));
+    let word = |t: &&str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_lowercase() || b"_0123456789".contains(&b))
     };
-    let tool = name.get(at + "circuitcraft".len()..).unwrap_or_default();
-    let tool = tool.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let ours = ["read", "search", "think", "other"].contains(&&*call.kind);
+    let Some(tool) = tool.filter(word).filter(|_| ours) else {
+        return name.clone();
+    };
     let input = call.detail.lines().next().unwrap_or_default();
     let input: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
     // Some agents put the arguments one level down.
     let input = input.get("arguments").unwrap_or(&input);
     match tool {
-        "" => name.clone(),
         "call_command" => match input["id"].as_str() {
             Some(id) => label(id).to_owned(),
             None => "Run a command".into(),
@@ -153,12 +199,12 @@ impl Chat {
         let turn = self.entries.iter_mut().skip(turn.unwrap_or(0));
         match e {
             Entry::Agent(new) => match self.entries.last_mut() {
-                Some(Entry::Agent(text)) => text.push_str(&new),
+                Some(Entry::Agent(text)) if text.len() < LONG => text.push_str(&new),
                 _ if new.trim().is_empty() => {}
                 _ => self.entries.push(Entry::Agent(new.trim_start().into())),
             },
             Entry::Thought(new) => match self.entries.last_mut() {
-                Some(Entry::Thought(text)) => text.push_str(&new),
+                Some(Entry::Thought(text)) if text.len() < LONG => text.push_str(&new),
                 _ if new.trim().is_empty() => {}
                 _ => self.entries.push(Entry::Thought(new.trim_start().into())),
             },
@@ -186,6 +232,17 @@ impl Chat {
             }
             e => self.entries.push(e),
         }
+    }
+    /// Forgets the oldest entries of a long conversation.
+    fn trim(&mut self) {
+        let old = self.entries.len().saturating_sub(MOST);
+        self.entries.drain(..old);
+        self.first += old;
+    }
+    /// The entries give way to others.
+    fn clear(&mut self) {
+        self.first += self.entries.len();
+        self.entries.clear();
     }
     fn name(&self) -> &'static str {
         let agents = self.agents.as_deref().unwrap_or_default();
@@ -286,10 +343,10 @@ impl Chat {
     }
     fn prompt(&mut self, text: &str, with: &[Attachment]) -> bool {
         let mut with = with.to_vec();
-        if self.undone {
+        if self.undone.is_some() {
             with.push(Attachment::Text {
                 name: "Note".into(),
-                text: "The user has undone the changes of your last answer.".into(),
+                text: "The user has undone all changes your last answer made to the project. Files it wrote are still there.".into(),
             });
         }
         let sent = match &mut self.client {
@@ -300,7 +357,8 @@ impl Chat {
         match sent {
             Ok(()) => {
                 self.busy = true;
-                self.undone = false;
+                self.undone = None;
+                (self.before, self.mixed) = (None, false);
                 true
             }
             Err(e) => {
@@ -481,13 +539,26 @@ fn attach(s: &mut AppState, what: usize) {
 /// Called every frame, even while the panel is closed.
 pub fn poll(ctx: &egui::Context, s: &mut AppState) {
     follow(s);
+    let (now, by_agent) = (s.session.project().clone(), s.in_turn());
+    if s.chat.busy {
+        let before = s.chat.before.get_or_insert_with(|| now.clone());
+        s.chat.mixed |= !by_agent && !Arc::ptr_eq(before, &now);
+    }
     tools(s);
     // A tool call that is still running belongs to the turn that started it.
     if !s.chat.busy && s.work.is_none() {
-        let changed = s.in_turn();
         s.end_turn();
-        if changed {
-            s.chat.undo = Some(s.session.revision());
+        // Offered only if one step brings back exactly what was there before the answer.
+        if let Some(before) = s.chat.before.take()
+            && by_agent
+            && !std::mem::take(&mut s.chat.mixed)
+            && !Arc::ptr_eq(&before, &now)
+        {
+            let mut copy = s.session.clone();
+            let back = copy.execute("edit.undo", &json!({})).is_ok();
+            if back && *copy.project() == before {
+                s.chat.undo = Some(s.session.revision());
+            }
         }
     }
     let chat = &mut s.chat;
@@ -515,9 +586,20 @@ pub fn poll(ctx: &egui::Context, s: &mut AppState) {
                 }
             }
             ClientEvent::Entry(e) => chat.push(e),
-            ClientEvent::Permission { id, call, options } => {
+            ClientEvent::Permission { id, text, options } => {
                 chat.open = true;
-                chat.permissions.push(Permission { id, call, options });
+                let old = chat.permissions.iter_mut().find(|p| p.id == id);
+                let changed = old.is_some();
+                let new = Permission {
+                    id,
+                    text,
+                    options,
+                    changed,
+                };
+                match old {
+                    Some(p) => *p = new,
+                    None => chat.permissions.push(new),
+                }
             }
             ClientEvent::PermissionGone(id) => chat.permissions.retain(|p| p.id != id),
             ClientEvent::Planning(on) => chat.planning = on,
@@ -564,6 +646,7 @@ pub fn poll(ctx: &egui::Context, s: &mut AppState) {
             }
         }
     }
+    chat.trim();
     let pause = if chat.busy { 100 } else { 500 };
     ctx.request_repaint_after(std::time::Duration::from_millis(pause));
 }
@@ -572,10 +655,15 @@ pub fn poll(ctx: &egui::Context, s: &mut AppState) {
 fn follow(s: &mut AppState) {
     let now = (s.session.project().root, s.path.clone());
     let chat = &mut s.chat;
+    let saved = chat.saved.take();
     if chat.project.as_ref() != Some(&now) {
         let new = now.1.clone();
         let first = chat.project.is_none();
-        let same = chat.project.as_ref().is_some_and(|old| old.0 == now.0);
+        // A copy of the folder has the same main sheet. It is another project unless we have just made it.
+        let same = !chat.moves
+            && saved.is_some()
+            && saved == now.1
+            && chat.project.as_ref().is_some_and(|old| old.0 == now.0);
         if first || !same {
             chat.save();
             let moves = chat.moves || first;
@@ -589,17 +677,19 @@ fn follow(s: &mut AppState) {
                 chat.last = None;
                 chat.failed = false;
                 chat.resend = false;
-                chat.entries.clear();
+                chat.clear();
                 chat.session = None;
             }
             chat.undo = None;
-            chat.undone = false;
+            chat.undone = None;
             let kept = new.map(|p| chat.load(&p)).unwrap_or_default();
             if chat.client.is_none() && !kept.agent.is_empty() {
                 let agents = chat.agents.get_or_insert_with(cc_agent::discover);
                 chat.agent = agents.iter().position(|a| a.name == kept.agent);
                 chat.session = kept.session;
             }
+            // All rows get new numbers.
+            chat.first += chat.entries.len() + kept.entries.len();
             chat.entries.splice(0..0, kept.entries);
         }
         chat.project = Some(now);
@@ -653,6 +743,11 @@ fn tools(s: &mut AppState) {
                 request
                     .refuse("The project cannot be changed in plan mode. Leave plan mode first.");
             }
+            Verdict::Ask if requested(&request).len() > cc_agent::client::LONGEST => {
+                s.chat
+                    .note("Refused: a request that is too long to show to you.");
+                request.refuse("The request is too long to show to the user. Split it.");
+            }
             Verdict::Ask => {
                 s.chat.open = true;
                 s.chat.asking = Some(request);
@@ -689,6 +784,48 @@ fn launch(s: &mut AppState, request: Request) {
     });
     s.start("Assistant…", cmds, batch, access, Done::Agent(request));
 }
+/// A request in full, in a box that scrolls and says so.
+fn whole(ui: &mut egui::Ui, text: &str) {
+    let area = egui::ScrollArea::vertical()
+        .id_salt(("cc_request", text))
+        .max_height(180.0)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(egui::Label::new(egui::RichText::new(text).monospace()).wrap());
+        });
+    if area.content_size.y > area.inner_rect.height() + 1.0 {
+        let hint = "There is more. Scroll to read all of it.";
+        cc_ui::dock::note(ui, cc_ui::shell::Tone::Warning, hint);
+    }
+}
+/// Has the question been on the screen for a moment, unchanged and in the same place? A click that was meant for what
+/// was there before must not answer it.
+fn settled(ui: &egui::Ui, question: impl std::hash::Hash) -> bool {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hash = std::hash::DefaultHasher::new();
+    (question, ui.cursor().top().to_bits()).hash(&mut hash);
+    let (now, new) = (ui.input(|i| i.time), hash.finish());
+    let since = ui.data_mut(|d| {
+        let kept = d.get_temp_mut_or(settle_id(), (new, now));
+        if kept.0 != new {
+            *kept = (new, now);
+        }
+        kept.1
+    });
+    let left = since + SETTLE - now;
+    if left > 0.0 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
+    left <= 0.0
+}
+fn settle_id() -> egui::Id {
+    egui::Id::unique("cc_settled")
+}
+/// The next question starts anew, even if it is the same.
+fn answered(ui: &egui::Ui) {
+    ui.data_mut(|d| d.remove::<(u64, f64)>(settle_id()));
+}
 fn ask(ui: &mut egui::Ui, s: &mut AppState) {
     let Some(request) = &s.chat.asking else {
         return;
@@ -697,15 +834,13 @@ fn ask(ui: &mut egui::Ui, s: &mut AppState) {
     let what = names(request);
     egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
         ui.label(format!("The assistant wants to: {what}"));
-        egui::ScrollArea::vertical()
-            .id_salt("cc_ask")
-            .max_height(140.0)
-            .show(ui, |ui| {
-                for (id, p) in &request.commands {
-                    ui.monospace(format!("{id} {p}"));
-                }
-            });
+        let text = requested(request);
+        whole(ui, &text);
+        let ready = settled(ui, &text);
         ui.horizontal(|ui| {
+            if !ready {
+                ui.disable();
+            }
             if cc_ui::forms::push_button(ui, "Allow", true) {
                 answer = Some(true);
             }
@@ -714,6 +849,9 @@ fn ask(ui: &mut egui::Ui, s: &mut AppState) {
             }
         });
     });
+    if answer.is_some() {
+        answered(ui);
+    }
     match (answer, answer.and_then(|_| s.chat.asking.take())) {
         (Some(true), Some(r)) => launch(s, r),
         (_, Some(r)) => {
@@ -729,41 +867,63 @@ fn permission(ui: &mut egui::Ui, chat: &mut Chat) {
     let Some(p) = chat.permissions.first() else {
         return;
     };
-    let mut answer: Option<Option<String>> = None;
+    let mut answer_id: Option<Option<String>> = None;
     egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
         let more = if more > 0 {
             format!(" ({more} more after this)")
         } else {
             String::new()
         };
-        ui.label(format!("{} asks: {}{more}", chat.name(), title(&p.call)));
-        if !p.call.detail.is_empty() {
-            egui::ScrollArea::vertical()
-                .id_salt("cc_permission")
-                .max_height(140.0)
-                .show(ui, |ui| ui.monospace(&p.call.detail));
+        ui.label(format!("{} asks for your permission{more}", chat.name()));
+        if p.changed {
+            let text = "This request changed while it was shown. Read it again.";
+            cc_ui::dock::note(ui, cc_ui::shell::Tone::Warning, text);
         }
+        let mut options: Vec<_> = p.options.iter().collect();
+        options.sort_by_key(|o| answer(o, &p.options).0);
+        let mut text = p.text.clone();
+        let hidden = options.len().saturating_sub(ANSWERS);
+        if hidden > 0 {
+            text += &format!("\n\n{hidden} more answers the agent offers are not shown.");
+        }
+        options.truncate(ANSWERS);
+        let mut buttons = Vec::new();
+        for o in options {
+            let (place, verb) = answer(o, &p.options);
+            let said = o.name.split_whitespace().collect::<Vec<_>>().join(" ");
+            let known = verb.to_lowercase();
+            let plain = |w: &str| known.split(' ').any(|k| k == w.to_lowercase());
+            let name = if place < 4 && said.split(' ').all(|w| w.is_empty() || plain(w)) {
+                verb.to_owned()
+            } else if said.chars().count() > 28 {
+                text += &format!("\n\n{verb}:\n{said}");
+                format!("{verb}: “{}…”", said.chars().take(27).collect::<String>())
+            } else {
+                format!("{verb}: “{said}”")
+            };
+            buttons.push((name, o));
+        }
+        whole(ui, &text);
+        let ready = settled(ui, (&p.id, &text));
         ui.horizontal_wrapped(|ui| {
-            let main = p.options.iter().position(|o| o.kind == "allow_once");
-            for (i, o) in p.options.iter().enumerate() {
-                let name = match (o.name.trim(), o.kind.as_str()) {
-                    ("", "allow_once") => "Allow once",
-                    ("", "allow_always") => "Always allow",
-                    ("", "reject_once") => "Reject",
-                    ("", "reject_always") => "Always reject",
-                    ("", _) => &o.id,
-                    (name, _) => name,
-                };
+            if !ready {
+                ui.disable();
+            }
+            let main = buttons
+                .iter()
+                .position(|(_, o)| answer(o, &p.options).0 == 0);
+            for (i, (name, o)) in buttons.iter().enumerate() {
                 if cc_ui::forms::push_button(ui, name, main == Some(i)) {
-                    answer = Some(Some(o.id.clone()));
+                    answer_id = Some(Some(o.id.clone()));
                 }
             }
             if cc_ui::forms::push_button(ui, "Cancel", false) {
-                answer = Some(None);
+                answer_id = Some(None);
             }
         });
     });
-    if let Some(option) = answer {
+    if let Some(option) = answer_id {
+        answered(ui);
         let p = chat.permissions.remove(0);
         if let Some(c) = &mut chat.client
             && let Err(e) = c.answer_permission(&p.id, option.as_deref())
@@ -850,10 +1010,12 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         chat.note(e.to_string());
     }
     let mut event = login(ui, chat);
-    if s.work.is_none() {
+    // One question at a time, so that none moves under the pointer.
+    if s.work.is_none() && s.chat.asking.is_some() {
         ask(ui, s);
+    } else {
+        permission(ui, &mut s.chat);
     }
-    permission(ui, &mut s.chat);
     let chat = &mut s.chat;
     let agents = chat.agents.get_or_insert_with(cc_agent::discover);
     let agents: Vec<cc_ui::chat::Agent> = agents
@@ -880,44 +1042,38 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         () if chat.usage.is_empty() => "Ready",
         () => &chat.usage,
     };
-    let titles: Vec<String> = chat
-        .entries
-        .iter()
-        .map(|e| match e {
-            Entry::Tool(c) => title(c),
-            _ => String::new(),
-        })
-        .collect();
-    let mut items: Vec<Item> = chat
-        .entries
-        .iter()
-        .zip(&titles)
-        .map(|(e, title)| match e {
-            Entry::User(t) => Item::User(t),
-            Entry::Agent(t) => Item::Agent(t),
-            Entry::Thought(t) => Item::Thought(t),
-            Entry::Plan(p) => Item::Plan(p),
-            Entry::Notice(t) => Item::Notice(t),
-            Entry::Tool(c) => Item::Tool {
-                title,
-                status: &c.status,
-                detail: &c.detail,
-            },
-        })
-        .collect();
+    let mut actions = Vec::new();
     if chat.failed && !chat.busy && !chat.resend && chat.login.is_none() {
-        items.push(Item::Action("Try again", Event::Retry));
+        actions.push(("Try again", Event::Retry));
     }
     if !chat.busy && chat.undo == Some(s.session.revision()) {
-        items.push(Item::Action("Undo the changes of this answer", Event::Undo));
+        actions.push(("Undo the changes of this answer", Event::Undo));
     }
+    let item = |i: usize| match chat.entries.get(i) {
+        Some(Entry::User(t)) => Item::User(t),
+        Some(Entry::Agent(t)) => Item::Agent(t),
+        Some(Entry::Thought(t)) => Item::Thought(t),
+        Some(Entry::Plan(p)) => Item::Plan(p),
+        Some(Entry::Notice(t)) => Item::Notice(t),
+        Some(Entry::Tool(c)) => Item::Tool {
+            title: title(c).into(),
+            status: &c.status,
+            detail: &c.detail,
+        },
+        None => match actions.get(i - chat.entries.len()) {
+            Some(a) => Item::Action(a.0, a.1),
+            None => Item::Notice(""),
+        },
+    };
     let attached: Vec<&str> = chat.attached.iter().map(Attachment::name).collect();
     let view = cc_ui::chat::View {
         agents: &agents,
         agent: connected.then(|| chat.name()),
         status,
         settings: (!chat.settings.is_empty()).then_some(chat.show_settings),
-        items: &items,
+        first: chat.first,
+        count: chat.entries.len() + actions.len(),
+        item: &item,
         commands: &chat.commands,
         attached: &attached,
         attach: &ATTACH,
@@ -939,6 +1095,9 @@ fn connect(ctx: &egui::Context, s: &mut AppState, i: usize) {
 }
 fn act(ctx: &egui::Context, s: &mut AppState, event: Event) {
     let chat = &mut s.chat;
+    // Done again since.
+    let project = s.session.project();
+    chat.undone.take_if(|was| Arc::ptr_eq(was, project));
     match event {
         Event::Connect(i) => connect(ctx, s, i),
         Event::Look => chat.agents = Some(cc_agent::discover()),
@@ -947,7 +1106,7 @@ fn act(ctx: &egui::Context, s: &mut AppState, event: Event) {
             chat.save();
         }
         Event::New => {
-            chat.entries.clear();
+            chat.clear();
             chat.session = None;
             chat.last = None;
             chat.failed = false;
@@ -975,9 +1134,11 @@ fn act(ctx: &egui::Context, s: &mut AppState, event: Event) {
             }
         }
         Event::Undo => {
+            let was = s.session.project().clone();
             if s.run("edit.undo", json!({})).is_some() {
-                s.chat.undone = true;
-                s.chat.note("The changes of the last answer were undone.");
+                s.chat.undone = Some(was);
+                s.chat
+                    .note("The project is as it was before the last answer.");
                 s.chat.save();
             }
         }
@@ -1019,10 +1180,8 @@ pub fn wants(chat: &mut Chat, title: &str) {
     };
     chat.permissions.push(Permission {
         id: "1".into(),
-        call: Call {
-            title: title.into(),
-            ..Default::default()
-        },
+        text: title.into(),
+        changed: false,
         options: vec![
             option("allow_once", "Allow once"),
             option("allow_always", "Always allow"),

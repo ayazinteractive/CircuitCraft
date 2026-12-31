@@ -5,7 +5,7 @@ use egui::{
     Align, Align2, Color32, Frame, Id, Key, KeyboardShortcut, Label, Layout, Margin, Modifiers,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Item<'a> {
     User(&'a str),
     Agent(&'a str),
@@ -13,7 +13,7 @@ pub enum Item<'a> {
     Thought(&'a str),
     /// The details unfold on a click.
     Tool {
-        title: &'a str,
+        title: std::borrow::Cow<'a, str>,
         status: &'a str,
         detail: &'a str,
     },
@@ -55,7 +55,11 @@ pub struct View<'a> {
     pub status: &'a str,
     /// The agent has settings, and whether they are shown.
     pub settings: Option<bool>,
-    pub items: &'a [Item<'a>],
+    /// The number of the first item. An item keeps its number when older ones are taken away.
+    pub first: usize,
+    pub count: usize,
+    /// Asked only for the items that are drawn, counted from 0.
+    pub item: &'a dyn Fn(usize) -> Item<'a>,
     /// Slash commands and what they do.
     pub commands: &'a [(String, String)],
     /// What goes along with the next message.
@@ -85,13 +89,13 @@ pub fn chat(ui: &mut Ui, v: &View, draft: &mut String) -> Option<Event> {
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for (i, item) in v.items.iter().enumerate() {
-                    let hit = ui.push_id(i, |ui| show_item(ui, &tk, item, v.busy)).inner;
+                rows(ui, v.first, v.count, |ui, i| {
+                    let hit = show_item(ui, &tk, &(v.item)(i), v.busy);
                     event = hit.or(event);
-                }
+                });
                 if v.agent.is_none() {
                     event = agents(ui, &tk, v).or(event);
-                } else if v.items.is_empty() {
+                } else if v.count == 0 {
                     let hint = t("Ask it to draw, check, simulate or route this project.");
                     ui.add(Label::new(body(hint, tk.text_dim)).wrap());
                 }
@@ -105,6 +109,37 @@ pub fn chat(ui: &mut Ui, v: &View, draft: &mut String) -> Option<Event> {
         }
     });
     event
+}
+/// Draws the rows in view and leaves room for the others by the height they had. Rows that were never drawn at this
+/// width are measured a few per frame.
+fn rows(ui: &mut Ui, first: usize, count: usize, mut draw: impl FnMut(&mut Ui, usize)) {
+    // The number of the first row, then the width and the height of each.
+    type Known = (usize, Vec<(f32, f32)>);
+    let key = ui.scope_id().with("heights");
+    let (from, mut known) = ui.data_mut(|d| d.remove_temp::<Known>(key).unwrap_or_default());
+    let gone = first.checked_sub(from).unwrap_or(known.len());
+    known.drain(..gone.min(known.len()));
+    known.resize(count, (0.0, Tokens::ROW));
+    let width = ui.available_width();
+    // A little more than what is seen, so that the keyboard reaches the next row.
+    let seen = ui.clip_rect().expand(100.0);
+    let mut measures = 50;
+    for (i, (at_width, height)) in known.iter_mut().enumerate() {
+        let top = ui.cursor().top();
+        if top > seen.bottom() || top + *height < seen.top() {
+            if *at_width == width || measures == 0 {
+                ui.allocate_exact_size(vec2(width, *height), Sense::hover());
+                continue;
+            }
+            measures -= 1;
+        }
+        let r = ui.push_id(first + i, |ui| draw(ui, i)).response;
+        (*at_width, *height) = (width, r.rect.height());
+    }
+    if measures == 0 {
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(key, (first, known)));
 }
 /// The next frame puts the cursor into the message.
 pub fn focus(ctx: &egui::Context) {
@@ -519,19 +554,52 @@ mod test {
             assert_eq!(job.text, "Plan\n•  put C3 at VCC\n2 * 3 ** 4 `\na - b");
         });
     }
-    fn view<'a>(items: &'a [Item<'a>]) -> View<'a> {
+    fn view<'a>(count: usize, item: &'a dyn Fn(usize) -> Item<'a>) -> View<'a> {
         View {
             agents: &[],
             agent: Some("Claude"),
             status: "Ready",
             settings: None,
-            items,
+            first: 0,
+            count,
+            item,
             commands: &[],
             attached: &[],
             attach: &[],
             busy: false,
             stopping: false,
         }
+    }
+    #[test]
+    fn a_flood_of_rows_draws_only_what_is_seen() {
+        let ctx = Context::default();
+        let drawn = std::cell::Cell::new(0);
+        let item = |i: usize| {
+            drawn.set(drawn.get() + 1);
+            Item::Tool {
+                title: format!("call {i}").into(),
+                status: "completed",
+                detail: "x",
+            }
+        };
+        let (mut draft, mut view) = (String::new(), view(20_000, &item));
+        for _ in 0..3 {
+            drawn.set(0);
+            frame(&ctx, vec![], |ui| {
+                chat(ui, &view, &mut draft);
+            });
+            assert!((1..120).contains(&drawn.get()), "{}", drawn.get());
+        }
+        // Once all are measured only those in view are left, also when old ones went.
+        view.count = 300;
+        for first in [0, 0, 0, 0, 0, 0, 0, 0, 100] {
+            view.first = first;
+            drawn.set(0);
+            frame(&ctx, vec![], |ui| {
+                chat(ui, &view, &mut draft);
+            });
+        }
+        assert!((1..80).contains(&drawn.get()), "{}", drawn.get());
     }
     #[test]
     fn enter_sends_and_shift_enter_breaks_line() {
@@ -542,13 +610,14 @@ mod test {
             Item::User("hi"),
             Item::Agent(&long),
             Item::Tool {
-                title: "erc.run",
+                title: "erc.run".into(),
                 status: "done",
                 detail: "",
             },
             Item::Notice("offline"),
         ];
-        let view = view(&items);
+        let item = |i: usize| items[i].clone();
+        let view = view(items.len(), &item);
         let mut bottom = 0.0;
         let mut show = |ui: &mut Ui| {
             if chat(ui, &view, &mut draft) == Some(Event::Send) {
