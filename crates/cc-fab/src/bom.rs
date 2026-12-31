@@ -42,6 +42,12 @@ fn plain(key: &str) -> String {
     let letters = key.chars().filter(|c| c.is_alphanumeric());
     letters.flat_map(char::to_lowercase).collect()
 }
+/// Do both names mean the same column, as "MPN" and "Part number" do?
+pub fn same_field(a: &str, b: &str) -> bool {
+    let (a, b) = (plain(a), plain(b));
+    let group = |n: &str| COLUMNS.iter().position(|c| c.1.contains(&n));
+    a == b || group(&a).is_some_and(|g| group(&b) == Some(g))
+}
 /// The first of the names that is filled in, on the symbol or else in the library. KiCad writes "~" for nothing.
 fn field<'a>(s: &'a Symbol, part: Option<&'a Part>, names: &[&str]) -> &'a str {
     // The footprint in use counts, not the one a library file suggested.

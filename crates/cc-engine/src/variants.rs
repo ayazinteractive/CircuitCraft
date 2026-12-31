@@ -147,10 +147,12 @@ fn assign(next: &mut Arc<Project>, mut q: Assign) -> Res<Value> {
         return Err(bad("fields", "Give fitted or at least one field"));
     }
     for k in q.fields.keys() {
-        if k.trim().is_empty() || ["dnp", "designator"].contains(&k.to_lowercase().as_str()) {
+        if k.trim().is_empty()
+            || ["dnp", "designator", "footprint"].contains(&k.to_lowercase().as_str())
+        {
             return Err(bad(
                 "fields",
-                format!("\"{k}\" cannot differ in a variant; use fitted for dnp"),
+                format!("\"{k}\" cannot differ in a variant; use fitted to leave a part out"),
             ));
         }
     }
@@ -160,13 +162,22 @@ fn assign(next: &mut Arc<Project>, mut q: Assign) -> Res<Value> {
     }
     for id in &crate::run::whole(next, q.symbols.iter().copied()) {
         let s = &next.sheets[&sheet_of(next, *id)?].symbols[id];
-        absent.insert(*id, s.fields.contains_key("dnp"));
+        // "MPN" changes the field that the design calls "Part number".
+        let part = next.parts.get(&s.part).map(|x| &x.fields);
+        let names: Vec<String> = [Some(&s.fields), part]
+            .into_iter()
+            .flatten()
+            .flat_map(|f| f.keys().cloned())
+            .collect();
+        absent.insert(*id, (s.fields.contains_key("dnp"), names));
     }
     let v = Arc::make_mut(next).variants.get_mut(&q.id);
     let v = v.ok_or_else(|| missing("variant"))?;
-    for (id, absent) in absent {
+    for (id, (absent, names)) in absent {
         let fields = v.fields.entry(id).or_default();
         for (k, x) in &q.fields {
+            let own = names.iter().find(|n| cc_fab::same_field(n, k));
+            let k = own.unwrap_or(k);
             match x {
                 Some(x) => fields.insert(k.clone(), x.clone()),
                 None => fields.remove(k),
@@ -373,6 +384,33 @@ mod tests {
         assert!(!bom(&mut s).contains(",no"));
         let list = ok(&mut s, "variant.list", json!({}));
         assert_eq!(list["variants"][0]["changes"][0]["fitted"], true);
+    }
+    #[test]
+    fn a_variant_buys_the_part_number_it_names() {
+        for (base, variant) in [
+            ("Part number", "MPN"),
+            ("MPN", "mpn"),
+            ("Manufacturer", "MFR"),
+        ] {
+            let mut s = Session::new(samples::divider());
+            let r1 = symbol(&s, "R1");
+            ok(
+                &mut s,
+                "schematic.set_fields",
+                json!({"ids": [r1], "fields": {base: "OLD"}}),
+            );
+            let id = ok(&mut s, "variant.set", json!({"name": "A"}))["id"].clone();
+            let q = json!({"id": id, "symbols": [r1], "fields": {variant: "NEW"}});
+            ok(&mut s, "variant.assign", q);
+            ok(&mut s, "variant.activate", json!({"id": id}));
+            let list = bom(&mut s);
+            assert!(
+                list.contains("NEW") && !list.contains("OLD"),
+                "{base} {variant}: {list}"
+            );
+            let q = json!({"id": id, "symbols": [r1], "fields": {"Footprint": "1206"}});
+            assert!(s.execute("variant.assign", &q).is_err());
+        }
     }
     #[test]
     fn wrong_calls_change_nothing() {

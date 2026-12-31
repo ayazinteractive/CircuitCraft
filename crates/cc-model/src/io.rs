@@ -143,13 +143,48 @@ impl Manifest {
         sheets.chain(parts).chain(board).collect()
     }
 }
+/// Held while a project is read or written, so two programs on one folder take turns. The system lets go of it when
+/// the program ends, however that happens.
+fn lock(dir: &Path, alone: bool) -> Result<Option<fs::File>, String> {
+    // The folder itself, so nothing is left behind. Where a folder cannot be opened (Windows) there is no lock.
+    let Ok(f) = fs::File::open(dir) else {
+        return Ok(None);
+    };
+    for _ in 0..200 {
+        let got = if alone {
+            f.try_lock()
+        } else {
+            f.try_lock_shared()
+        };
+        match got {
+            Err(fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // Some network drives have no locks.
+            _ => return Ok(Some(f)),
+        }
+    }
+    Err(fault(
+        dir,
+        "another program is using this project; try again",
+    ))
+}
 /// Saves in two steps: every file is written next to the old one, then `save.commit` makes them the project.
 /// A crash before that leaves the old project, a crash after it the new one; the next save tidies up.
 pub fn save(p: &Project, dir: &Path) -> Result<(), String> {
     check_format(p.format.into())?;
+    fs::create_dir_all(dir).map_err(|e| fault(dir, e))?;
+    let _lock = lock(dir, true)?;
     // Without a manifest the files in the folder are not known to be this project's.
     let ours = dir.join(MANIFEST).exists();
-    finish(dir)?;
+    if let Err(e) = finish(dir) {
+        // The other save cannot be completed if its list of files is broken; this one replaces it.
+        if read::<Manifest>(dir, MANIFEST).is_ok() {
+            return Err(e);
+        }
+        let mark = dir.join(COMMITTED);
+        fs::remove_file(&mark).map_err(|e| fault(&mark, e))?;
+    }
     stage_all(p, dir)?;
     sync(dir);
     commit(dir)?;
@@ -263,6 +298,7 @@ pub fn check_tree(p: &Project) -> Result<(), String> {
     Ok(())
 }
 pub fn load(dir: &Path) -> Result<Project, String> {
+    let _lock = lock(dir, false)?;
     let m: Manifest = read(dir, MANIFEST)?;
     let sheets = m.sheets.into_iter();
     let parts = m.parts.into_iter();
@@ -445,6 +481,25 @@ mod tests {
             assert!(!dir.join(COMMITTED).exists());
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+    #[test]
+    fn programs_on_one_folder_take_turns() {
+        let dir = temp();
+        let p = samples::divider();
+        save(&p, &dir).unwrap();
+        let other = changed(&p);
+        std::thread::scope(|t| {
+            for p in [&p, &other] {
+                t.spawn(|| (0..15).for_each(|_| save(p, &dir).unwrap()));
+            }
+            t.spawn(|| (0..30).for_each(|_| drop(load(&dir).unwrap())));
+        });
+        // A folder that an older version left broken is repaired by the next save.
+        fs::write(dir.join(tmp(MANIFEST)), "{").unwrap();
+        fs::write(dir.join(COMMITTED), "").unwrap();
+        save(&p, &dir).unwrap();
+        assert_eq!(load(&dir).unwrap().sheets, p.sheets);
+        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn saving_removes_only_its_own_stale_files() {

@@ -13,7 +13,7 @@ mod picture;
 mod schematic;
 mod sheet;
 mod tar;
-pub use bom::{Bom, bom, bom_csv, not_fitted, pick_place_csv};
+pub use bom::{Bom, bom, bom_csv, not_fitted, pick_place_csv, same_field};
 use cc_geom::{cross, place};
 use cc_model::*;
 use common::{HEIGHT, centre, designators, outline, pad_layers};
