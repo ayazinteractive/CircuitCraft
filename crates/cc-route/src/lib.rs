@@ -546,7 +546,7 @@ impl Grid {
         let (Some(x0), Some(x1), Some(y0), Some(y1)) =
             (xs().min(), xs().max(), ys().min(), ys().max())
         else {
-            return Err("board has no outline".into());
+            return Err("the board has no outline; draw one or run board.outline first".into());
         };
         if cu.is_empty() {
             return Err("board has no copper layer".into());

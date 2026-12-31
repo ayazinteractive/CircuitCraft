@@ -14,7 +14,15 @@ params! {
     NetRename { sheet: SheetId, wire: WireId, name: String }
 }
 /// "/" separates the sheet from the label in a net name.
+/// Names end up in netlists and on the sheet, one per line.
+pub fn one_line(field: &str, name: &str) -> Res<()> {
+    if name.chars().any(char::is_control) {
+        return Err(bad(field, "A name must be a single line of text"));
+    }
+    Ok(())
+}
 pub fn no_slash(field: &str, name: &str) -> Res<()> {
+    one_line(field, name)?;
     if name.contains('/') {
         return Err(bad(
             field,
@@ -162,6 +170,7 @@ pub fn remove(p: &mut Project, parent: SheetId, child: SheetId) -> bool {
 /// Renames the net a wire belongs to: every label of that net on the sheet changes, or the wire gets one.
 /// An empty name clears only this wire's label.
 pub fn rename_net(next: &mut Arc<Project>, q: NetRename) -> Res<Value> {
+    one_line("name", &q.name)?;
     let sheet = next.sheets.get(&q.sheet).ok_or_else(|| missing("sheet"))?;
     let wire = sheet.wires.get(&q.wire).ok_or_else(|| missing("wire"))?;
     let name = q.name.trim();

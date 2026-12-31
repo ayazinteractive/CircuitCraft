@@ -351,7 +351,7 @@ fn art(p: &Project) -> Result<Art<'_>, String> {
     let mut edges: Vec<Drawing> = b.outline.iter().cloned().flat_map(draw_text).collect();
     edges.extend(drawings.iter().filter(|d| d.layer == EDGE).cloned());
     if edges.is_empty() {
-        return Err("board has no outline".into());
+        return Err("the board has no outline; draw one or run board.outline first".into());
     }
     Ok(Art {
         b,

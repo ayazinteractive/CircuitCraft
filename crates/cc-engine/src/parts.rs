@@ -188,12 +188,17 @@ fn footprints(p: &Project, q: Footprints, access: &Access) -> Res<Value> {
         });
     }
     let mut list = index.footprints_for(id);
-    if let Some(query) = q.query.filter(|q| !q.trim().is_empty()) {
-        let hits = index.search_footprints(&query, usize::MAX);
+    if let Some(query) = q.query.as_ref().filter(|q| !q.trim().is_empty()) {
+        let hits = index.search_footprints(query, usize::MAX);
         let set: HashSet<&str> = hits.iter().copied().collect();
         list.retain(|f| set.contains(f));
         let first: HashSet<&str> = list.iter().copied().collect();
         list.extend(hits.into_iter().filter(|f| !first.contains(f)));
+    }
+    if let Some(query) = &q.query {
+        // "0603" is the size R_0603_1608Metric, not the metric name in R_0201_0603Metric.
+        let size = format!("_{}_", query.trim());
+        list.sort_by_key(|f| !f.contains(&size));
     }
     list.truncate(limit);
     Ok(json!({"footprints": list}))

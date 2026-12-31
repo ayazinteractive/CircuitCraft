@@ -1121,3 +1121,20 @@ fn autorouting_leaves_the_zones_filled() {
     assert!(cc_net::ratsnest(b).is_empty());
     assert_eq!(run(&mut s, "drc.run", json!({}))["findings"], json!([]));
 }
+
+#[test]
+fn names_are_one_line() {
+    let mut s = Session::new(samples::divider());
+    let root = s.project().root;
+    let wire = *s.project().sheets[&root].wires.keys().next().unwrap();
+    let q = json!({"path": [Pt::mm(50.8, 50.8), Pt::mm(63.5, 50.8)], "net_name": "A\nB"});
+    assert_eq!(
+        s.execute("schematic.wire", &q).unwrap_err().code,
+        "invalid_params"
+    );
+    let q = json!({"sheet": root, "wire": wire, "name": "A\nB"});
+    assert_eq!(
+        s.execute("net.rename", &q).unwrap_err().code,
+        "invalid_params"
+    );
+}

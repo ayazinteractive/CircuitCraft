@@ -1011,6 +1011,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         "schematic.wire" => {
             let mut q: WireP = parse(v)?;
             path_ok(&mut q.path)?;
+            sheets::one_line("net_name", q.net_name.as_deref().unwrap_or_default())?;
             let p = Arc::make_mut(next);
             let sheet = sheet_mut(p, q.sheet)?.0;
             let all = pins(p, sheet);
