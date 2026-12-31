@@ -63,7 +63,19 @@ fn check_limits(l: &Limits) -> Res<()> {
             "Length is [min, max]: not negative and in rising order",
         );
     }
+    if l.mask.is_some_and(|v| v.0 < 0) {
+        return no("mask", "Solder mask must not be negative");
+    }
     Ok(())
+}
+fn no_mask(l: &Limits) -> Res<()> {
+    match l.mask {
+        None => Ok(()),
+        Some(_) => Err(bad(
+            "limits.mask",
+            "The solder mask limit holds for the whole board; set it in a rule with the scope All",
+        )),
+    }
 }
 fn check_nets<'a>(field: &str, nets: impl IntoIterator<Item = &'a NetName>) -> Res<()> {
     let mut seen = BTreeSet::new();
@@ -113,6 +125,9 @@ pub fn set_rule(next: &mut Arc<Project>, q: RuleSet) -> Res<Value> {
         }
     }
     check_limits(&q.limits)?;
+    if q.scope != Scope::All {
+        no_mask(&q.limits)?;
+    }
     // The default id is 0, not a new one.
     #[allow(clippy::unwrap_or_default)]
     let id = q.id.unwrap_or_else(RuleId::new);
@@ -138,6 +153,7 @@ pub fn set_class(next: &mut Arc<Project>, q: ClassSet) -> Res<Value> {
     let name = free_name("name", &q.name, others.map(|(_, c)| c.name.as_str()))?;
     check_nets("nets", &q.nets)?;
     check_limits(&q.limits)?;
+    no_mask(&q.limits)?;
     // The default id is 0, not a new one.
     #[allow(clippy::unwrap_or_default)]
     let id = q.id.unwrap_or_else(ClassId::new);

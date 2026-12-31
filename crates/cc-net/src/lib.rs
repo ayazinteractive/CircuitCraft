@@ -230,8 +230,79 @@ fn bus_name(name: &str, at: Option<Pt>, item: Item) -> Option<Finding> {
     ))
 }
 
+/// `Repeat(IN)`: the name inside the channels and the bus outside.
+fn repeated(name: &str, channel: Option<(u16, u16)>) -> Option<(&str, String)> {
+    let own = name.strip_prefix("Repeat(")?.strip_suffix(')')?.trim();
+    let (_, of) = channel?;
+    Some((own, format!("{own}[1..{of}]")))
+}
+/// Findings of a project with channels, about the drawing: what is wrong in every channel is said once.
+fn at_the_drawing(p: &Project, all: Vec<Finding>) -> Vec<Finding> {
+    if !p.has_channels() {
+        return all;
+    }
+    let uses = p.uses();
+    let of: HashMap<SheetId, &Use> = uses.iter().map(|u| (u.id, u)).collect();
+    let mut symbols: HashMap<SymbolId, SymbolId> = HashMap::new();
+    let mut wires: HashMap<WireId, WireId> = HashMap::new();
+    for u in &uses {
+        let Some(s) = p.sheets.get(&u.drawing) else {
+            continue;
+        };
+        symbols.extend(s.symbols.keys().map(|k| (u.symbol(*k), *k)));
+        wires.extend(s.wires.keys().map(|k| (u.wire(*k), *k)));
+    }
+    let drawing = |id: SheetId| of.get(&id).map_or(id, |u| u.drawing);
+    let mut out: Vec<(Finding, usize)> = Vec::new();
+    for mut f in all {
+        let mut places = Vec::new();
+        for i in &mut f.subjects {
+            match i {
+                Item::Symbol(s, id) => {
+                    *id = symbols.get(id).copied().unwrap_or(*id);
+                    *s = drawing(*s);
+                }
+                Item::Wire(s, id) => {
+                    *id = wires.get(id).copied().unwrap_or(*id);
+                    *s = drawing(*s);
+                }
+                Item::Sheet(up, child) => {
+                    let parent = drawing(*up);
+                    let place = of.get(child).and_then(|u| u.parent);
+                    let boxes = p.sheets.get(&parent).map(|s| &s.children);
+                    let own = place.and_then(|x| boxes?.get(x.1));
+                    *child = own.map_or(*child, |c| c.sheet);
+                    *up = parent;
+                }
+                _ => continue,
+            }
+            places.push(i.clone());
+        }
+        let same = |x: &&mut (Finding, usize)| {
+            let there = x.0.subjects.iter().filter(|i| !matches!(i, Item::Net(_)));
+            x.0.code == f.code && x.0.at == f.at && !places.is_empty() && there.eq(&places)
+        };
+        match out.iter_mut().find(same) {
+            Some(x) => x.1 += 1,
+            None => out.push((f, 1)),
+        }
+    }
+    let more = |(mut f, n): (Finding, usize)| {
+        if n > 1 {
+            f.message = format!("{} (and in {} more channels)", f.message, n - 1);
+        }
+        f
+    };
+    out.into_iter().map(more).collect()
+}
 /// Every net with its pins and wires, and what is wrong with the connections. The rule for buses is in `bus.rs`.
+/// In a project with channels the nets are those of `Project::expanded`, with the ids it gives; the findings are about
+/// the drawing.
 pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
+    let (nets, findings) = flat_nets(&p.expanded());
+    (nets, at_the_drawing(p, findings))
+}
+fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
     let mut findings = Vec::new();
     let tree = tree(p, &mut findings);
     let mut members = Vec::new();
@@ -242,6 +313,8 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
     let mut joins: Vec<(usize, usize)> = Vec::new();
     let mut shared: HashMap<(PartId, &str, String), usize> = HashMap::new();
     let mut buses: BTreeMap<usize, Bus> = BTreeMap::new();
+    // (bus port, its member for this channel, parent, child, name inside, position)
+    let mut fanned: Vec<(usize, usize, SheetId, SheetId, &str, Pt)> = Vec::new();
     // (sheet, bus, what touches it, where)
     let mut on_bus: Vec<(SheetId, usize, usize, Pt)> = Vec::new();
     for (&sid, sheet) in &p.sheets {
@@ -320,10 +393,35 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
                 findings.extend(bus_name(name, at, Item::Wire(sid, id)));
             }
         }
+        // The bus that the channels of a repeated box share at a port: (its place, the first of its members).
+        let mut fans: HashMap<(Pt, String), (usize, usize)> = HashMap::new();
         for (i, c) in sheet.children.iter().enumerate() {
             if tree.refs.contains(&(sid, i)) {
                 for (name, at) in &c.ports {
-                    let (m, name) = (members.len(), name.trim());
+                    let name = name.trim();
+                    if let Some((own, bus)) = repeated(name, c.channel)
+                        && bus_members(own).is_none()
+                    {
+                        let item = Item::Sheet(sid, c.sheet);
+                        let (n, of) = c.channel.unwrap_or_default();
+                        let (m, first) = *fans.entry((*at, bus)).or_insert_with(|| {
+                            let m = members.len();
+                            members.extend((0..=of).map(|_| Member::Port));
+                            thick.points.push((*at, m));
+                            let of = (1..=of).map(|k| (format!("{own}{k}"), m + usize::from(k)));
+                            let bus = Bus {
+                                name,
+                                members: of.collect(),
+                                port: true,
+                                item,
+                            };
+                            buses.insert(m, bus);
+                            (m, m + 1)
+                        });
+                        fanned.push((m, first + usize::from(n) - 1, sid, c.sheet, own, *at));
+                        continue;
+                    }
+                    let m = members.len();
                     ports.push((m, sid, c.sheet, name, *at));
                     members.push(Member::Port);
                     let item = Item::Sheet(sid, c.sheet);
@@ -412,7 +510,11 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
         }
     }
     let title = |id: &SheetId| p.sheets.get(id).map_or("", |s| s.name.trim());
-    for (m, parent, child, name, at) in ports {
+    // As a pair: where it is on the outside, and what joins the label inside.
+    let ports = ports
+        .into_iter()
+        .map(|(m, a, b, n, at)| (m, m, a, b, n, at));
+    for (outside, m, parent, child, name, at) in ports.chain(fanned) {
         let mut report = |code, severity, why: &str| {
             let message = format!("Port \"{name}\" of sheet \"{}\" {why}", title(&child));
             let subject = vec![Item::Sheet(parent, child)];
@@ -438,7 +540,7 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
             .sheets
             .get(&parent)
             .is_some_and(|s| s.no_connects.contains(&at));
-        if !touched.contains(&m) && !marked {
+        if !touched.contains(&outside) && !marked {
             report("unconnected-port", Severity::Warning, "is not connected");
         }
     }

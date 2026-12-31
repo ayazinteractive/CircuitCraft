@@ -338,7 +338,7 @@ fn ends(s: &Seg) -> (Pt, Pt) {
     (*a, *b)
 }
 /// Puts the pieces of the board edge in order: the outer edge first, then the cutouts, all counterclockwise as seen.
-fn rings(edges: &[Drawing]) -> Result<Vec<Vec<Seg>>, String> {
+pub(crate) fn rings(edges: &[Drawing]) -> Result<Vec<Vec<Seg>>, String> {
     /// Two ends this close are one corner.
     const NEAR: f64 = 10_000.0;
     let mut out: Vec<Vec<Seg>> = Vec::new();

@@ -121,6 +121,9 @@ fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
             ui.data_mut(|d| d.insert_temp(id, made));
             // The canvas needs the text on every keystroke, for the picture at the pointer.
             forms::live_field(ui, label, &mut s.schematic.name, take);
+            if tool == "sheet" {
+                again(ui, s);
+            }
         });
     }
     dock::empty(ui, how, None);
@@ -129,6 +132,23 @@ fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
             set_tool(s, "select");
         }
     });
+}
+/// A new sheet is empty, or one that is there used once more.
+fn again(ui: &mut Ui, s: &mut AppState) {
+    let p = s.session.project().clone();
+    let own = p.sheets.iter();
+    let own = own.filter(|(id, x)| **id != p.root && x.same_as.is_none());
+    let own: Vec<(SheetId, &str)> = own.map(|(id, x)| (*id, x.name.as_str())).collect();
+    if own.is_empty() {
+        return;
+    }
+    let mut names = vec!["Nothing yet"];
+    names.extend(own.iter().map(|x| x.1));
+    let old = own.iter().position(|x| Some(x.0) == s.schematic.same_as);
+    let mut now = old.map_or(0, |i| i + 1);
+    if forms::choice_row(ui, "Shows", &names, &mut now) {
+        s.schematic.same_as = now.checked_sub(1).and_then(|i| own.get(i)).map(|x| x.0);
+    }
 }
 fn annotate(ui: &mut Ui, s: &mut AppState, c: &mut Props) {
     dock::title(ui, "Annotate", None);
@@ -230,6 +250,15 @@ fn replace(ui: &mut Ui, s: &mut AppState, c: &mut Props) {
 fn selection(ui: &mut Ui, s: &mut AppState, c: &mut Props, d: &Derived, mil: bool) {
     let p = &d.project;
     let items = movable(&s.schematic.selected);
+    let own = d.uses.iter().filter(|u| u.drawing == s.schematic.sheet);
+    let own = own.count();
+    if own > 1 && !items.is_empty() {
+        let name = p.sheets.get(&s.schematic.sheet).map_or("", |x| &x.name);
+        let text = format!(
+            "{name} is used {own} times. What you change here changes in every channel; use a variant in the parts table for one that differs."
+        );
+        dock::note(ui, Tone::Plain, &text);
+    }
     let of = |i: &Item| match i {
         Item::Symbol(sheet, id) => Some((*id, p.sheets.get(sheet)?.symbols.get(id)?)),
         _ => None,
@@ -239,8 +268,8 @@ fn selection(ui: &mut Ui, s: &mut AppState, c: &mut Props, d: &Derived, mil: boo
         return wire(ui, s, d, net, &items);
     }
     match &items[..] {
-        [] => document(ui, s, p),
-        [Item::Sheet(sheet, id)] => child(ui, s, p, *sheet, *id),
+        [] => document(ui, s, d),
+        [Item::Sheet(sheet, id)] => child(ui, s, d, *sheet, *id),
         [Item::Shape(sheet, id)] => shape(ui, s, p, *sheet, *id),
         _ => {
             if parts.len() != items.len() {
@@ -728,7 +757,7 @@ fn wire(ui: &mut Ui, s: &mut AppState, d: &Derived, net: &cc_net::Net, items: &[
             dock::empty(ui, "No pin is connected to this net yet.", None);
         }
         for (sh, r) in net.pins.iter().take(PINS) {
-            let on = d.project.sheets.get(sh);
+            let on = d.flat.sheets.get(sh);
             let Some(y) = on.and_then(|x| x.symbols.get(&r.symbol)) else {
                 continue;
             };
@@ -742,7 +771,7 @@ fn wire(ui: &mut Ui, s: &mut AppState, d: &Derived, net: &cc_net::Net, items: &[
                 ..Default::default()
             };
             if tree::entry(ui, &entry).clicked() {
-                go = Some((*sh, r.symbol));
+                go = Some(r.symbol);
             }
         }
         let more = net.pins.len().saturating_sub(PINS);
@@ -750,11 +779,13 @@ fn wire(ui: &mut Ui, s: &mut AppState, d: &Derived, net: &cc_net::Net, items: &[
             dock::empty(ui, &format!("and {more} more"), None);
         }
     });
-    if let Some((sheet, id)) = go {
-        select_symbol(s, &d.project, sheet, id);
+    if let Some((u, id)) = go.and_then(|id| d.project.drawn(id)) {
+        select_symbol(s, &d.project, u.drawing, id);
+        s.schematic.channel = Some(u.id);
     }
 }
-fn child(ui: &mut Ui, s: &mut AppState, p: &Project, on: SheetId, id: SheetId) {
+fn child(ui: &mut Ui, s: &mut AppState, d: &Derived, on: SheetId, id: SheetId) {
+    let p = &d.project;
     let parent = p.sheets.get(&on);
     let found = parent.and_then(|x| x.children.iter().find(|c| c.sheet == id));
     let (Some(c), Some(sheet)) = (found, p.sheets.get(&id)) else {
@@ -769,11 +800,38 @@ fn child(ui: &mut Ui, s: &mut AppState, p: &Project, on: SheetId, id: SheetId) {
                 json!({"sheet": id, "name": name.trim()}),
             );
         }
-        forms::info_row(ui, "Components", &count(p, sheet));
+        let drawing = p.sheets.get(&p.drawing(id)).unwrap_or(sheet);
+        if sheet.same_as.is_some() {
+            forms::info_row(ui, "Shows", &drawing.name);
+        }
+        let mut channels = Some(f64::from(c.repeat.max(1)));
+        if forms::number_row(ui, "Channels", &mut channels, "")
+            && let Some(n) = channels
+        {
+            let n = n.round().clamp(1.0, f64::from(MAX_REPEAT)) as u16;
+            s.run("schematic.sheet_set", json!({"sheet": id, "channels": n}));
+        }
+        forms::info_row(ui, "Components", &count(p, drawing));
         if forms::push_button(ui, "Open sheet", false) {
             go_to(s, id);
         }
+        if forms::push_button(ui, "Use this sheet again", false) {
+            let base = drawing.name.clone();
+            super::action(s, "tool.sheet");
+            s.schematic.same_as = Some(p.drawing(id));
+            s.schematic.name = ('B'..='Z')
+                .map(|n| format!("{base} {n}"))
+                .find(|n| p.sheets.values().all(|x| x.name != *n))
+                .unwrap_or_default();
+        }
     });
+    if c.repeat > 0 {
+        let text = "Name a port Repeat(IN) to give every channel its own net on a bus such as IN[1..4]. Any other port joins all channels.";
+        dock::note(ui, Tone::Plain, text);
+    }
+    if d.uses.iter().filter(|u| u.drawing == p.drawing(id)).count() > 1 {
+        layout(ui, s, d, p.drawing(id));
+    }
     dock::section(ui, &format!("Ports ({})", c.ports.len()), |ui| {
         if c.ports.is_empty()
             && dock::empty(
@@ -797,6 +855,25 @@ fn child(ui: &mut Ui, s: &mut AppState, p: &Project, on: SheetId, id: SheetId) {
                 });
             });
         }
+    });
+}
+/// One finished channel is the pattern for the others.
+fn layout(ui: &mut Ui, s: &mut AppState, d: &Derived, drawing: SheetId) {
+    let own: Vec<&Use> = d.uses.iter().filter(|u| u.drawing == drawing).collect();
+    let names: Vec<&str> = own.iter().map(|u| u.name.as_str()).collect();
+    dock::section(ui, "Board layout", |ui| {
+        let chosen = own.iter().position(|u| Some(u.id) == s.schematic.channel);
+        let mut now = chosen.unwrap_or(0);
+        dock::rows(ui, |ui| {
+            if forms::choice_row(ui, "Finished", &names, &mut now) {
+                s.schematic.channel = own.get(now).map(|u| u.id);
+            }
+            if forms::push_button(ui, "Copy layout to other channels", false)
+                && let Some(from) = own.get(now)
+            {
+                super::copy_layout(s, &from.name);
+            }
+        });
     });
 }
 fn shape(ui: &mut Ui, s: &mut AppState, p: &Project, sheet: SheetId, id: ShapeId) {
@@ -850,7 +927,8 @@ fn count(p: &Project, sheet: &Sheet) -> String {
     own.len().to_string()
 }
 /// Nothing is selected: the sheet and the title block.
-fn document(ui: &mut Ui, s: &mut AppState, p: &Project) {
+fn document(ui: &mut Ui, s: &mut AppState, d: &Derived) {
+    let p = &d.project;
     let id = s.schematic.sheet;
     let Some(sheet) = p.sheets.get(&id) else {
         return;
@@ -877,6 +955,18 @@ fn document(ui: &mut Ui, s: &mut AppState, p: &Project) {
             (s.schematic.fitted, s.schematic.page) = (false, true);
         }
         forms::info_row(ui, "Components", &count(p, sheet));
+        let own: Vec<&Use> = d.uses.iter().filter(|u| u.drawing == id).collect();
+        if own.len() > 1 {
+            let names: Vec<&str> = own.iter().map(|u| u.name.as_str()).collect();
+            let chosen = own.iter().position(|u| Some(u.id) == s.schematic.channel);
+            let mut now = chosen.unwrap_or(0);
+            if forms::choice_row(ui, "Channel", &names, &mut now) {
+                s.schematic.channel = own.get(now).map(|u| u.id);
+            }
+            let text =
+                "This drawing is used by every channel in the list; an edit changes all of them.";
+            dock::note(ui, Tone::Plain, text);
+        }
     });
     dock::section(ui, "Title block", |ui| {
         let own = INFO.map(|x| (x.0.to_string(), x.1.to_string()));

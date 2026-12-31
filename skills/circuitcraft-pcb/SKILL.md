@@ -26,7 +26,7 @@ look {"what": "board"}
 ```
 
 Several items at once: `edit.move`, `edit.align`, `edit.copy` and `edit.paste` take footprints, tracks, vias, zones and board
-shapes. Tracks move only when they are in the selection. A locked item refuses to move until `edit.lock` unlocks it.
+shapes. The tracks on the pads of a moved part follow. A locked item refuses to move until `edit.lock` unlocks it.
 
 ```
 call_command {"id": "edit.align", "params": {"items": [{"Footprint": "00000000000000000000000000000001"}, {"Footprint": "00000000000000000000000000000003"}], "how": "center_y"}}
@@ -45,6 +45,15 @@ on an inner layer and the supply on the other.
 call_command {"id": "board.stackup", "params": {"layers": [{"id": 0, "name": "F.Cu", "kind": "Copper", "thickness": 35000}, {"id": 100, "name": "Prepreg 1", "kind": "Dielectric", "thickness": 200000, "epsilon_r": 4.5}, {"id": 1, "name": "In1.Cu", "kind": "Copper", "thickness": 35000}, {"id": 101, "name": "Core", "kind": "Dielectric", "thickness": 1100000, "epsilon_r": 4.5}, {"id": 2, "name": "In2.Cu", "kind": "Copper", "thickness": 35000}, {"id": 102, "name": "Prepreg 2", "kind": "Dielectric", "thickness": 200000, "epsilon_r": 4.5}, {"id": 31, "name": "B.Cu", "kind": "Copper", "thickness": 35000}]}}
 call_command {"id": "pour.create", "params": {"net": "GND", "layer": 1}}
 ```
+
+## Several at once
+
+`board.array` sets parts, vias or holes in a grid or a circle, `board.swap` exchanges two parts, `board.copy_layout` gives the
+layout of one channel to the others, `board.dimension` draws a dimension that follows what it measures. `route.set` changes net,
+width, layer or drill of tracks and vias in place, `route.connected` lists the copper that touches one piece. `pour.thermal`
+puts vias under the exposed pad of a part. A reply with `stale_zones` asks for `pour.fill` before `check`.
+
+`panel.auto` picks a panel for a largest size, `panel.check` judges it, and `export.all` then writes it into `panel/`.
 
 ## Rules before copper
 

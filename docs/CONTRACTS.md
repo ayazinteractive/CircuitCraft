@@ -82,8 +82,11 @@ pub struct Sheet {
     pub no_connects: Vec<Pt>,
     pub children: Vec<SheetRef>,
     pub shapes: BTreeMap<ShapeId, Drawing>,
+    /// Another use of that sheet's drawing; then this one is empty.
+    pub same_as: Option<SheetId>,
 }
-pub struct SheetRef { pub sheet: SheetId, pub at: Pt, pub size: Pt, pub ports: Vec<(String, Pt)> }
+/// `repeat`: the box stands for that many channels.
+pub struct SheetRef { pub sheet: SheetId, pub at: Pt, pub size: Pt, pub ports: Vec<(String, Pt)>, pub repeat: u16 }
 pub struct Symbol {
     pub part: PartId,
     pub designator: String,
@@ -178,6 +181,7 @@ pub enum Analysis {
     Transient { step: f64, stop: f64, start: f64 },
     Ac { points_per_decade: u32, from_hz: f64, to_hz: f64 },
     DcSweep { source: String, from: f64, to: f64, step: f64 },
+    // Also Noise, TransferFunction and Fft; see `cc-model`.
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

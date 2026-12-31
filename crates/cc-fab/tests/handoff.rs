@@ -115,6 +115,7 @@ fn four() -> Project {
                 net("4", &format!("{LONG} 2")),
             ]
             .into(),
+            not_fitted: false,
         };
         b.footprints.insert(FootprintId(1000 + i), f);
     }

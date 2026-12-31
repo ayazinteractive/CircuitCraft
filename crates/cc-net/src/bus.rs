@@ -11,6 +11,7 @@
 //! - A bus port joins its members to the labels of the same names inside its sheet. Outside, where it touches a bus
 //!   wire or another bus port, members join by name if one side has all names of the other, else in order if both have
 //!   as many (`A[0..3]` on `D[4..7]` joins A0 to D4), else `bus-width`.
+//! - `Repeat(IN)` on a box of 4 channels is the bus port `IN[1..4]`, whose member n is the label IN of channel n.
 //! - A name that looks like a bus but cannot be read (`D[0..x]`, more than 256 members) is a plain name and `bus-name`.
 //! - A bus shows up in `extract` as a net of its own, with its wires and without pins.
 use cc_model::*;

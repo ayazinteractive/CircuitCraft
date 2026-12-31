@@ -1,10 +1,16 @@
 //! Project data model. The types match docs/CONTRACTS.md.
 mod arc;
+mod channels;
 pub use arc::{Circle, arc_of, flatten};
+pub use channels::{MAX_REPEAT, Use};
 pub mod io;
+mod measure;
+pub use measure::{Measure, Measurement};
+mod panel;
 pub mod samples;
 mod unit;
 pub use cc_geom::{Angle, Nm, Poly, Pt, Seg};
+pub use panel::{Panel, Rails, Separation, Tabs};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,11 +70,17 @@ pub struct Project {
     /// The variant that outputs and simulation use; `None` is the base design.
     #[serde(default)]
     pub active_variant: Option<VariantId>,
+    /// How copies of the board lie on one panel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<Panel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurements: Vec<Measurement>,
 }
 /// What one assembly of the same board does differently from the base design.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Variant {
     pub name: String,
+    /// Symbols here and in `fields` have the ids of `Project::expanded`: channels can differ in a variant.
     #[serde(default)]
     pub not_fitted: BTreeSet<SymbolId>,
     /// Fields that differ, per symbol; an empty value removes the field.
@@ -76,12 +88,14 @@ pub struct Variant {
     pub fields: BTreeMap<SymbolId, BTreeMap<String, String>>,
 }
 impl Project {
-    /// The design with the active variant applied: its fields, and `dnp` = "yes" on what it does not fit.
+    /// The design with its channels written out and the active variant applied: its fields, and `dnp` = "yes" on what
+    /// it does not fit.
     pub fn resolved(&self) -> Cow<'_, Project> {
+        let p = self.expanded();
         let Some(v) = self.active_variant.and_then(|id| self.variants.get(&id)) else {
-            return Cow::Borrowed(self);
+            return p;
         };
-        let mut p = self.clone();
+        let mut p = p.into_owned();
         for (id, s) in p.sheets.values_mut().flat_map(|s| &mut s.symbols) {
             for (k, x) in v.fields.get(id).into_iter().flatten() {
                 if x.is_empty() {
@@ -111,13 +125,27 @@ pub struct Sheet {
     /// Paper size of the drawing frame, such as "A4"; empty for no frame.
     #[serde(default)]
     pub paper: String,
+    /// Another use of that sheet: this one is empty and shows what is drawn there. See `channels.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_as: Option<SheetId>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheetRef {
     pub sheet: SheetId,
     pub at: Pt,
     pub size: Pt,
+    /// In a repeated box `Repeat(IN)` is IN of every channel, each on its own member of the bus `IN[1..n]`; any other
+    /// port joins all channels.
     pub ports: Vec<(String, Pt)>,
+    /// How many channels the box stands for; 0 is a single sheet.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repeat: u16,
+    /// Only in `Project::expanded`: which channel of how many.
+    #[serde(skip)]
+    pub channel: Option<(u16, u16)>,
+}
+fn is_zero(n: &u16) -> bool {
+    *n == 0
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Symbol {
@@ -268,6 +296,40 @@ pub struct Board {
     pub vias: BTreeMap<ViaId, Via>,
     pub zones: BTreeMap<ZoneId, Zone>,
     pub drawings: BTreeMap<ShapeId, Drawing>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dimensions: Vec<Dimension>,
+}
+/// Its lines and its figure are ordinary drawings, so every output has them. The engine draws them again when what
+/// is measured moves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dimension {
+    pub kind: DimensionKind,
+    pub from: Anchor,
+    /// The other end; a radius and a hole have none.
+    pub to: Option<Anchor>,
+    /// From `from` to a point on the dimension line, or to the figure of a radius or hole.
+    pub line: Pt,
+    pub drawings: Vec<ShapeId>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DimensionKind {
+    Aligned,
+    Horizontal,
+    Vertical,
+    Radius,
+    Hole,
+}
+/// What an end of a dimension sticks to.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Anchor {
+    Fixed(Pt),
+    /// A place on a part, in the part's own coordinates.
+    Part(FootprintId, Pt),
+    Via(ViaId),
+    /// The start of a segment of the board outline, or that segment itself for a radius.
+    Edge(usize),
+    Shape(ShapeId),
 }
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum LayerKind {
@@ -300,6 +362,9 @@ pub struct Placed {
     pub back: bool,
     pub locked: bool,
     pub nets: BTreeMap<String, NetName>,
+    /// Stays empty in assembly. For a part without a symbol; with one, the symbol's field `dnp` decides.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_fitted: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
@@ -372,6 +437,9 @@ pub struct Limits {
     pub annular: Option<Nm>,
     pub pair_gap: Option<Nm>,
     pub length: Option<(Nm, Nm)>,
+    /// Least solder mask that stays between two openings. Only a rule for the whole board counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Nm>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Scope {
@@ -404,6 +472,26 @@ pub enum Analysis {
         from: f64,
         to: f64,
         step: f64,
+    },
+    /// Noise at the net `output`, and as if it came from `source`.
+    Noise {
+        output: String,
+        source: String,
+        points_per_decade: u32,
+        from_hz: f64,
+        to_hz: f64,
+    },
+    /// DC gain from `source` to the net `output`, and the resistances seen at both.
+    TransferFunction {
+        output: String,
+        source: String,
+    },
+    /// Spectrum of a transient. `window`: none, hanning, hamming, blackman or flattop.
+    Fft {
+        step: f64,
+        stop: f64,
+        start: f64,
+        window: String,
     },
 }
 

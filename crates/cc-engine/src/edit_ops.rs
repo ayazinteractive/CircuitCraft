@@ -502,7 +502,9 @@ fn annotate(next: &mut Arc<Project>, q: Annotate) -> Res<Value> {
     }
     // A sweep names its source by designator.
     for a in p.analyses.values_mut() {
-        if let Analysis::DcSweep { source, .. } = a
+        if let Analysis::DcSweep { source, .. }
+        | Analysis::Noise { source, .. }
+        | Analysis::TransferFunction { source, .. } = a
             && let Some(c) = changes
                 .iter()
                 .find(|c| c.2 && c.0.eq_ignore_ascii_case(source))

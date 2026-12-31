@@ -6,19 +6,25 @@ The goal is the work a small team does every day in Altium Designer, not every f
 |---|---|---|
 | Libraries | Search installed KiCad libraries, place with footprint, change the footprint | Yes |
 | Libraries | Own folders, symbol and footprint editor with a wizard, SPICE model from a file | Yes |
+| Libraries | Footprint wizard after IPC-7351, own libraries with versions and updates, search by pins and package | Yes |
 | Libraries | Real 3D bodies from STEP files | Yes |
 | Libraries | Live stock and prices, `.SchLib`/`.PcbLib`, cloud library | No |
 | Schematic | Hierarchy, net labels, ports, buses, multi-unit parts, ERC with pin types | Yes |
 | Schematic | Multi-select, copy and paste, align, annotate, find and replace, text and shapes, title block | Yes |
 | Schematic | Parts table: filter, fill down, copy to and from a spreadsheet | Yes |
 | Schematic | Design variants with fitted parts and their own values | Yes |
-| Schematic | Harnesses, multi-channel design | No |
+| Schematic | Multi-channel design with reused sheets | Yes |
+| Schematic | Harnesses | No |
 | PCB | Push routing, dragging tracks and vias, differential pairs, length tuning, autorouter | Yes |
 | PCB | Net classes, area rules, background DRC, stackup with impedance | Yes |
 | PCB | Zones, via stitching, teardrops, keepouts, holes, arcs and cut-outs in the outline | Yes |
-| PCB | Rigid-flex, embedded parts, rooms, panels | No |
+| PCB | Dimensions, grid and circle arrays, thermal vias, copying the layout of a channel | Yes |
+| PCB | Panels with V-score, tabs, rails and fiducials | Yes |
+| PCB | 3D view with measuring, height limit and collisions | Yes |
+| PCB | Rigid-flex, embedded parts | No |
 | Simulation | Operating point, transient, AC, DC sweep, cursors and measurements | Yes |
-| Simulation | Monte Carlo, signal and power integrity | No |
+| Simulation | Parameter sweep, Monte Carlo, noise, transfer function, FFT, saved measurements | Yes |
+| Simulation | Signal and power integrity | No |
 | Output | Gerber X2, drill, paste, pick and place, BOM, PDF, IPC-2581, ODB++, IPC-D-356, one output folder | Yes |
 | Output | `.kicad_pcb`, and opening whole KiCad projects | Yes |
 | Output | STEP of the board with its parts | Yes |

@@ -220,6 +220,8 @@ fn child(p: &mut Project, parent: u128, id: u128, ports: &[(&str, (i64, i64))]) 
         .unwrap()
         .children
         .push(SheetRef {
+            repeat: 0,
+            channel: None,
             sheet: SheetId(id),
             at: Pt::default(),
             size: Pt::new(100, 100),
@@ -609,6 +611,8 @@ fn sheet_findings_point_at_the_sheet() {
         },
     );
     let c = SheetRef {
+        repeat: 0,
+        channel: None,
         sheet: child,
         at: Pt::mm(200.0, 0.0),
         size: Pt::mm(20.0, 20.0),
@@ -885,4 +889,109 @@ fn an_unplated_pad_needs_no_connection() {
         ratsnest(&b).len()
     };
     assert_eq!((open(true), open(false)), (1, 0));
+}
+
+/// Root: a box "CH" of `n` channels with IN on a bus and VCC in common; inside, IN - part - VCC and a label MID.
+fn channels(n: u16) -> Project {
+    let mut p = Project {
+        root: SheetId(1),
+        ..Project::default()
+    };
+    let bus = format!("IN[1..{n}]");
+    let main = vec![
+        label(&[(0, 0), (0, 50)], &bus),
+        label(&[(0, 90), (20, 90)], "IN2"),
+        label(&[(200, 0), (200, 50)], "RAIL"),
+    ];
+    add_sheet(&mut p, 1, "Main", main);
+    let inside = vec![
+        label(&[(0, 0), (1, 0)], "IN"),
+        label(&[(0, 5), (1, 5)], "VCC"),
+        label(&[(0, 9), (1, 9)], "MID"),
+    ];
+    add_sheet(&mut p, 2, "CH", inside);
+    child(&mut p, 1, 2, &[("Repeat(IN)", (0, 50)), ("VCC", (200, 50))]);
+    p.sheets.get_mut(&SheetId(1)).unwrap().children[0].repeat = n;
+    p
+}
+#[test]
+fn a_repeated_port_is_a_bus_and_any_other_joins_the_channels() {
+    let p = channels(4);
+    assert!(p.check_channels().is_ok());
+    let (nets, findings) = extract(&p);
+    assert!(findings.is_empty(), "{findings:?}");
+    let wires = |n: &str| nets.iter().find(|x| x.name.0 == n).unwrap().wires.len();
+    assert_eq!(wires("RAIL"), 5, "the wire outside and one in each channel");
+    assert_eq!((wires("IN1"), wires("IN2"), wires("IN4")), (1, 2, 1));
+    for n in 1..=4 {
+        assert_eq!(wires(&format!("CH{n}/MID")), 1);
+    }
+    // The first channel keeps the ids of the drawing, the others have their own, for ever.
+    let uses = p.uses();
+    assert_eq!(uses[1].id, SheetId(2));
+    let ids: std::collections::BTreeSet<_> = uses.iter().map(|u| u.symbol(SymbolId(7))).collect();
+    assert_eq!(ids.len(), 4);
+    assert_eq!(
+        uses[2].symbol(SymbolId(7)).0,
+        40_662_907_112_777_106_397_111_560_077_567_314_224,
+        "written into boards, so it must not change"
+    );
+}
+#[test]
+fn a_fault_in_every_channel_is_said_once_and_about_the_drawing() {
+    let mut p = channels(4);
+    p.sheets
+        .get_mut(&SheetId(2))
+        .unwrap()
+        .wires
+        .retain(|_, w| w.net_name.as_deref() != Some("IN"));
+    let findings = extract(&p).1;
+    let [f] = &findings[..] else {
+        panic!("{findings:?}")
+    };
+    assert_eq!(f.code, "port-without-label");
+    assert!(
+        f.message.ends_with("(and in 3 more channels)"),
+        "{}",
+        f.message
+    );
+    assert_eq!(f.subjects, [Item::Sheet(SheetId(1), SheetId(2))]);
+}
+#[test]
+fn channels_without_an_end_are_refused() {
+    let mut p = channels(4);
+    let again = Sheet {
+        name: "Again".into(),
+        same_as: Some(SheetId(2)),
+        ..Default::default()
+    };
+    p.sheets.insert(SheetId(3), again.clone());
+    child(&mut p, 1, 3, &[]);
+    assert!(p.check_channels().is_ok());
+    assert_eq!(p.uses().len(), 6);
+    let names: Vec<_> = p.uses().into_iter().map(|u| u.suffix).collect();
+    assert_eq!(names, ["", "_CH1", "_CH2", "_CH3", "_CH4", "_Again"]);
+    // Two names that would read alike stay apart.
+    let mut alike = p.clone();
+    alike.sheets.get_mut(&SheetId(3)).unwrap().name = "CH 2".into();
+    let last = alike.uses().pop().unwrap();
+    assert_eq!(
+        (last.name.as_str(), last.suffix.as_str()),
+        ("CH 2_2", "_CH2_2")
+    );
+    let mut inside = p.clone();
+    let c = inside.sheets.get_mut(&SheetId(1)).unwrap().children.pop();
+    inside
+        .sheets
+        .get_mut(&SheetId(2))
+        .unwrap()
+        .children
+        .extend(c);
+    assert!(inside.check_channels().is_err());
+    let mut lost = p.clone();
+    lost.sheets.get_mut(&SheetId(3)).unwrap().same_as = Some(SheetId(9));
+    assert!(lost.check_channels().is_err());
+    let mut drawn = p;
+    drawn.sheets.get_mut(&SheetId(3)).unwrap().paper = "A4".into();
+    assert!(drawn.check_channels().is_err());
 }

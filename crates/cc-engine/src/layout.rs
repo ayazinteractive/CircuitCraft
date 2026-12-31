@@ -1,7 +1,11 @@
 //! Placement: parts that move with their tracks, new parts sorted beside the board, and a first automatic placement.
+mod arrays;
 mod auto;
 mod carry;
+mod copper;
+mod dims;
 mod groups;
+mod thermal;
 use crate::edit_ops::shift;
 use crate::run::{Res, bad, board, board_mut, params, parse};
 use crate::table::schema;
@@ -9,10 +13,14 @@ use crate::{Access, CommandSpec, Effect};
 use cc_drc::{Copper, Drc};
 use cc_geom::{in_ring, place};
 use cc_model::*;
+pub use dims::redraw;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+pub use thermal::exposed_pads;
 
+/// What a reply says when zones have to be poured again.
+pub const STALE: &str = "The copper of the zones is out of date, so connections through them do not count. Run pour.fill when the edits are done, before checking or exporting";
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "board.shift",
@@ -25,7 +33,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             schema!(items),
             r#","by":"#,
             schema!(pt),
-            r#","quarter_turns":{"type":"integer","minimum":0,"maximum":3,"description":"Counterclockwise"},"tracks":{"type":"boolean","default":true}},"required":["items"],"additionalProperties":false}"#
+            r#","quarter_turns":{"type":"integer","minimum":0,"maximum":3,"description":"Counterclockwise"},"angle":{"type":"integer","description":"Further turn in thousandths of a degree, counterclockwise"},"tracks":{"type":"boolean","default":true}},"required":["items"],"additionalProperties":false}"#
         ),
     },
     CommandSpec {
@@ -53,8 +61,101 @@ pub const COMMANDS: &[CommandSpec] = &[
         ),
     },
 ];
+macro_rules! point {
+    () => { r#"{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}"# };
+}
+pub const MORE: &[CommandSpec] = &[
+    CommandSpec {
+        id: "board.array",
+        label: "Array of parts, vias or holes",
+        icon: "grid",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","description":"Give either grid or circle. Without copies the items must be parts: the first one stays and the others take the next places in the given order, row by row or counterclockwise, tracks following. With copies the items stay and every other place gets a copy of them; parts of the schematic cannot be copied. The reply lists clashes and overlaps","properties":{"items":"#,
+            schema!(items),
+            r#","grid":{"type":"object","properties":{"columns":{"type":"integer","minimum":1},"rows":{"type":"integer","minimum":1,"description":"Only with copies"},"step":"#,
+            point!(),
+            r#"},"required":["columns","step"],"additionalProperties":false},"circle":{"type":"object","properties":{"center":"#,
+            point!(),
+            r#","count":{"type":"integer","minimum":2,"description":"Places on the circle, with the first; only with copies"},"angle":{"type":"integer","description":"From the first to the last place in thousandths of a degree, counterclockwise; default: the whole circle, evenly"},"turn":{"type":"boolean","default":true,"description":"Parts turn with the circle"}},"required":["center"],"additionalProperties":false},"copies":{"type":"boolean","default":false}},"required":["items"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "board.swap",
+        label: "Swap two parts",
+        icon: "swap",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","description":"Two parts change places: position, angle and side. Tracks follow their part; tracks: false leaves them. The reply is that of board.shift","properties":{"items":"#,
+            schema!(items),
+            r#","tracks":{"type":"boolean","default":true}},"required":["items"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "board.snap",
+        label: "Align parts to grid",
+        icon: "grid",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","description":"Moves the origin of each part to the nearest grid point; tracks follow","properties":{"items":"#,
+            schema!(items),
+            r#","grid":{"type":"integer","minimum":1,"description":"nm"}},"required":["items","grid"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "board.dimension",
+        label: "Dimension",
+        icon: "distribute_x",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","description":"A dimension with its figure in mm. An end at the center of a pad, hole or via, at the origin of a part or at a corner of the board sticks to it and follows; any other end is a fixed place, and the reply says which. If what it measures goes away, the dimension goes too; so it does when one of its lines is deleted","properties":{"kind":{"enum":["aligned","horizontal","vertical","radius","hole"]},"from":"#,
+            point!(),
+            r#","to":"#,
+            point!(),
+            r#","at":"#,
+            point!(),
+            r#","layer":{"type":"integer","minimum":0,"maximum":65535,"description":"Default: the first user layer, which is added if there is none"},"height":{"type":"integer","minimum":100000,"maximum":50000000,"description":"Of the figure; default 1 mm"}},"required":["kind","from","at"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "route.set",
+        label: "Change tracks and vias",
+        icon: "track",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","description":"Changes tracks and vias in place; what is left out stays. width and layer are for tracks, size, drill, from and to for vias: other layers than the outer two make a blind or buried via, which costs more. The reply lists clashes, and in opened the nets that lost a connection","properties":{"items":"#,
+            schema!(items),
+            r#","net":{"type":"string"},"width":{"type":"integer","minimum":1},"layer":{"type":"integer","minimum":0,"maximum":31},"size":{"type":"integer","minimum":1},"drill":{"type":"integer","minimum":1},"from":{"type":"integer","minimum":0,"maximum":31},"to":{"type":"integer","minimum":0,"maximum":31}},"required":["items"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "route.connected",
+        label: "Find connected copper",
+        icon: "track",
+        shortcut: None,
+        effect: Effect::Read,
+        input: concat!(
+            r#"{"type":"object","description":"The tracks and vias that are joined to the given ones by touching, with them: the whole connection from pad to pad with its branches. Zones do not count","properties":{"items":"#,
+            schema!(items),
+            r#","through_pads":{"type":"boolean","default":false,"description":"Go on beyond the pads"}},"required":["items"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "pour.thermal",
+        label: "Thermal vias",
+        icon: "stitch",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: r#"{"type":"object","description":"Vias in the exposed pad of a QFN, DFN or power part, on the pad's net and from the top to the bottom copper. A second run replaces the unlocked vias of the first. Places too close to other copper or holes are left out. Run pour.fill afterwards","properties":{"id":{"type":"string","description":"Footprint id or designator"},"pad":{"type":"string","description":"Pad number; default: the largest pad without a hole"},"count":{"type":"integer","minimum":1,"description":"Default: as many as fit at this pitch, at most 6 by 6"},"pitch":{"type":"integer","minimum":1,"description":"Default 1.2 mm, or what the via size needs"},"drill":{"type":"integer","minimum":1,"description":"Default: from the rules of the net"},"size":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":false}"#,
+    },
+];
 params! {
-    ShiftP { items: Vec<Item>, by: Option<Pt>, quarter_turns: Option<u8>, tracks: Option<bool> }
+    ShiftP { items: Vec<Item>, by: Option<Pt>, quarter_turns: Option<u8>, angle: Option<Angle>, tracks: Option<bool> }
     ArrangeP { items: Option<Vec<Item>> }
     PlaceP { items: Option<Vec<Item>>, #[serde(default)] seed: u64 }
 }
@@ -73,6 +174,11 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
             out["skipped"] = json!(stay);
             Ok(out)
         }),
+        "board.dimension" => parse(v).and_then(|q| dims::add(next, q)),
+        "board.swap" | "board.snap" | "board.array" => arrays::run(id, v, next),
+        "route.set" => parse(v).and_then(|q| copper::set(next, q)),
+        "route.connected" => parse(v).and_then(|q| copper::connected(next, &q)),
+        "pour.thermal" => parse(v).and_then(|q| thermal::vias(next, q)),
         _ => return None,
     })
 }
@@ -216,10 +322,12 @@ fn shift_parts(next: &mut Arc<Project>, q: ShiftP) -> Res<Value> {
     }
     shift::check_locked(next, &q.items)?;
     let old = next.clone();
-    let turn = i32::from(q.quarter_turns.unwrap_or(0));
-    if turn > 3 {
+    let turns = i32::from(q.quarter_turns.unwrap_or(0));
+    if turns > 3 {
         return Err(bad("quarter_turns", "Use 0 to 3 quarter turns"));
     }
+    let angle = q.angle.unwrap_or_default().0.rem_euclid(360_000);
+    let turn = Angle((turns * 90_000 + angle) % 360_000);
     let b = board_mut(next)?;
     shift::slide_board(b, &on, q.by.unwrap_or_default())?;
     let at: Vec<Pt> = (on.footprints.iter())
@@ -231,9 +339,9 @@ fn shift_parts(next: &mut Arc<Project>, q: ShiftP) -> Res<Value> {
     };
     let c = Pt::new(mid(|p| p.x.0), mid(|p| p.y.0));
     for id in &on.footprints {
-        if let Some(f) = b.footprints.get_mut(id).filter(|_| turn > 0) {
-            f.at = place(f.at - c, c, Angle(turn * 90_000), false);
-            f.rot = Angle((f.rot.0.rem_euclid(360_000) + turn * 90_000) % 360_000);
+        if let Some(f) = b.footprints.get_mut(id).filter(|_| turn.0 > 0) {
+            f.at = place(f.at - c, c, turn, false);
+            f.rot = Angle((f.rot.0.rem_euclid(360_000) + turn.0) % 360_000);
         }
     }
     let left = if q.tracks.unwrap_or(true) {
@@ -243,7 +351,16 @@ fn shift_parts(next: &mut Arc<Project>, q: ShiftP) -> Res<Value> {
     } else {
         BTreeSet::new()
     };
-    let (b, was) = (board(next)?, board(&old)?);
+    report(&old, next, &on.footprints, left)
+}
+/// What moving parts did to the board: the same words after every command that moves some.
+pub(crate) fn report(
+    old: &Project,
+    next: &Project,
+    parts: &BTreeSet<FootprintId>,
+    left: BTreeSet<String>,
+) -> Res<Value> {
+    let (b, was) = (board(next)?, board(old)?);
     let drc = Drc::new(next);
     let mut clashes: Vec<Finding> = Vec::new();
     for t in (b.tracks.iter()).filter(|(id, t)| was.tracks.get(id) != Some(*t)) {
@@ -252,7 +369,7 @@ fn shift_parts(next: &mut Arc<Project>, q: ShiftP) -> Res<Value> {
     for v in (b.vias.iter()).filter(|(id, v)| was.vias.get(id) != Some(*v)) {
         clashes.extend(drc.clearance(Copper::Via(v.1)));
     }
-    for id in &on.footprints {
+    for id in parts {
         let pads = b.footprints.get(id).map(|f| &f.footprint.pads);
         let names: BTreeSet<&str> = pads
             .into_iter()
@@ -278,9 +395,8 @@ fn shift_parts(next: &mut Arc<Project>, q: ShiftP) -> Res<Value> {
     clashes.retain(|f| !far(f) || f.at.is_some_and(|q| near_board(b, q)));
     clashes.dedup();
     clashes.truncate(50);
-    let mut out =
-        json!({"left_behind": left, "clashes": clashes, "overlaps": overlaps(b, &on.footprints)});
-    let open = opened(&old, next);
+    let mut out = json!({"left_behind": left, "clashes": clashes, "overlaps": overlaps(b, parts)});
+    let open = opened(old, next);
     if !open.is_empty() {
         out["opened"] = json!(open);
     }
@@ -411,7 +527,7 @@ fn corners(f: &Placed) -> [Pt; 4] {
     let v = [lo, Pt { x: hi.x, y: lo.y }, hi, Pt { x: lo.x, y: hi.y }];
     v.map(|q| place(q, f.at, f.rot, f.back))
 }
-fn world(f: &Placed) -> Rect {
+pub(crate) fn world(f: &Placed) -> Rect {
     bounds(corners(f)).unwrap_or((f.at, f.at))
 }
 fn middle(f: &Placed) -> Pt {
@@ -493,5 +609,7 @@ fn inside(edges: &[(Pt, Pt)], q: Pt) -> bool {
     });
     hits.count() % 2 == 1
 }
+#[cfg(test)]
+mod exact_tests;
 #[cfg(test)]
 mod tests;

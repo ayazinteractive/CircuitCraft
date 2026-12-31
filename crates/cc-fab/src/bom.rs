@@ -84,8 +84,14 @@ fn csv(s: &str) -> String {
 }
 /// Puts R2 before R10.
 fn natural(d: &str) -> (String, u64, String) {
-    let head = d.trim_end_matches(|c: char| c.is_ascii_digit());
-    (head.into(), d[head.len()..].parse().unwrap_or(0), d.into())
+    // The channel of R1_CH2 says nothing about the kind of part.
+    let own = d.split_once('_').map_or(d, |x| x.0);
+    let head = own.trim_end_matches(|c: char| c.is_ascii_digit());
+    (
+        head.into(),
+        own[head.len()..].parse().unwrap_or(0),
+        d.into(),
+    )
 }
 
 pub struct Bom {

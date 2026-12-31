@@ -21,6 +21,7 @@ pub fn is_connector(f: &Placed) -> bool {
 }
 /// Every part of the board, in the order of the schematic.
 pub fn groups(p: &Project) -> Vec<Group> {
+    let p = &*p.expanded();
     let Some(b) = &p.board else { return Vec::new() };
     let mut rank: HashMap<SheetId, usize> = HashMap::new();
     let mut todo: Vec<SheetId> = p.sheets.keys().rev().copied().chain([p.root]).collect();

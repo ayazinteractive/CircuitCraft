@@ -64,6 +64,21 @@ fn power(ui: &mut Ui, s: &mut AppState) {
         }
     }
 }
+/// The channels of the sheet on view.
+fn channels(ui: &mut Ui, s: &mut AppState) {
+    let uses = s.session.project().uses();
+    let sheet = s.schematic.sheet;
+    let now = super::channel(&uses, sheet, s.schematic.channel).map(|u| u.id);
+    egui::ScrollArea::vertical()
+        .max_height(360.0)
+        .show(ui, |ui| {
+            for u in uses.iter().filter(|u| u.drawing == sheet) {
+                if ui.selectable_label(now == Some(u.id), &u.name).clicked() {
+                    s.schematic.channel = Some(u.id);
+                }
+            }
+        });
+}
 /// A toolbar button asked for a menu: it opens where the pointer is.
 pub(super) fn quick(ui: &Ui, s: &mut AppState) {
     let menu = s.schematic.menu.clone();
@@ -92,6 +107,7 @@ pub(super) fn quick(ui: &Ui, s: &mut AppState) {
             ui.set_min_width(200.0);
             match menu.as_str() {
                 "menu.power" => power(ui, s),
+                "menu.channel" => channels(ui, s),
                 _ => align(ui, s),
             }
         });

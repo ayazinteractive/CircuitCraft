@@ -281,6 +281,7 @@ fn finding(ui: &mut Ui, s: &mut AppState, d: &Derived, i: usize, f: &Finding) {
         ui.painter()
             .set(behind, egui::Shape::rect_filled(rect, 0.0, fill));
     }
+    crate::chat::ask_menu(&hit, s, &format!("ERC: {}", f.message));
     if hit
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()

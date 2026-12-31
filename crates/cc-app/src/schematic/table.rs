@@ -446,7 +446,9 @@ impl Table {
     }
     /// Applies the changes as one undo step. `false`: nothing was changed, and a notice says why if that is an error.
     fn write(&self, s: &mut AppState, set: Vec<Change>) -> bool {
-        let p = s.session.project().clone();
+        let project = s.session.project().clone();
+        // The rows are the parts of the channels.
+        let p = project.expanded();
         let variant = active(&p).map(|v| v.0);
         // Symbols that change alike share a command.
         let mut fields: BTreeMap<SymbolId, BTreeMap<String, String>> = BTreeMap::new();
@@ -525,8 +527,28 @@ impl Table {
                     .or_default()
                     .insert("dnp".into(), dnp.into());
             }
+            // The base design has one drawing for all channels.
+            let mut drawn: BTreeMap<SymbolId, BTreeMap<String, String>> = BTreeMap::new();
+            for (y, mut f) in fields {
+                let there = project.has_channels().then(|| project.drawn(y)).flatten();
+                if let Some((u, _)) = &there
+                    && let Some(d) = f.get_mut("designator")
+                    && let Some(own) = d.strip_suffix(u.suffix.as_str())
+                {
+                    *d = own.into();
+                }
+                drawn.entry(there.map_or(y, |x| x.1)).or_default().extend(f);
+            }
+            for ids in footprints.values_mut().filter(|_| project.has_channels()) {
+                let own = ids.iter().filter_map(|y| project.drawn(*y));
+                *ids = own
+                    .map(|x| x.1)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+            }
             let mut same: BTreeMap<_, Vec<SymbolId>> = BTreeMap::new();
-            for (y, f) in fields {
+            for (y, f) in drawn {
                 same.entry(f).or_default().push(y);
             }
             for (fields, ids) in same {
@@ -546,7 +568,8 @@ impl Table {
     }
     /// Takes the variant's changes of the selected cells back.
     fn use_base(&self, s: &mut AppState) {
-        let p = s.session.project().clone();
+        let project = s.session.project().clone();
+        let p = project.expanded();
         let Some((id, v)) = active(&p) else { return };
         let (rows, columns) = self.selection();
         let mut cmds = Vec::new();

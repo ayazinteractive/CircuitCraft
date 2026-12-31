@@ -13,7 +13,10 @@ Designer in [ALTIUM.md](ALTIUM.md); where names differ from [CONTRACTS.md](CONTR
 - A hidden supply pin joins the net of its name on every sheet, and ERC says so.
 - Ground: a single-pin part with `spice.nodes == ["0"]`; its net name is "0".
 - Power port (VCC): single pin, prefix "#PWR"; its net name is the part name.
-- Child sheets are used once. A port joins the wires of that name inside the child to whatever touches the port outside.
+- A child sheet can be used several times: `same_as` is another use of one drawing, `repeat` gives a box up to 64
+  channels. `Project::resolved()` writes every use out; parts are called `U1_CH2`, nets `CH2/FB`. A port `Repeat(IN)` is
+  the bus `IN[1..n]`. The rules are at the top of `crates/cc-model/src/channels.rs`.
+- A port joins the wires of that name inside the child to whatever touches the port outside.
 - Net labels are local to their sheet; ground and power ports are global. A net named only inside a child is called
   `<sheet>/<label>`; otherwise the parent's name wins.
 - Net name priority: `wire.net_name` > power port > "N001"… (deterministic).
@@ -42,21 +45,52 @@ With KiCad 10.0.9 and ngspice 47 on macOS:
 - 24,000 random part moves and 2,300 random track and via drags cut no connection without saying so.
 - Six boards with fine-pitch parts, among them an LQFP-64 and a BGA-100 at 0.8 mm, autoroute completely.
 - A simulation deck passes an allow-list; about 40 ways to load code or read files through a model were refused.
-- Speed (release): 500 parts edit in milliseconds, 20,000 tracks draw in about 5 ms per frame, a 32 MB KiCad board opens
-  in 0.4 s.
+- A four-channel amplifier drawn once has the nets, the BOM and the operating point of the same circuit drawn flat.
+- The Gerber and drill files of a panel are the single board, repeated and turned, by an independent reader.
+- Design rules reach KiCad: with a looser area it reports no false clearance errors, with a stricter one it finds ours.
+- Speed (release): 500 parts edit in milliseconds, 20,000 tracks draw in about 5 ms per frame, the 3D view of 2,000 parts
+  in about 4 ms on the graphics card, a 32 MB KiCad board opens in 0.4 s.
+
+## Where things are kept
+
+| What | Where |
+|---|---|
+| Preferences, conversations with the assistant, recovery copies, earlier saves, logs | The preferences folder of the system, readable only by you |
+| Your own part libraries (`.kicad_sym` and `.pretty`) | `~/Documents/CircuitCraft/Libraries`, or `CIRCUITCRAFT_LIBRARIES` |
+| New projects | `~/Documents/CircuitCraft` |
+
+Nothing is sent anywhere. An assistant you connect is a program of its own and talks to its own service.
+
+## First run with a real assistant
+
+The assistant panel has only met a scripted agent so far. Look at these the first time:
+
+1. Started from Finder, is the installed agent listed, and does it reach "Ready"? Signed out, does "Sign in" help?
+2. Ask what is in the project. Does the agent use the CircuitCraft tools and not the files on disk?
+3. With "Make edits", does the agent ask too many questions of its own?
+4. Attach a picture of the board. Is it described correctly?
+5. Press Stop during a long answer and during autorouting. Does it end within seconds?
+6. Undo one answer, then ask again. Reopen the project. Does the agent know what happened?
+7. Quit during an answer. Is an agent process left?
+
+The file and terminal tools of the agent itself do not pass CircuitCraft's permission gate; its own settings rule them.
 
 ## Remaining work
 
-1. The assistant panel has not been tried with a real ACP agent.
-2. Windows and Linux have not been tried by hand. CI builds and tests on macOS and Linux.
-3. IPC-2581 and ODB++ have been compared with KiCad's files, but not opened in a CAM program.
-4. Altium's own files (`.SchDoc`, `.PcbDoc`, `.SchLib`, `.PcbLib`) are not read; go through KiCad's importer.
-5. No multi-channel design, rigid-flex, embedded parts, panels, live stock and prices, or signal integrity.
-6. LAPLACE and FREQ sources fail in ngspice itself; model cards with XSPICE parts are refused on purpose.
-7. A solder mask sliver check is missing.
-8. Edits made by the assistant leave zones to be filled again by hand or by `pour.fill`.
-9. Area rules and rules for one net are not written to `.kicad_pcb`, so KiCad checks those places with the board's limits.
-10. The exposed pad of a QFN gets no thermal vias by itself; place them with `route.via`.
-11. The autorouter leaves a net out completely if one of its pins cannot be reached, and it does not route differential
-    pairs.
-12. A part marked as not fitted in a `.kicad_pcb` that has no schematic counts as fitted, with a warning.
+1. The assistant panel has not been tried with a real ACP agent; see above.
+2. Windows and Linux have not been tried by hand, and their packages have never been built to the end.
+3. On macOS a double click in Finder does not open a project: that needs `unsafe` code, which the project forbids so far.
+   The macOS package is signed ad hoc, not notarised.
+4. IPC-2581, ODB++ and panels have not been opened in a CAM program. A panel has no IPC-2581 or ODB++, and its distances to
+   cuts are typical values: compare them with your manufacturer's.
+5. The footprint wizard follows IPC-7351 from memory and public summaries and matches KiCad's footprints closely. Its
+   numbers have not been checked against the standard.
+6. Altium's own files (`.SchDoc`, `.PcbDoc`, `.SchLib`, `.PcbLib`) are not read; go through KiCad's importer.
+7. No harnesses, rigid-flex, embedded parts, live stock and prices, or signal integrity.
+8. Channels differ only through a variant, and a channel cannot be turned into a sheet of its own.
+9. A via is always covered with solder mask; tenting cannot be chosen for one via.
+10. LAPLACE and FREQ sources fail in ngspice itself; model cards with XSPICE parts are refused on purpose. No sweep over two
+    parameters.
+11. The autorouter lays a differential pair on one layer only, and before all other nets.
+12. KiCad judges a whole track where we judge the part inside a stricter area, so it can report a few places more.
+13. Colliding bodies in the 3D view are found by geometry only; overhang is measured from the box around the board.

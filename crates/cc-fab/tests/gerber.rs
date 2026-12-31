@@ -101,6 +101,7 @@ fn board() -> Project {
             back,
             locked: false,
             nets: BTreeMap::new(),
+            not_fitted: false,
         };
         b.footprints.insert(FootprintId(1000 + i), f);
     }
@@ -737,4 +738,479 @@ fn kicad_reports_no_silkscreen_problem_on_the_sample() {
         report["unconnected_items"].as_array().map(Vec::len),
         Some(0)
     );
+}
+
+/// The files of a panel, read back, next to those of the single board: every item once per copy, and only what the
+/// panel itself adds beside them.
+fn panel_repeats_the_board(p: &Project) -> cc_fab::Plan {
+    let (plan, files) = cc_fab::panel_files(p).unwrap();
+    let files: BTreeMap<String, Vec<u8>> = files.into_iter().collect();
+    let q = p.panel.unwrap();
+    let edge: Vec<Pt> = plan.boards[0].clone();
+    let single: BTreeMap<String, Vec<u8>> = cc_fab::gerbers(p).unwrap().into_iter().collect();
+    // Copies by what the parameters say, not by what the code under test found.
+    let low = |r: &[Pt]| Pt {
+        x: r.iter().map(|p| p.x).min().unwrap(),
+        y: r.iter().map(|p| p.y).min().unwrap(),
+    };
+    let high = |r: &[Pt]| Pt {
+        x: r.iter().map(|p| p.x).max().unwrap(),
+        y: r.iter().map(|p| p.y).max().unwrap(),
+    };
+    let size = high(&edge) - low(&edge);
+    let outline = read("edge", &single["edge.gbr"]);
+    let own: Vec<Pt> = outline.draws.iter().flat_map(|d| d.2.clone()).collect();
+    let (lo, hi) = (low(&own), high(&own));
+    let near = |a: Pt, b: Pt| cc_geom::dist(a, b) < 2000.0;
+    assert!(near(hi - lo, size), "{size:?}");
+    let left = if q.rails.left.0 > 0 {
+        q.rails.left + q.gap
+    } else {
+        Nm(0)
+    };
+    let bottom = if q.rails.bottom.0 > 0 {
+        q.rails.bottom + q.gap
+    } else {
+        Nm(0)
+    };
+    let mut spots = vec![];
+    for r in 0..q.rows {
+        for c in 0..q.columns {
+            let x = left + Nm(i64::from(c) * (size.x + q.gap).0);
+            let y = Nm(0) - bottom - Nm(i64::from(q.rows - r) * (size.y + q.gap).0) + q.gap;
+            spots.push((q.turn && (r + c) % 2 == 1, Pt { x, y }));
+        }
+    }
+    let (corner, far) = (plan.boards[0][0], low(&edge));
+    assert!(near(far, spots[0].1), "{corner:?} {far:?} {:?}", spots[0]);
+    // The exact edge of the model; circles are drawn by the plots in chords.
+    let first = p.board.as_ref().unwrap();
+    let mut model: Vec<Pt> = vec![];
+    for d in &first.outline {
+        match &d.kind {
+            DrawingKind::Seg(s) => model.extend(flatten(s)),
+            DrawingKind::Circle { c, r } => {
+                model.extend([*c - Pt { x: *r, y: *r }, *c + Pt { x: *r, y: *r }])
+            }
+            DrawingKind::Poly(q) => model.extend(&q.outer),
+            DrawingKind::Text { .. } => {}
+        }
+    }
+    let (lo, hi) = (low(&model), high(&model));
+    let to = |(turned, at): &(bool, Pt), q: Pt| if *turned { *at + hi - q } else { *at + q - lo };
+    for (name, bytes) in &single {
+        if name == "edge.gbr" {
+            continue;
+        }
+        let made = &files[&format!("gerber/{name}")];
+        if name.ends_with(".drl") {
+            let (one, all) = (holes_in(bytes), holes_in(made));
+            let mut want: Vec<_> = spots
+                .iter()
+                .flat_map(|s| one.iter().map(|(d, a, b)| (*d, to(s, *a), to(s, *b))))
+                .collect();
+            if name == "drill-npth.drl" {
+                want.extend(plan.holes.iter().map(|(c, d)| (d.0, *c, *c)));
+            }
+            assert_eq!(sorted(all), sorted(want), "{name}");
+            continue;
+        }
+        let (one, all) = (read(name, bytes), read(name, made));
+        let mut flashes: Vec<_> = spots
+            .iter()
+            .flat_map(|s| {
+                one.flashes
+                    .iter()
+                    .map(|(d, a, q)| (*d, a.clone(), to(s, *q)))
+            })
+            .collect();
+        let extra = match name.as_str() {
+            n if n.starts_with("copper-L1.") || n == last_copper(&single) => Some("C 1"),
+            "mask-top.gbr" | "mask-bottom.gbr" => Some("C 2"),
+            _ => None,
+        };
+        flashes.extend(
+            extra
+                .iter()
+                .flat_map(|e| plan.fiducials.iter().map(|c| (true, e.to_string(), *c))),
+        );
+        assert_eq!(sorted(&all.flashes), sorted(&flashes), "{name}");
+        let want = spots.iter().flat_map(|s| {
+            one.regions
+                .iter()
+                .map(|(d, r)| (*d, r.iter().map(|q| to(s, *q)).collect::<Vec<_>>()))
+        });
+        assert_eq!(sorted(&all.regions), sorted(want), "{name}");
+        // The middle of an arc is rounded by the reader; its ends are exact.
+        let ends = |d: &(bool, f64, Vec<Pt>)| (d.0, d.1, d.2[0], d.2[d.2.len() - 1]);
+        let want: Vec<_> = spots
+            .iter()
+            .flat_map(|s| {
+                one.draws
+                    .iter()
+                    .map(ends)
+                    .map(|(d, w, a, b)| (d, w, to(s, a), to(s, b)))
+            })
+            .collect();
+        let got = sorted(all.draws.iter().map(ends));
+        if name == "silk-top.gbr" && plan.text.is_some() {
+            let got: std::collections::BTreeSet<_> = got.into_iter().collect();
+            assert!(sorted(want).iter().all(|w| got.contains(w)), "{name}");
+        } else {
+            assert_eq!(got, sorted(want), "{name}");
+        }
+    }
+    let places = String::from_utf8(files["assembly/pick-and-place-panel.csv"].clone()).unwrap();
+    let lines = cc_fab::pick_place_csv(p).lines().count() - 1;
+    assert_eq!(places.lines().count() - 1, lines * spots.len());
+    assert!(files["docs/panel.pdf"].starts_with(b"%PDF"));
+    // One piece, with every board in it.
+    let cut = read("edge", &files["gerber/edge.gbr"]);
+    assert!(!cut.draws.is_empty());
+    let all: Vec<Pt> = cut.draws.iter().flat_map(|d| d.2.clone()).collect();
+    assert_eq!(
+        (low(&all), high(&all)),
+        (
+            Pt::new(0, -plan.size.y.0),
+            Pt {
+                x: plan.size.x,
+                y: Nm(0)
+            }
+        )
+    );
+    plan
+}
+fn last_copper(files: &BTreeMap<String, Vec<u8>>) -> &str {
+    files.keys().rfind(|n| n.starts_with("copper-")).unwrap()
+}
+/// Diameter and both ends of every hole.
+fn holes_in(bytes: &[u8]) -> Vec<(i64, Pt, Pt)> {
+    let text = std::str::from_utf8(bytes).unwrap();
+    let nm = |s: &str| (s.parse::<f64>().unwrap() * 1e6).round() as i64;
+    let point = |s: &str| {
+        let (x, y) = s.strip_prefix('X').unwrap().split_once('Y').unwrap();
+        Pt::new(nm(x), -nm(y))
+    };
+    let (mut tools, mut tool, mut out) = (BTreeMap::new(), 0, vec![]);
+    for l in text.lines() {
+        if let Some((t, d)) = l.split_once('C').filter(|_| l.starts_with('T')) {
+            tools.insert(t, nm(d));
+        } else if l.starts_with('T') {
+            tool = tools[l];
+        } else if l.starts_with('X') {
+            let (a, b) = l.split_once("G85").unwrap_or((l, l));
+            out.push((tool, point(a), point(b)));
+        }
+    }
+    out
+}
+fn with_panel(mut p: Project, panel: Panel) -> Project {
+    p.info.insert("revision".into(), "B".into());
+    p.panel = Some(panel);
+    p
+}
+#[test]
+fn a_panel_is_the_board_repeated() {
+    let tabs = Panel {
+        columns: 3,
+        turn: true,
+        ..Default::default()
+    };
+    let score = Panel {
+        separation: Separation::VScore,
+        gap: Nm(0),
+        rails: Rails {
+            left: Nm::mm(6.0),
+            right: Nm::mm(7.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for (p, tag) in [(sample(), "sample"), (board(), "all")] {
+        for q in [tabs, score] {
+            let plan = panel_repeats_the_board(&with_panel(p.clone(), q));
+            println!(
+                "{tag}: {:?} {:?}",
+                plan.size,
+                plan.findings.iter().map(|f| &f.message).collect::<Vec<_>>()
+            );
+        }
+    }
+    let (plan, files) = cc_fab::panel_files(&with_panel(sample(), score)).unwrap();
+    // Every line runs across the whole panel, on the edges of the boards: 3 down and 3 across.
+    let file = &files
+        .iter()
+        .find(|f| f.0 == "gerber/v-score.gbr")
+        .unwrap()
+        .1;
+    assert!(String::from_utf8_lossy(file).contains("%TF.FileFunction,Vcut*%"));
+    let lines = read("v-score", file);
+    assert_eq!(lines.draws.len(), 6);
+    let long = |d: &(bool, f64, Vec<Pt>)| cc_geom::dist(d.2[0], d.2[1]) as i64;
+    assert!(
+        lines
+            .draws
+            .iter()
+            .all(|d| [plan.size.x.0, plan.size.y.0].contains(&long(d)))
+    );
+}
+/// The sample on a round board with a square cut-out.
+fn round_board() -> Project {
+    let mut p = sample();
+    let b = p.board.as_mut().unwrap();
+    let c = Pt::mm(20.0, 15.0);
+    b.outline = vec![Drawing {
+        layer: EDGE,
+        width: Nm(100_000),
+        kind: DrawingKind::Circle { c, r: Nm::mm(26.0) },
+    }];
+    let hole = [(18.0, -6.0), (22.0, -6.0), (22.0, -3.0), (18.0, -3.0)].map(|(x, y)| Pt::mm(x, y));
+    let kind = DrawingKind::Poly(Poly {
+        outer: hole.into(),
+        holes: vec![],
+    });
+    b.drawings.insert(
+        ShapeId(77),
+        Drawing {
+            layer: EDGE,
+            width: Nm(0),
+            kind,
+        },
+    );
+    p
+}
+#[test]
+fn round_boards_hang_in_their_tabs() {
+    let one = Tabs {
+        count: 1,
+        ..Default::default()
+    };
+    let two = panel_repeats_the_board(&with_panel(round_board(), Panel::default()));
+    assert_eq!(
+        (two.errors().count(), two.tabs),
+        (0, 16),
+        "{:?}",
+        two.findings
+    );
+    let p = with_panel(
+        round_board(),
+        Panel {
+            turn: true,
+            tabs: one,
+            ..Default::default()
+        },
+    );
+    let plan = panel_repeats_the_board(&p);
+    assert_eq!(plan.errors().count(), 0, "{:?}", plan.findings);
+    // One between each two neighbours, and one to each rail.
+    assert_eq!(plan.tabs, 2 + 2 + 4);
+    assert_eq!(plan.material.len(), 1);
+    // The holes follow the round edge.
+    let c = Pt::new(
+        plan.board.x.0 / 2,
+        -(plan.panel.rails.bottom + plan.panel.gap).0 - plan.board.y.0 / 2,
+    );
+    let on = plan
+        .holes
+        .iter()
+        .filter(|(q, _)| (cc_geom::dist(*q, c) - 26e6).abs() < 2e3);
+    assert_eq!(on.count(), 3 * 5);
+    let q = Panel {
+        separation: Separation::VScore,
+        gap: Nm(0),
+        ..Default::default()
+    };
+    assert!(
+        cc_fab::panel_plan(&with_panel(p, q))
+            .unwrap_err()
+            .contains("straight sides")
+    );
+}
+#[test]
+fn tabs_keep_clear_of_parts_that_hang_over() {
+    let mut p = sample();
+    // On the lower edge, in the middle, 1.5 mm over it.
+    let b = p.board.as_mut().unwrap();
+    let pad = |n: &str, x: f64| Pad {
+        number: n.into(),
+        at: Pt::mm(x, 0.0),
+        rot: Angle(0),
+        size: Pt::mm(1.0, 3.0),
+        shape: PadShape::Rect,
+        drill: None,
+        layers: vec![F_CU],
+        margin: Default::default(),
+    };
+    let f = b.footprints.values().next().unwrap().clone();
+    let jack = |w: f64, up: f64| Placed {
+        designator: "J9".into(),
+        symbol: None,
+        nets: BTreeMap::new(),
+        rot: Angle(0),
+        back: false,
+        at: Pt::mm(20.0, up),
+        footprint: Footprint {
+            pads: vec![pad("1", -w), pad("2", w)],
+            ..Default::default()
+        },
+        ..f.clone()
+    };
+    let bottom = b
+        .outline
+        .iter()
+        .flat_map(|d| match &d.kind {
+            DrawingKind::Seg(s) => flatten(s),
+            DrawingKind::Poly(q) => q.outer.clone(),
+            _ => vec![],
+        })
+        .map(|p| p.y.to_mm())
+        .fold(f64::MIN, f64::max);
+    let mut place = |f: Placed| {
+        p.board
+            .as_mut()
+            .unwrap()
+            .footprints
+            .insert(FootprintId(99), f);
+        p.clone()
+    };
+    let small = place(jack(4.0, bottom));
+    let plan = cc_fab::panel_plan(&with_panel(small.clone(), Panel::default())).unwrap();
+    assert_eq!(plan.errors().count(), 0, "{:?}", plan.findings);
+    assert_eq!(plan.tabs, 2 * (2 + 2 + 4));
+    // A groove cannot run under it.
+    let q = Panel {
+        separation: Separation::VScore,
+        gap: Nm(0),
+        ..Default::default()
+    };
+    let plan = cc_fab::panel_plan(&with_panel(small.clone(), q)).unwrap();
+    assert!(
+        plan.errors().any(|f| f
+            .message
+            .contains("J9 reaches 1.5 mm over the V-score on the bottom")),
+        "{:?}",
+        plan.findings
+    );
+    assert_eq!(
+        cc_fab::panel_default(&small).unwrap().separation,
+        Separation::Tabs
+    );
+    // Nor does it fit into a gap that is narrower than it.
+    let plan = cc_fab::panel_plan(&with_panel(
+        small,
+        Panel {
+            gap: Nm::mm(1.2),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert!(
+        plan.errors().any(|f| f
+            .message
+            .contains("J9 hangs 1.5 mm over the edge and meets")),
+        "{:?}",
+        plan.findings
+    );
+    // One that takes the whole side leaves no room.
+    let wide = place(jack(19.0, bottom));
+    let plan = cc_fab::panel_plan(&with_panel(wide, Panel::default())).unwrap();
+    assert!(
+        plan.findings
+            .iter()
+            .any(|f| f.message.contains("no room") && f.message.contains("J9")),
+        "{:?}",
+        plan.findings
+    );
+}
+#[test]
+fn the_arrangement_follows_the_largest_panel() {
+    let p = sample();
+    let q = cc_fab::panel_default(&p).unwrap();
+    assert_eq!(q.separation, Separation::VScore);
+    let (a, b) = (
+        cc_fab::panel_auto(&p, q, Pt::mm(100.0, 100.0)).unwrap(),
+        cc_fab::panel_auto(&p, q, Pt::mm(130.0, 60.0)).unwrap(),
+    );
+    // 40 x 30 mm boards with two rails of 5 mm.
+    assert_eq!((a.columns, a.rows), (2, 3));
+    // The panel is turned: across, only three would fit.
+    assert_eq!((b.columns, b.rows), (1, 4));
+    let plan = cc_fab::panel_plan(&with_panel(p.clone(), a)).unwrap();
+    assert!((plan.used - 0.9).abs() < 1e-6, "{}", plan.used);
+    assert!(
+        cc_fab::panel_auto(&p, q, Pt::mm(30.0, 30.0))
+            .unwrap_err()
+            .contains("not even one")
+    );
+    let small = Panel {
+        limit: Some(Pt::mm(50.0, 50.0)),
+        rails: Rails {
+            top: Nm::mm(3.0),
+            ..Default::default()
+        },
+        ..q
+    };
+    let plan = cc_fab::panel_plan(&with_panel(p, small)).unwrap();
+    for text in [
+        "larger than 50 mm x 50 mm",
+        "top rail is too narrow for holes",
+    ] {
+        assert!(
+            plan.errors().any(|f| f.message.contains(text)),
+            "{:?}",
+            plan.findings
+        );
+    }
+}
+#[test]
+fn copper_and_parts_beside_a_cut_are_named() {
+    let mut p = sample();
+    let b = p.board.as_mut().unwrap();
+    let own: Vec<Pt> = b
+        .outline
+        .iter()
+        .flat_map(|d| match &d.kind {
+            DrawingKind::Seg(s) => flatten(s),
+            DrawingKind::Poly(q) => q.outer.clone(),
+            _ => vec![],
+        })
+        .collect();
+    let y = own.iter().map(|p| p.y).max().unwrap();
+    let x = |f: fn(Nm, Nm) -> Nm| own.iter().map(|p| p.x).reduce(f).unwrap();
+    // The whole lower side, its copper 0.15 mm from the edge.
+    let at = |x: Nm| Pt {
+        x,
+        y: y - Nm::mm(0.25),
+    };
+    let seg = Seg::Line {
+        a: at(x(Nm::min) + Nm::mm(1.0)),
+        b: at(x(Nm::max) - Nm::mm(1.0)),
+    };
+    let track = Track {
+        net: Some(NetName("VCC".into())),
+        layer: F_CU,
+        width: Nm::mm(0.2),
+        seg,
+        locked: false,
+    };
+    b.tracks.insert(TrackId(5), track);
+    let said = |q: Panel| -> Vec<(Severity, String)> {
+        let plan = cc_fab::panel_plan(&with_panel(p.clone(), q)).unwrap();
+        plan.findings
+            .into_iter()
+            .map(|f| (f.severity, f.message))
+            .collect()
+    };
+    let score = said(Panel {
+        separation: Separation::VScore,
+        gap: Nm(0),
+        ..Default::default()
+    });
+    let text = "A track of VCC is 0.15 mm from the V-score on the bottom side; it needs 0.4 mm";
+    assert!(score.contains(&(Severity::Error, text.into())), "{score:?}");
+    // The holes of the tabs move out of the board, and that leaves just the 0.15 mm.
+    let tabs = said(Panel::default());
+    let text =
+        "A track of VCC is 0.15 mm from the holes of a tab on the bottom side; it needs 0.2 mm";
+    assert!(tabs.contains(&(Severity::Warning, text.into())), "{tabs:?}");
 }

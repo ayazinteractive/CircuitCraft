@@ -40,10 +40,11 @@ pub fn show(ui: &mut Ui, s: &mut AppState, b: Option<&Board>) {
             ui.push_id(&sel, |ui| match sel.as_slice() {
                 [] => board_panel(ui, s, b),
                 [Item::Net(n)] => net_panel(ui, s, b, n),
-                [Item::Via(id)] => via_panel(ui, b, *id, s),
                 [Item::Zone(id)] => zone_panel(ui, s, b, *id),
                 [Item::BoardShape(id)] => shape_panel(ui, s, b, *id),
-                v if v.iter().all(|i| matches!(i, Item::Track(_))) => track_panel(ui, s, b, v),
+                v if v.iter().all(|i| matches!(i, Item::Track(_) | Item::Via(_))) => {
+                    copper_panel(ui, s, b, v);
+                }
                 v if v
                     .iter()
                     .all(|i| matches!(i, Item::Footprint(_) | Item::Pad(..))) =>
@@ -165,7 +166,10 @@ pub fn show_in_schematic(s: &mut AppState) {
     let Some(b) = &p.board else { return };
     let ids = footprints(s);
     let symbols = ids.iter().filter_map(|id| b.footprints.get(id)?.symbol);
-    let symbols = symbols.flat_map(|id| p.component(id));
+    // A part of a channel is drawn on the sheet that all channels share.
+    let drawn: Vec<(Use, SymbolId)> = symbols.filter_map(|id| p.drawn(id)).collect();
+    let on = drawn.first().map(|x| x.0.id);
+    let symbols = drawn.iter().flat_map(|x| p.component(x.1));
     let mut found = None;
     let mut list = Vec::new();
     for id in symbols {
@@ -183,7 +187,10 @@ pub fn show_in_schematic(s: &mut AppState) {
         s.notice = Some("This part has no symbol in the schematic".into());
         return;
     };
-    s.schematic.sheet = sheet;
+    crate::schematic::go_to(s, on.unwrap_or(sheet));
+    if s.schematic.sheet != sheet {
+        crate::schematic::go_to(s, sheet);
+    }
     s.schematic.selected = list;
     s.schematic.view.center = (at.x.0 as f64, at.y.0 as f64);
     s.schematic.fitted = true;
@@ -201,9 +208,10 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
         [x] => Some(*x),
         _ => None,
     };
+    let flat = p.expanded();
     let symbol = |f: &Placed| {
         let id = f.symbol?;
-        p.sheets.values().find_map(|x| x.symbols.get(&id))
+        flat.sheets.values().find_map(|x| x.symbols.get(&id))
     };
     match one {
         Some((_, f)) if f.designator.is_empty() => dock::title(ui, &f.footprint.name, None),
@@ -283,11 +291,17 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
                 }
             }
         });
+        if locked == Some(false) && forms::push_button(ui, "Move by…", false) {
+            action(s, "window.move");
+        }
         lock_row(ui, s, locked);
         forms::check_row(ui, "Tracks follow the part", &mut s.prefs.drag_tracks);
     });
     if all.len() > 1 {
         align_section(ui, s);
+    }
+    if let Some((id, f)) = one {
+        exact::thermal(ui, s, id, f);
     }
     if let Some((_, f)) = one.filter(|x| !x.1.nets.is_empty()) {
         dock::section(ui, "Pins", |ui| {
@@ -305,86 +319,129 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
     }
 }
 
-fn track_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
-    let all: Vec<_> = sel
-        .iter()
+/// Tracks, vias, or both.
+fn copper_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
+    let tracks: Vec<_> = (sel.iter())
         .filter_map(|i| match i {
             Item::Track(id) => b.tracks.get(id),
             _ => None,
         })
         .collect();
-    let count = (all.len() > 1).then_some(all.len());
-    dock::title(ui, if count.is_some() { "Tracks" } else { "Track" }, count);
-    let locked = same(all.iter().map(|t| t.locked));
-    let arcs = all.iter().any(|t| matches!(t.seg, Seg::Arc { .. }));
-    let net = same(all.iter().map(|t| t.net.clone()));
-    let (mut width, mut net_now) = (same(all.iter().map(|t| t.width)), net.clone().flatten());
-    let mut layer = same(all.iter().map(|t| t.layer)).unwrap_or(LayerId(u16::MAX));
+    let vias: Vec<_> = (sel.iter())
+        .filter_map(|i| match i {
+            Item::Via(id) => b.vias.get(id),
+            _ => None,
+        })
+        .collect();
+    let title = match (tracks.len(), vias.len()) {
+        (1, 0) => "Track",
+        (_, 0) => "Tracks",
+        (0, 1) => "Via",
+        (0, _) => "Vias",
+        _ => "Tracks and vias",
+    };
+    dock::title(ui, title, (sel.len() > 1).then_some(sel.len()));
+    let locked = same(sel.iter().filter_map(|i| is_locked(b, i)));
+    let nets = tracks
+        .iter()
+        .map(|t| &t.net)
+        .chain(vias.iter().map(|v| &v.net));
+    let net = same(nets.clone()).cloned().flatten();
+    let copper: Vec<_> = copper_layers(b).collect();
+    let mut q = json!({});
+    let mut change = |key: &str, v: Value| q[key] = v;
     dock::rows(ui, |ui| {
-        let mut change = false;
-        ui.add_enabled_ui(locked == Some(false) && !arcs, |ui| {
-            change |= length_row(ui, "Width", &mut width) && width.is_some_and(|w| w.0 > 0);
-            let copper: Vec<_> = copper_layers(b).collect();
-            change |= layer_row(ui, "Layer", &copper, &mut layer);
-            change |= net_row(ui, "Net", &mut net_now);
-        });
-        if change {
-            // There is no command that edits a track, so each one is drawn again.
-            let mut cmds = vec![("edit.delete".to_string(), json!({"items": sel}))];
-            for t in &all {
-                let Seg::Line { a, b } = t.seg else { continue };
-                let mut q = json!({
-                    "layer": if layer.0 == u16::MAX { t.layer } else { layer },
-                    "width": width.unwrap_or(t.width),
-                    "path": [a, b],
-                });
-                if let Some(n) = net_now.as_ref().or(t.net.as_ref()) {
-                    q["net"] = json!(n);
+        ui.add_enabled_ui(locked == Some(false), |ui| {
+            let mut now = net.clone();
+            if net_row(ui, "Net", &mut now) {
+                change("net", json!(now));
+            }
+            let mut size = |ui: &mut Ui, label, key: &str, was: Option<Nm>| {
+                let mut v = was;
+                if length_row(ui, label, &mut v)
+                    && let Some(v) = v.filter(|v| v.0 > 0)
+                {
+                    change(key, json!(v));
                 }
-                cmds.push(("route.track".into(), q));
+            };
+            if !tracks.is_empty() {
+                size(ui, "Width", "width", same(tracks.iter().map(|t| t.width)));
             }
-            if let Some(v) = s.batch(&cmds) {
-                let ids = v
-                    .iter()
-                    .skip(1)
-                    .filter_map(|v| serde_json::from_value::<Vec<TrackId>>(v["ids"].clone()).ok());
-                s.board.selected = ids.flatten().map(Item::Track).collect();
+            if !vias.is_empty() {
+                size(ui, "Diameter", "size", same(vias.iter().map(|v| v.size)));
+                size(ui, "Drill", "drill", same(vias.iter().map(|v| v.drill)));
+            }
+            let mut layer = |ui: &mut Ui, label, key: &str, was: Option<LayerId>| {
+                let mut l = was.unwrap_or(LayerId(u16::MAX));
+                if layer_row(ui, label, &copper, &mut l) {
+                    change(key, json!(l));
+                }
+            };
+            if !tracks.is_empty() {
+                layer(ui, "Layer", "layer", same(tracks.iter().map(|t| t.layer)));
+            }
+            if !vias.is_empty() && copper.len() > 2 {
+                layer(
+                    ui,
+                    "From layer",
+                    "from",
+                    same(vias.iter().map(|v| v.from.min(v.to))),
+                );
+                layer(
+                    ui,
+                    "To layer",
+                    "to",
+                    same(vias.iter().map(|v| v.from.max(v.to))),
+                );
+            }
+        });
+        if !vias.is_empty() {
+            let outer = |v: &&Via| [v.from.min(v.to), v.from.max(v.to)] == [F_CU, B_CU];
+            let kind = |v: &Via| match (v.from.min(v.to) == F_CU, v.from.max(v.to) == B_CU) {
+                (true, true) => "Through",
+                (false, false) => "Buried",
+                _ => "Blind",
+            };
+            let text = same(vias.iter().map(|v| kind(v))).unwrap_or("Mixed");
+            forms::info_row(ui, "Type", text);
+            forms::info_row(ui, "Solder mask", "covered, but open in a pad");
+            if !vias.iter().all(outer) {
+                ui.label("Blind and buried vias cost more. Ask the board maker first.");
             }
         }
-        if arcs {
-            ui.label("Arcs keep their width, layer and net.");
+        if let [v] = vias.as_slice()
+            && tracks.is_empty()
+        {
+            let at = format!("{:.3}, {:.3} mm", v.at.x.to_mm(), v.at.y.to_mm());
+            forms::info_row(ui, "At", &at);
         }
-        let len: f64 = all.iter().map(|t| seg_length(&t.seg)).sum();
-        forms::info_row(ui, "Length", &length(Nm(len.round() as i64)));
-        if let Some(n) = net.flatten() {
-            forms::info_row(ui, "Net length", &length(net_length(b, &n)));
+        if !tracks.is_empty() {
+            let len: f64 = tracks.iter().map(|t| seg_length(&t.seg)).sum();
+            forms::info_row(ui, "Length", &length(Nm(len.round() as i64)));
+            if let Some(n) = &net {
+                forms::info_row(ui, "Net length", &length(net_length(b, n)));
+            }
         }
         lock_row(ui, s, locked);
-        if s.board.selected.len() == sel.len() && forms::push_button(ui, "Select net", false) {
-            action(s, "select.net");
-        }
     });
-}
-
-fn via_panel(ui: &mut Ui, b: &Board, id: ViaId, s: &mut AppState) {
-    let Some(v) = b.vias.get(&id) else { return };
-    dock::title(ui, "Via", None);
-    dock::rows(ui, |ui| {
-        let layer = |id| {
-            let l = b.layers.iter().find(|l| l.id == id);
-            l.map_or("?", |l| l.name.as_str())
-        };
-        forms::info_row(ui, "Net", v.net.as_ref().map_or("—", net_label));
-        forms::info_row(ui, "Diameter", &mm(v.size));
-        forms::info_row(ui, "Drill", &mm(v.drill));
-        forms::info_row(
-            ui,
-            "Layers",
-            &format!("{} to {}", layer(v.from), layer(v.to)),
-        );
-        let at = format!("{:.3}, {:.3} mm", v.at.x.to_mm(), v.at.y.to_mm());
-        forms::info_row(ui, "At", &at);
-        lock_row(ui, s, Some(v.locked));
+    if q.as_object().is_some_and(|q| !q.is_empty()) {
+        q["items"] = json!(sel);
+        if let Some(v) = s.run("route.set", q) {
+            parts::tell(s, &v);
+        }
+    }
+    dock::section(ui, "Connection", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (id, label) in [
+                ("select.connected", "Select connected"),
+                ("select.net", "Select net"),
+                ("delete.connection", "Delete connection"),
+            ] {
+                if (id != "select.net" || net.is_some()) && forms::push_button(ui, label, false) {
+                    action(s, id);
+                }
+            }
+        });
     });
 }
 
@@ -433,6 +490,9 @@ fn shape_panel(ui: &mut Ui, s: &mut AppState, b: &Board, id: ShapeId) {
         DrawingKind::Circle { .. } => "Circle",
         DrawingKind::Poly(_) => "Shape",
     };
+    if let Some(m) = b.dimensions.iter().find(|m| m.drawings.contains(&id)) {
+        return exact::dimension(ui, s, b, m);
+    }
     dock::title(ui, name, None);
     let mut hit = false;
     let point = |ui: &mut Ui, x: &str, y: &str, q: &mut Pt| {

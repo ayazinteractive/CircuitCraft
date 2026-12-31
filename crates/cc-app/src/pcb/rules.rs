@@ -8,7 +8,7 @@ use cc_ui::{dock, forms, shell, table};
 use egui::{Ui, vec2};
 use serde_json::{Value, json};
 
-const FIELDS: [&str; 10] = [
+const FIELDS: [&str; 11] = [
     "Clearance",
     "Smallest width",
     "Preferred width",
@@ -19,6 +19,7 @@ const FIELDS: [&str; 10] = [
     "Pair gap",
     "Shortest length",
     "Longest length",
+    "Solder mask web",
 ];
 const SCOPES: [&str; 4] = [
     "Whole board",
@@ -49,7 +50,7 @@ pub struct Draft {
     area: Vec<Pt>,
     pair: [Option<NetName>; 2],
     nets: Vec<NetName>,
-    fields: [String; 10],
+    fields: [String; 11],
 }
 
 fn stored(p: &Project, t: Target) -> Option<Entry> {
@@ -58,7 +59,7 @@ fn stored(p: &Project, t: Target) -> Option<Entry> {
         Target::Class(id) => p.classes.get(&id?).cloned().map(Entry::Class),
     }
 }
-fn texts(l: &Limits) -> [String; 10] {
+fn texts(l: &Limits) -> [String; 11] {
     let (w, v, n) = (l.width, l.via, l.length);
     [
         l.clearance,
@@ -71,12 +72,13 @@ fn texts(l: &Limits) -> [String; 10] {
         l.pair_gap,
         n.map(|n| n.0),
         n.map(|n| n.1),
+        l.mask,
     ]
     .map(|v| v.map_or_else(String::new, |v| v.to_mm().to_string()))
 }
 /// An empty field sets no limit. Fields of one group are given together.
-fn limits(f: &[String; 10]) -> Result<Limits, String> {
-    let mut v = [None; 10];
+fn limits(f: &[String; 11]) -> Result<Limits, String> {
+    let mut v = [None; 11];
     for ((v, text), label) in v.iter_mut().zip(f).zip(FIELDS) {
         if !text.trim().is_empty() {
             let n = cc_geom::units::parse_length(&text.replace(',', "."));
@@ -95,6 +97,7 @@ fn limits(f: &[String; 10]) -> Result<Limits, String> {
         pair_gap,
         l0,
         l1,
+        mask,
     ] = v;
     let width = match (w0, w1, w2) {
         (None, None, None) => None,
@@ -118,6 +121,7 @@ fn limits(f: &[String; 10]) -> Result<Limits, String> {
         annular,
         pair_gap,
         length,
+        mask,
     })
 }
 
@@ -279,7 +283,7 @@ fn rows(p: &Project, classes: bool) -> Vec<(Target, Vec<String>)> {
     out
 }
 /// The built-in value of each field, for the ones left empty.
-fn built_in() -> [String; 10] {
+fn built_in() -> [String; 11] {
     texts(&cc_engine::default_limits())
 }
 
@@ -524,6 +528,7 @@ mod tests {
             annular: Some(Nm(130_000)),
             pair_gap: Some(Nm(180_000)),
             length: Some((Nm(0), Nm(50_000_000))),
+            mask: Some(Nm(80_000)),
         };
         for scope in [
             Scope::All,
@@ -561,7 +566,7 @@ mod tests {
         assert_eq!(v["nets"], json!(["VCC, 5V"]));
         assert_eq!(v["limits"]["clearance"], json!(300_000));
         for (i, text) in [(0, "x"), (0, "-1"), (1, "0.2"), (4, "0.8"), (8, "5")] {
-            let mut f: [String; 10] = Default::default();
+            let mut f: [String; 11] = Default::default();
             f[i] = text.into();
             assert!(limits(&f).is_err(), "{} {text}", FIELDS[i]);
         }

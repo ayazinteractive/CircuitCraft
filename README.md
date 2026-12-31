@@ -21,19 +21,23 @@
 ## What it does
 
 - **Libraries:** finds the KiCad libraries installed on your computer. Search for a part, and it is placed with its
-  footprint, its 3D model and, where you attach one, its SPICE model. Draw your own symbols and footprints too.
-- **Schematic:** sheets inside sheets, buses, parts in several units, design variants, electrical rule checks, and a parts
-  table that copies to and from a spreadsheet.
-- **Simulation:** operating point, transient, AC and DC sweep on a real [ngspice](https://ngspice.sourceforge.io/) engine,
-  with cursors and measurements.
+  footprint, its 3D model and, where you attach one, its SPICE model. Draw your own symbols, let the wizard
+  make a footprint from the datasheet's dimensions, and keep both in libraries of your own.
+- **Schematic:** sheets inside sheets, one sheet drawn once and used for many channels, buses, parts in several units, design
+  variants, electrical rule checks, and a parts table that copies to and from a spreadsheet.
+- **Simulation:** operating point, transient, AC, DC sweep, noise and FFT on a real
+  [ngspice](https://ngspice.sourceforge.io/) engine, with parameter sweeps, Monte Carlo runs and saved measurements.
 - **PCB:** push routing, differential pairs, length tuning, zones, via stitching, teardrops, stackup with impedance, net
   classes and area rules, checked in the background as you work. Move a part and its tracks follow.
 - **Placement:** new parts arrive in groups that follow the schematic, and automatic placement gives you a starting point.
 - **Autorouter:** routes boards with fine-pitch parts such as an LQFP-64 completely. It can be cancelled, and nets it
   cannot route are reported with the reason.
-- **3D view:** the finished board with the real bodies of its parts.
+- **3D view:** the finished board with the real bodies of its parts, drawn on the graphics card. Measure, and check heights and
+  collisions.
 - **Output:** one button writes a folder with Gerber X2, drill, paste, IPC-2581, ODB++, IPC-D-356, STEP, pick and place,
-  BOM, PDF drawings and `.kicad_pcb`.
+  BOM, PDF drawings and `.kicad_pcb` with its design rules, for one board or for a panel.
+- **Your work is safe:** unsaved work is copied every two minutes and offered after a crash, and earlier saves can be opened
+  again.
 - **KiCad projects:** open one directly. What cannot be carried over is listed.
 - **AI agents:** a built-in MCP server, and an assistant panel that connects to a coding agent you already use.
 
@@ -61,11 +65,12 @@ git clone https://github.com/ayazinteractive/CircuitCraft.git && cd CircuitCraft
 cargo run --release -p circuitcraft
 ```
 
-The start page opens a sample circuit, your projects and KiCad projects. To take the sample all the way to a board:
+The start page opens three examples, your projects and KiCad projects:
 
-1. In **Simulate**, press **Run** to see the voltages and currents.
-2. In **PCB**, press **Autoroute**.
-3. Open the **Output** tab and press **Export for manufacturing**. You get one folder with everything a manufacturer needs.
+1. Open **LED blinker**, go to **Simulate** and press **Run**: the two transistors switch each other.
+2. Open **Blinker board**, the same circuit as a finished board, and look at it in **PCB** and **3D**.
+3. In **PCB**, open the **Output** tab and press **Export for manufacturing**. You get one folder with everything a
+   manufacturer needs.
 
 | Key | Schematic | PCB |
 |---|---|---|

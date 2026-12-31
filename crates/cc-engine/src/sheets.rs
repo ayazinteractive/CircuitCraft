@@ -1,4 +1,5 @@
 //! Child sheets, their ports and net names.
+use crate::CommandError;
 use crate::edit_ops::shift;
 use crate::rules::free_name;
 use crate::run::{GRID, Res, bad, missing, params, sheet_mut};
@@ -7,9 +8,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 params! {
-    SheetAdd { name: String, at: Pt, size: Option<Pt>, parent: Option<SheetId> }
+    SheetAdd { name: String, at: Pt, size: Option<Pt>, parent: Option<SheetId>, same_as: Option<SheetId> }
     PortP { sheet: SheetId, name: String, at: Pt }
-    SheetSet { sheet: SheetId, name: Option<String>, at: Option<Pt>, size: Option<Pt> }
+    SheetSet { sheet: SheetId, name: Option<String>, at: Option<Pt>, size: Option<Pt>, channels: Option<u16> }
     PortDelete { sheet: SheetId, name: String }
     NetRename { sheet: SheetId, wire: WireId, name: String }
 }
@@ -36,22 +37,53 @@ pub fn add(next: &mut Arc<Project>, q: SheetAdd) -> Res<Value> {
     let parent = sheet_mut(p, q.parent)?.0;
     no_slash("name", &q.name)?;
     let name = free_name("name", &q.name, p.sheets.values().map(|s| s.name.as_str()))?;
-    let size = q.size.unwrap_or(Pt::new(20 * GRID, 16 * GRID));
+    let drawing = q.same_as.map(|id| p.drawing(id));
+    if drawing == Some(p.root) {
+        return Err(bad("same_as", "The main sheet cannot be used again"));
+    }
+    let like = match drawing {
+        Some(id) => Some(box_of(p, id).map_err(|e| CommandError {
+            field: Some("same_as".into()),
+            ..e
+        })?)
+        .cloned(),
+        None => None,
+    };
+    let size = q.size.or(like.as_ref().map(|c| c.size));
+    let size = size.unwrap_or(Pt::new(20 * GRID, 16 * GRID));
     if size.x.0 <= 0 || size.y.0 <= 0 {
         return Err(bad("size", "Width and height must be greater than zero"));
     }
     let id = SheetId::new();
     let sheet = Sheet {
         name,
+        same_as: drawing,
         ..Default::default()
     };
+    // The same ports, unless the box is too small for them.
+    let ports = like.iter().flat_map(|c| {
+        let rel = c.ports.iter().map(|(n, at)| (n.clone(), *at - c.at));
+        rel.filter(|(n, _)| !n.starts_with("Repeat("))
+            .map(|(n, d)| {
+                let x = if d.x == c.size.x { size.x } else { d.x };
+                let y = if d.y == c.size.y { size.y } else { d.y };
+                (n, Pt { x, y })
+            })
+            .filter(|(_, d)| d.x <= size.x && d.y <= size.y)
+            .map(|(n, d)| (n, q.at + d))
+    });
+    let ports = ports.collect();
     p.sheets.insert(id, sheet);
     sheet_mut(p, Some(parent))?.1.children.push(SheetRef {
         sheet: id,
         at: q.at,
         size,
-        ports: Vec::new(),
+        ports,
+        repeat: 0,
+        channel: None,
     });
+    p.check_channels()
+        .map_err(|m| bad("same_as", format!("This cannot be placed here: {m}")))?;
     Ok(json!({"id": id}))
 }
 pub fn port(next: &mut Arc<Project>, q: PortP) -> Res<Value> {
@@ -63,6 +95,17 @@ pub fn port(next: &mut Arc<Project>, q: PortP) -> Res<Value> {
         .find(|c| c.sheet == q.sheet)
         .ok_or_else(|| missing("child sheet"))?;
     no_slash("name", &q.name)?;
+    if q.name.contains("Repeat(") {
+        let own = (q.name.trim().strip_prefix("Repeat(")).and_then(|n| n.strip_suffix(')'));
+        if r.repeat == 0
+            || own.is_none_or(|n| n.trim().is_empty() || cc_net::bus_members(n).is_some())
+        {
+            return Err(bad(
+                "name",
+                "Repeat(IN) is a port of a sheet box with several channels, and IN one wire inside it; set the channels with schematic.sheet_set first",
+            ));
+        }
+    }
     let name = free_name("name", &q.name, r.ports.iter().map(|x| x.0.as_str()))?;
     let (lo, hi) = (r.at, r.at + r.size);
     let inside = (lo.x..=hi.x).contains(&q.at.x) && (lo.y..=hi.y).contains(&q.at.y);
@@ -100,6 +143,14 @@ pub fn set(next: &mut Arc<Project>, q: SheetSet) -> Res<Value> {
             .get_mut(&q.sheet)
             .ok_or_else(|| missing("sheet"))?
             .name = name;
+    }
+    if let Some(n) = q.channels {
+        if !(1..=MAX_REPEAT).contains(&n) {
+            return Err(bad("channels", format!("From 1 to {MAX_REPEAT} channels")));
+        }
+        let r = box_of(p, q.sheet)?;
+        r.repeat = if n == 1 { 0 } else { n };
+        p.check_channels().map_err(|m| bad("channels", m))?;
     }
     if q.at.is_none() && q.size.is_none() {
         return Ok(json!({}));
@@ -190,9 +241,14 @@ pub fn rename_net(next: &mut Arc<Project>, q: NetRename) -> Res<Value> {
             .sheets
             .values()
             .flat_map(|s| &s.children)
-            .filter(|c| c.sheet == q.sheet)
+            .filter(|c| next.drawing(c.sheet) == q.sheet)
             .flat_map(|c| &c.ports)
-            .map(|x| x.0.as_str())
+            .map(|x| x.0.trim())
+            .map(|n| {
+                n.strip_prefix("Repeat(")
+                    .and_then(|n| n.strip_suffix(')'))
+                    .unwrap_or(n)
+            })
             .collect();
         let cut = labels
             .iter()

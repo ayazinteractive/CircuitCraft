@@ -234,12 +234,15 @@ pub fn pdf(p: &Project, schematic: bool, board: Option<&[LayerId]>) -> Result<Ve
     if let Some(wanted) = board {
         pages.extend(layers::pages(p, wanted)?);
     }
+    print(p, &pages)
+}
+pub(crate) fn print(p: &Project, pages: &[Page]) -> Result<Vec<u8>, String> {
     let count = pages.len();
     if count == 0 {
         return Err("the project has no sheet to print".into());
     }
     let mut out = Pdf::default();
-    for (i, page) in (1..).zip(&pages) {
+    for (i, page) in (1..).zip(pages) {
         out.page(page.size);
         let inside = (page.size.0 - INNER, page.size.1 - INNER);
         out.clip((INNER, INNER), inside);

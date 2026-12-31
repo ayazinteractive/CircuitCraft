@@ -100,15 +100,18 @@ pub fn output(id: &str, p: &Project) -> Option<Arc<Project>> {
     if !sim && !id.starts_with("export.") {
         return None;
     }
-    let id = p.active_variant?;
-    let v = p.variants.get(&id)?;
     // Without changes left it is applied already, or it never had any.
-    if v.not_fitted.is_empty() && v.fields.is_empty() {
+    let v = p.active_variant.and_then(|id| p.variants.get(&id));
+    let v = v.filter(|v| !v.not_fitted.is_empty() || !v.fields.is_empty());
+    if v.is_none() && !p.has_channels() {
         return None;
     }
     let mut out = p.resolved().into_owned();
+    let Some(v) = v else {
+        return Some(Arc::new(out));
+    };
     // The name stays, the outputs print it.
-    if let Some(done) = out.variants.get_mut(&id) {
+    if let Some(done) = p.active_variant.and_then(|id| out.variants.get_mut(&id)) {
         done.not_fitted.clear();
         done.fields.clear();
     }
@@ -165,11 +168,13 @@ fn assign(next: &mut Arc<Project>, mut q: Assign) -> Res<Value> {
         }
     }
     let mut absent = BTreeMap::new();
+    // Each channel can differ, so these are the symbols of the channels.
+    let flat = next.expanded().into_owned();
     for id in &q.symbols {
-        sheet_of(next, *id)?;
+        sheet_of(&flat, *id)?;
     }
-    for id in &crate::run::whole(next, q.symbols.iter().copied()) {
-        let s = &next.sheets[&sheet_of(next, *id)?].symbols[id];
+    for id in &crate::run::whole(&flat, q.symbols.iter().copied()) {
+        let s = &flat.sheets[&sheet_of(&flat, *id)?].symbols[id];
         // "MPN" changes the field that the design calls "Part number".
         let part = next.parts.get(&s.part).map(|x| &x.fields);
         let names: Vec<String> = [Some(&s.fields), part]
@@ -208,6 +213,7 @@ fn assign(next: &mut Arc<Project>, mut q: Assign) -> Res<Value> {
     Ok(json!({}))
 }
 fn list(p: &Project) -> Value {
+    let p = &*p.expanded();
     let leads = p.leads();
     let symbols = || {
         let all = p.sheets.values().flat_map(|s| &s.symbols);

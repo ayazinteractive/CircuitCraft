@@ -1,5 +1,5 @@
 //! Zones are poured again by themselves after an edit, away from the UI thread and in the undo step of that edit.
-use super::stale;
+use super::{parts, stale};
 use crate::state::AppState;
 use cc_canvas::board;
 use cc_engine::{Access, Session};
@@ -12,8 +12,6 @@ type Outcome = Result<Session, String>;
 #[derive(Default)]
 pub struct Refill {
     job: Option<(Arc<Project>, Cancel, Receiver<Outcome>)>,
-    /// The project after the last edit made in this workspace.
-    pub edited: Option<Arc<Project>>,
     /// It did not work for this project; the button in the status bar says why.
     failed: Option<Arc<Project>>,
 }
@@ -21,16 +19,22 @@ impl Refill {
     /// Call every frame. true: zones are being poured.
     pub fn poll(&mut self, s: &mut AppState) -> bool {
         let p = s.session.project().clone();
+        // Another job works on a copy of this project, and its result would be thrown away.
+        let idle = s.work.is_none() && parts::busy().is_none();
         if let Some((base, cancel, rx)) = &self.job {
-            if Arc::ptr_eq(base, &p) {
+            if idle && Arc::ptr_eq(base, &p) {
                 match rx.try_recv() {
                     Err(TryRecvError::Empty) => return true,
                     Ok(Ok(done)) => {
-                        let steps = s.session.undo_depth();
+                        let (steps, saved) = (s.session.undo_depth(), !s.dirty());
                         s.session = done;
                         // Undo takes back the edit and its copper together.
                         if steps > 0 && s.session.undo_depth() > steps {
                             s.session.squash(steps - 1);
+                        }
+                        if saved {
+                            // Copper is not written to the project's files.
+                            s.saved_revision = s.session.revision();
                         }
                     }
                     Ok(Err(_)) | Err(TryRecvError::Disconnected) => self.failed = Some(p),
@@ -43,9 +47,9 @@ impl Refill {
         }
         let Some(b) = &p.board else { return false };
         // Not after an undo, where a new step would take away the redo, and not between the edits of the assistant,
-        // which become one step when it is done.
-        let edited = self.edited.as_ref().is_some_and(|e| Arc::ptr_eq(e, &p));
-        let may = edited && s.work.is_none();
+        // which become one step when it is done. A project without a step was only opened.
+        let edited = s.session.can_undo() && !s.session.can_redo();
+        let may = edited && idle && !s.in_turn();
         let failed = self.failed.as_ref().is_some_and(|f| Arc::ptr_eq(f, &p));
         if !stale(b) || !may || failed || s.board.dragging() {
             return false;

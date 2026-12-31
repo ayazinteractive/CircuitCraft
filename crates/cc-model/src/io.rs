@@ -6,7 +6,8 @@ use std::{fs, io::Write, path::Path};
 
 /// The format this version writes, and the newest one it can read.
 /// 2: a pad lists its mask and paste openings; format 1 left them unsaid.
-pub const FORMAT: u32 = 2;
+/// 3: sheets used more than once, panels, dimensions. Nothing changed for a project without them.
+pub const FORMAT: u32 = 3;
 const MANIFEST: &str = "project.ccraft";
 /// While this file exists the `.tmp` files are complete and are the project; see `save`.
 const COMMITTED: &str = "save.commit";
@@ -31,6 +32,10 @@ struct Manifest {
     variants: BTreeMap<VariantId, Variant>,
     #[serde(default)]
     active_variant: Option<VariantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panel: Option<Panel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    measurements: Vec<Measurement>,
 }
 
 fn file(kind: &str, id: u128) -> String {
@@ -272,6 +277,8 @@ fn stage_all(p: &Project, dir: &Path) -> Result<(), String> {
         info: p.info.clone(),
         variants: p.variants.clone(),
         active_variant: p.active_variant,
+        panel: p.panel,
+        measurements: p.measurements.clone(),
     };
     stage(dir, MANIFEST, &manifest)
 }
@@ -295,7 +302,7 @@ pub fn check_tree(p: &Project) -> Result<(), String> {
             return Err("a sheet contains itself".into());
         }
     }
-    Ok(())
+    p.check_channels()
 }
 pub fn load(dir: &Path) -> Result<Project, String> {
     let _lock = lock(dir, false)?;
@@ -319,6 +326,8 @@ pub fn load(dir: &Path) -> Result<Project, String> {
         info: m.info,
         variants: m.variants,
         active_variant: m.active_variant,
+        panel: m.panel,
+        measurements: m.measurements,
     };
     check_tree(&p)?;
     if p.format < 2 {
@@ -426,7 +435,9 @@ mod tests {
             fs::write(a.join(n), old).unwrap();
             e
         };
-        assert!(edit(MANIFEST, "\"format\": 2", "\"format\": 99").contains("newer"));
+        assert!(
+            edit(MANIFEST, &format!("\"format\": {FORMAT}"), "\"format\": 99").contains("newer")
+        );
         assert!(edit(&sheet, "\"mirror\"", "\"foreign\": 1, \"mirror\"").contains("foreign"));
         edit("board.json", "{", "");
         assert!(load(&a).is_ok());
@@ -442,6 +453,8 @@ mod tests {
         q.name = "changed".into();
         q.sheets.insert(id, Sheet::default());
         q.sheets.get_mut(&p.root).unwrap().children.push(SheetRef {
+            repeat: 0,
+            channel: None,
             sheet: id,
             at: Pt::default(),
             size: Pt::new(1, 1),

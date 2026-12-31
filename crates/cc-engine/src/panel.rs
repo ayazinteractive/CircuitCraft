@@ -1,0 +1,318 @@
+//! Several copies of the board on one panel for the assembly house.
+use crate::outputs::write_all;
+use crate::run::{Empty, Res, bad, board, err, failed, params, parse};
+use crate::{Access, CommandSpec, Effect};
+use cc_model::*;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+params! {
+    Set { columns: Option<u32>, rows: Option<u32>, gap: Option<Nm>, rails: Option<RailsP>, turn: Option<bool>, separation: Option<Separation>, tabs: Option<TabsP>, tooling: Option<Nm>, fiducials: Option<bool>, text: Option<bool>, limit: Option<Pt> }
+    RailsP { top: Option<Nm>, bottom: Option<Nm>, left: Option<Nm>, right: Option<Nm> }
+    TabsP { width: Option<Nm>, count: Option<u32>, hole: Option<Nm>, pitch: Option<Nm> }
+    ExportP { path: PathBuf, #[serde(default)] overwrite: bool, #[serde(default)] force: bool }
+}
+/// The fields that `panel.set` and `panel.auto` share.
+macro_rules! schema {
+    ($about:literal, $more:literal, $end:literal) => {
+        concat!(
+            r#"{"type":"object","description":""#,
+            $about,
+            r#" Lengths in nm. What is left out stays as it is, or gets a default that suits the board","properties":{"#,
+            $more,
+            r#""gap":{"type":"integer","description":"Between boards and to the rails; default 0 for v_score, 2000000 for tabs"},"rails":{"type":"object","description":"Strips around the boards, 0 for none; default 5000000 at the top and bottom","properties":{"top":{"type":"integer"},"bottom":{"type":"integer"},"left":{"type":"integer"},"right":{"type":"integer"}},"additionalProperties":false},"turn":{"type":"boolean","description":"Turn every second board by 180 degrees"},"separation":{"enum":["v_score","tabs"],"description":"v_score needs a rectangular board; tabs are routed and have a row of small holes"},"tabs":{"type":"object","properties":{"width":{"type":"integer"},"count":{"type":"integer","description":"On each side; short sides get fewer"},"hole":{"type":"integer","description":"Diameter"},"pitch":{"type":"integer","description":"Between the centres of the holes"}},"additionalProperties":false},"tooling":{"type":"integer","description":"Diameter of the tooling holes, 0 for none"},"fiducials":{"type":"boolean"},"text":{"type":"boolean","description":"Name, revision and date on the rail"},"limit":{"type":"object","description":"The largest panel the fab takes, in either orientation","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}},"additionalProperties":false"#,
+            $end
+        )
+    };
+}
+macro_rules! command {
+    ($id:literal, $label:literal, $icon:literal, $effect:ident, $input:expr) => {
+        CommandSpec {
+            id: $id,
+            label: $label,
+            icon: $icon,
+            shortcut: None,
+            effect: Effect::$effect,
+            input: $input,
+        }
+    };
+}
+pub const COMMANDS: &[CommandSpec] = &[
+    command!(
+        "panel.set",
+        "Set up panel",
+        "table",
+        Edit,
+        schema!(
+            "Puts copies of the board on one panel; the answer has its size, the share that is board, and the findings.",
+            r#""columns":{"type":"integer","minimum":1},"rows":{"type":"integer","minimum":1},"#,
+            "}"
+        )
+    ),
+    command!(
+        "panel.auto",
+        "Fill panel",
+        "table",
+        Edit,
+        schema!(
+            "Puts as many boards as fit on the largest panel of the fab: limit, such as 100 x 100 mm.",
+            "",
+            r#","required":["limit"]}"#
+        )
+    ),
+    command!(
+        "panel.check",
+        "Check panel",
+        "check",
+        Read,
+        r#"{"type":"object","description":"Size and use of the panel, and what is too close to a V-score or a tab, hangs over a neighbour or does not fit","properties":{},"additionalProperties":false}"#
+    ),
+    command!(
+        "panel.remove",
+        "Remove panel",
+        "delete",
+        Edit,
+        r#"{"type":"object","description":"Back to the single board","properties":{},"additionalProperties":false}"#
+    ),
+    command!(
+        "export.panel",
+        "Export panel",
+        "gerber",
+        File,
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Folder for the panel: gerber/ with drill, paste and V-score files, assembly/ with parts list and pick and place (R1 on the second board is R1_2), docs/panel.pdf"},"overwrite":{"type":"boolean"},"force":{"type":"boolean","description":"Export even if panel.check has errors"}},"required":["path"],"additionalProperties":false}"#
+    ),
+];
+/// `None` if the command is not one of this module's.
+pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Option<Res<Value>> {
+    Some(match id {
+        "panel.set" => parse(v).and_then(|q| set(next, q)),
+        "panel.auto" => parse(v).and_then(|q| auto(next, q)),
+        "panel.check" => parse::<Empty>(v).and_then(|_| {
+            board(next)?;
+            Ok(report(&cc_fab::panel_plan(next).map_err(failed)?))
+        }),
+        "panel.remove" => parse::<Empty>(v).map(|_| {
+            if next.panel.is_some() {
+                Arc::make_mut(next).panel = None;
+            }
+            json!({})
+        }),
+        "export.panel" => parse(v).and_then(|q| export(next, q, access)),
+        _ => return None,
+    })
+}
+fn report(plan: &cc_fab::Plan) -> Value {
+    json!({"panel": plan.panel, "size": plan.size, "boards": plan.boards.len(), "utilisation": plan.used, "findings": plan.findings})
+}
+/// The panel with the given fields changed; it is not in the project yet.
+fn changed(p: &Project, q: Set) -> Res<Panel> {
+    board(p)?;
+    let mut out = match p.panel {
+        Some(old) => old,
+        None => cc_fab::panel_default(p).map_err(failed)?,
+    };
+    if let Some(s) = q.separation.filter(|s| *s != out.separation) {
+        out.separation = s;
+        out.gap = match s {
+            Separation::VScore => Nm(0),
+            Separation::Tabs => Panel::default().gap,
+        };
+    }
+    fn put<T>(to: &mut T, v: Option<T>) {
+        if let Some(v) = v {
+            *to = v;
+        }
+    }
+    put(&mut out.columns, q.columns);
+    put(&mut out.rows, q.rows);
+    put(&mut out.gap, q.gap);
+    put(&mut out.turn, q.turn);
+    put(&mut out.tooling, q.tooling);
+    put(&mut out.fiducials, q.fiducials);
+    put(&mut out.text, q.text);
+    if let Some(r) = q.rails {
+        put(&mut out.rails.top, r.top);
+        put(&mut out.rails.bottom, r.bottom);
+        put(&mut out.rails.left, r.left);
+        put(&mut out.rails.right, r.right);
+    }
+    if let Some(t) = q.tabs {
+        put(&mut out.tabs.width, t.width);
+        put(&mut out.tabs.count, t.count);
+        put(&mut out.tabs.hole, t.hole);
+        put(&mut out.tabs.pitch, t.pitch);
+    }
+    out.limit = q.limit.or(out.limit);
+    Ok(out)
+}
+fn keep(next: &mut Arc<Project>, panel: Panel) -> Res<Value> {
+    Arc::make_mut(next).panel = Some(panel);
+    // An arrangement that cannot be made is refused here.
+    Ok(report(&cc_fab::panel_plan(next).map_err(failed)?))
+}
+fn set(next: &mut Arc<Project>, q: Set) -> Res<Value> {
+    let panel = changed(next, q)?;
+    keep(next, panel)
+}
+fn auto(next: &mut Arc<Project>, q: Set) -> Res<Value> {
+    for (name, v) in [("columns", q.columns), ("rows", q.rows)] {
+        if v.is_some() {
+            return Err(bad(
+                name,
+                format!("panel.auto finds the {name} itself; use panel.set to choose them"),
+            ));
+        }
+    }
+    let limit = q.limit.ok_or_else(|| {
+        bad(
+            "limit",
+            "Give the largest panel, such as {\"x\": 100000000, \"y\": 100000000}",
+        )
+    })?;
+    let panel = changed(next, q)?;
+    let panel = cc_fab::panel_auto(next, panel, limit).map_err(failed)?;
+    keep(next, panel)
+}
+type Files = Vec<(String, Vec<u8>)>;
+/// The files of the panel, named below a folder of their own. `export.all` can add them to the rest.
+pub(crate) fn files(p: &Project, force: bool) -> Res<(cc_fab::Plan, Files)> {
+    board(p)?;
+    let (plan, files) = cc_fab::panel_files(p).map_err(failed)?;
+    if !force && let Some(first) = plan.errors().next() {
+        return Err(err(
+            "not_ready",
+            format!(
+                "The panel is not ready: {} (errors: {}); see panel.check. Or pass force: true to export anyway",
+                first.message,
+                plan.errors().count()
+            ),
+        ));
+    }
+    Ok((plan, files))
+}
+fn export(p: &Project, q: ExportP, access: &Access) -> Res<Value> {
+    let (plan, files) = files(p, q.force)?;
+    let dir = access.check(&q.path)?;
+    let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+    let files = files
+        .into_iter()
+        // Each one again: a folder inside may be a link to somewhere else.
+        .map(|(name, bytes)| Ok((access.check(&dir.join(name))?, bytes)))
+        .collect::<Res<Vec<_>>>()?;
+    write_all(&files, q.overwrite)?;
+    // An old layer next to the new ones would be sent to the fab with them.
+    let there = std::fs::read_dir(dir.join("gerber"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    let mut other: Vec<String> = there
+        .map(|f| format!("gerber/{}", f.file_name().to_string_lossy()))
+        .filter(|n| !names.contains(n))
+        .collect();
+    other.sort();
+    let mut out = report(&plan);
+    out["files"] = json!(names);
+    out["other_files"] = json!(other);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+
+    #[test]
+    fn a_panel_is_set_filled_checked_and_exported() {
+        let mut s = Session::new(samples::divider());
+        s.execute("route.auto", &json!({})).unwrap();
+        assert!(
+            s.execute("panel.check", &json!({}))
+                .unwrap_err()
+                .message
+                .contains("panel.set")
+        );
+        let depth = s.undo_depth();
+        let v = s
+            .execute(
+                "panel.set",
+                &json!({"columns": 3, "rails": {"left": 6_000_000}}),
+            )
+            .unwrap();
+        assert_eq!((v["boards"].as_u64(), s.undo_depth()), (Some(6), depth + 1));
+        let q = s.project().panel.unwrap();
+        // What was not given is the default, also inside `rails`.
+        assert_eq!(
+            (q.separation, q.rails.top, q.rails.left),
+            (Separation::VScore, Nm(5_000_000), Nm(6_000_000))
+        );
+        for (wrong, text) in [
+            (json!({"rows": 0}), "1 to 400"),
+            (json!({"rails": {"middle": 1}}), "middle"),
+            (json!({"separation": "saw"}), "v_score"),
+            (json!({"separation": "tabs", "gap": 100}), "router"),
+            (
+                json!({"separation": "tabs", "tabs": {"pitch": 500_000}}),
+                "distance",
+            ),
+        ] {
+            let e = s.execute("panel.set", &wrong).unwrap_err();
+            assert!(e.message.contains(text), "{e:?}");
+        }
+        assert_eq!(s.project().panel, Some(q));
+        assert!(
+            s.execute("panel.auto", &json!({"rows": 2}))
+                .unwrap_err()
+                .message
+                .contains("panel.set")
+        );
+        assert_eq!(
+            s.execute("panel.auto", &json!({}))
+                .unwrap_err()
+                .field
+                .as_deref(),
+            Some("limit")
+        );
+        let limit = json!({"limit": {"x": 100_000_000, "y": 100_000_000}, "separation": "tabs"});
+        let v = s.execute("panel.auto", &limit).unwrap();
+        assert!(
+            v["boards"].as_u64() >= Some(2) && v["utilisation"].as_f64() > Some(0.4),
+            "{v}"
+        );
+        assert_eq!(s.project().panel.unwrap().gap, Nm(2_000_000));
+
+        // It is in the file, and a project without a panel does not mention one.
+        let dir = std::env::temp_dir().join(format!("cc-panel-{}", std::process::id()));
+        let saved = s.execute("project.save", &json!({"path": dir.join("p")}));
+        saved.unwrap();
+        assert_eq!(io::load(&dir.join("p")).unwrap().panel, s.project().panel);
+        let out = json!({"path": dir.join("fab")});
+        let v = s.execute("export.panel", &out).unwrap();
+        assert!(
+            v["files"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("gerber/drill-npth.drl")),
+            "{v}"
+        );
+        assert_eq!(s.execute("export.panel", &out).unwrap_err().code, "exists");
+        // Too large for the fab.
+        s.execute("panel.set", &json!({"rows": 9})).unwrap();
+        let mut out = json!({"path": dir.join("fab"), "overwrite": true});
+        let e = s.execute("export.panel", &out).unwrap_err();
+        assert!(
+            e.code == "not_ready" && e.message.contains("larger than"),
+            "{e:?}"
+        );
+        out["force"] = json!(true);
+        std::fs::write(dir.join("fab/gerber/v-score.gbr"), "old").unwrap();
+        let v = s.execute("export.panel", &out).unwrap();
+        assert_eq!(v["other_files"], json!(["gerber/v-score.gbr"]));
+        s.execute("panel.remove", &json!({})).unwrap();
+        s.execute("project.save", &json!({"path": dir.join("q")}))
+            .unwrap();
+        let text = std::fs::read_to_string(dir.join("q/project.ccraft")).unwrap();
+        assert!(!text.contains("panel"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

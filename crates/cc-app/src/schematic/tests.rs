@@ -217,6 +217,8 @@ fn hierarchy_survives_cycles_and_lost_sheets() {
         ..Default::default()
     };
     let link = |sheet| SheetRef {
+        repeat: 0,
+        channel: None,
         sheet: SheetId(sheet),
         at: Pt::default(),
         size: Pt::default(),
@@ -487,6 +489,9 @@ fn the_filter_looks_into_closed_groups() {
     let d = Derived {
         nets: cc_net::extract(&project).0,
         findings: vec![],
+        flat: project.clone(),
+        uses: project.uses(),
+        channel: None,
         project,
     };
     let closed = ["g:parts".to_string()].into();

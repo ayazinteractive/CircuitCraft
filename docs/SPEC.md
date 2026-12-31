@@ -243,7 +243,7 @@ Rule: **an agent can do everything a human can do.** A test verifies that every 
 
 ### 8.2 ACP
 
-- `agent-client-protocol` (Apache-2.0, 5.x) is used; protocol version 1. File system and terminal capabilities are not advertised.
+- `cc-agent` speaks the protocol itself, version 1, without a crate. File system and terminal capabilities are not advertised.
 - Agent discovery: `claude-agent-acp`, `codex-acp`, `opencode acp`. If one is not installed, the install command is shown; it
   is not installed.
 - We hold no credentials. If sign-in is needed, the agent's own method is shown.

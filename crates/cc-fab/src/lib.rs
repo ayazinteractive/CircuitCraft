@@ -8,6 +8,7 @@ mod ipc2581;
 mod ipc356;
 mod layers;
 mod odb;
+mod panel;
 mod pdf;
 mod picture;
 mod schematic;
@@ -23,6 +24,7 @@ pub use ipc356::ipc356;
 pub use ipc2581::ipc2581;
 pub use layers::board_layers;
 pub use odb::{odb, odb_tgz};
+pub use panel::{Plan, panel_auto, panel_default, panel_files, panel_plan};
 pub use picture::{Shot, board_svg, sheet_svg};
 pub use sheet::{pdf, title, variant};
 use std::collections::{BTreeMap, BTreeSet};
@@ -359,8 +361,9 @@ fn art(p: &Project) -> Result<Art<'_>, String> {
         edges,
     })
 }
-fn is_fitted(f: &Placed, absent: &BTreeSet<SymbolId>) -> bool {
-    f.symbol.is_none_or(|s| !absent.contains(&s))
+/// Is the part assembled? `absent` comes from `not_fitted`; a part without a symbol says it itself.
+pub fn is_fitted(f: &Placed, absent: &BTreeSet<SymbolId>) -> bool {
+    f.symbol.map_or(!f.not_fitted, |s| !absent.contains(&s))
 }
 /// An old or missing fill would plot a board without its pours.
 fn check_fills(b: &Board) -> Result<(), String> {
@@ -408,9 +411,11 @@ pub fn facts(p: &Project) -> Result<Facts, String> {
 
 pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
     let art = art(p)?;
+    check_fills(art.b)?;
+    plots(&art, &not_fitted(p))
+}
+fn plots(art: &Art, absent: &BTreeSet<SymbolId>) -> Result<Vec<(String, Vec<u8>)>, String> {
     let (b, copper) = (art.b, &art.copper);
-    check_fills(b)?;
-    let absent = not_fitted(p);
     let mut out = Vec::new();
     let n = copper.len();
     let mut targets: Vec<(LayerId, String, String)> = copper
@@ -454,7 +459,7 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
     }
     for (layer, name, function) in targets {
         let mut plot = Plot::default();
-        let all = features(&art, &absent, layer)?;
+        let all = features(art, absent, layer)?;
         let polys = all.iter().filter_map(|f| match f.shape {
             Shape::Fill(q) => Some(q.clone()),
             _ => None,
@@ -598,6 +603,7 @@ mod tests {
             back,
             locked: false,
             nets: BTreeMap::new(),
+            not_fitted: false,
         };
         let layer = |id, kind| Layer {
             id,

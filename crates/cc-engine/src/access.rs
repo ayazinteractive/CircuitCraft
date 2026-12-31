@@ -3,12 +3,15 @@ use crate::{CommandError, Effect, commands, run::err};
 use cc_model::Cancel;
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, atomic::AtomicUsize};
 
 #[derive(Clone, Debug, Default)]
 pub struct Access {
     /// `None`: unlimited (the user's own action). Otherwise only inside these directories.
     pub roots: Option<Vec<PathBuf>>,
     pub cancel: Cancel,
+    /// Simulations done and to do, for whoever waits.
+    pub progress: Arc<[AtomicUsize; 2]>,
 }
 impl Access {
     /// Returns the path with symlinks resolved; fails if it is outside the limit.

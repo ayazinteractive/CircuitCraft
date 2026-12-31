@@ -547,10 +547,11 @@ fn relabel(p: &mut Project, before: &PadNets, log: &mut Vec<String>) {
 pub fn update_board(p: &mut Project) -> Vec<String> {
     let mut log = Vec::new();
     // The units of a component share a footprint; it is kept under the symbol that stands for them.
-    let leads = p.leads();
+    let drawn = p.expanded().into_owned();
+    let leads = drawn.leads();
     let lead = |id: SymbolId| leads.get(&id).copied().unwrap_or(id);
     let mut pins: HashMap<SymbolId, BTreeMap<String, NetName>> = HashMap::new();
-    for net in extract(p).0 {
+    for net in extract(&drawn).0 {
         for (_, r) in net.pins {
             pins.entry(lead(r.symbol))
                 .or_default()
@@ -558,7 +559,7 @@ pub fn update_board(p: &mut Project) -> Vec<String> {
         }
     }
     let mut want: BTreeMap<SymbolId, (String, Footprint)> = BTreeMap::new();
-    let symbols = p.sheets.values().flat_map(|s| &s.symbols);
+    let symbols = drawn.sheets.values().flat_map(|s| &s.symbols);
     for (&id, s) in symbols.filter(|x| lead(*x.0) == *x.0) {
         if let Some(f) = p.parts.get(&s.part).and_then(|q| q.footprint.clone()) {
             want.insert(id, (s.designator.clone(), f));
@@ -646,6 +647,7 @@ pub fn update_board(p: &mut Project) -> Vec<String> {
                 back: false,
                 locked: false,
                 nets: pins.remove(&id).unwrap_or_default(),
+                not_fitted: false,
             },
         );
         y += h + GAP;

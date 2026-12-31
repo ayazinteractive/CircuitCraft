@@ -337,6 +337,8 @@ fn checks(ui: &mut Ui, s: &mut AppState) {
         }
         return;
     }
+    let assistant = crate::chat::installed(s);
+    let mut ask = None;
     let all = &s.board.findings;
     if all.is_empty() {
         dock::note(ui, Tone::Good, "The board follows the design rules.");
@@ -402,6 +404,9 @@ fn checks(ui: &mut Ui, s: &mut AppState) {
                 let at = format!("{:.3}, {:.3} mm", at.x.to_mm(), at.y.to_mm());
                 forms::info_row(ui, "Position", &at);
             }
+            if assistant && forms::push_button(ui, "Ask about this", false) {
+                ask = Some(format!("DRC {}: {}. Between: {names}", f.code, f.message));
+            }
         });
     }
     local(|l| {
@@ -410,6 +415,9 @@ fn checks(ui: &mut Ui, s: &mut AppState) {
     });
     if let Some(i) = hit {
         show_finding(s, i);
+    }
+    if let Some(finding) = ask {
+        crate::chat::ask_about(ui.ctx(), s, &finding);
     }
 }
 /// The items of a finding by name, such as "R2.1, track".

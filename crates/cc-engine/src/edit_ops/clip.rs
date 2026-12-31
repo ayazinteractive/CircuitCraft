@@ -215,6 +215,22 @@ pub fn paste(
     sheet: Option<SheetId>,
 ) -> Res<Value> {
     // The clip as a project of its own: its bounds and its sheet tree are read with the same code.
+    let mut clip = clip;
+    let inside: BTreeSet<SheetId> = clip.sheets.keys().copied().collect();
+    // Another use of a sheet that is not in the clip stays one, if that sheet is here.
+    let mut again: BTreeMap<SheetId, SheetId> = BTreeMap::new();
+    for (id, s) in &mut clip.sheets {
+        if let Some(of) = s.same_as.filter(|of| !inside.contains(of)) {
+            if clip.from != next.root || !next.sheets.contains_key(&of) {
+                return Err(wrong(format!(
+                    "{} is another use of a sheet that is not here; copy that sheet too",
+                    s.name
+                )));
+            }
+            s.same_as = None;
+            again.insert(*id, of);
+        }
+    }
     let top = SheetId::new();
     let mut from = Project {
         root: top,
@@ -321,6 +337,12 @@ pub fn paste(
                 return Err(wrong("Two symbols have the same id"));
             }
         }
+        let mut fresh: BTreeMap<SheetId, SheetId> = BTreeMap::new();
+        for (old, of) in again {
+            if let Some(new) = sheet_ids.get(&old) {
+                fresh.insert(*new, of);
+            }
+        }
         for (id, s) in sheets {
             let to = if id == target {
                 sheet_mut(p, Some(target))?.1
@@ -328,6 +350,10 @@ pub fn paste(
                 p.sheets.entry(id).or_insert(Sheet {
                     name: s.name,
                     paper: s.paper,
+                    same_as: match s.same_as {
+                        Some(of) => sheet_ids.get(&of).copied(),
+                        None => fresh.get(&id).copied(),
+                    },
                     ..Default::default()
                 })
             };
@@ -370,6 +396,7 @@ pub fn paste(
             to.junctions.extend(s.junctions);
             to.no_connects.extend(s.no_connects);
         }
+        p.check_channels().map_err(wrong)?;
     }
     if sel.on_board()
         && let Some(mut b) = from.board

@@ -2,21 +2,24 @@
 mod access;
 mod agent_ops;
 mod board_ops;
+mod channels;
 mod edit_ops;
 mod import;
 mod layout;
 mod library;
 mod outputs;
+mod panel;
 mod parts;
 mod rules;
 mod run;
 mod sheets;
+mod sim_ops;
 mod table;
 mod tracks;
 mod variants;
 pub use access::{Access, effect};
 use cc_model::Project;
-pub use layout::{default_limits, unplaced};
+pub use layout::{default_limits, exposed_pads, unplaced};
 use serde_json::Value;
 use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +118,7 @@ impl Session {
         let mut next = self.project.clone();
         let mut out = run::run(id, params, &mut next, self.revision + 1, access)?;
         layout::follow(id, &self.project, &mut next, &mut out)?;
+        layout::redraw(&self.project, &mut next, &mut out);
         // These leave fresh fills behind.
         if ![
             "pour.fill",
@@ -124,7 +128,15 @@ impl Session {
         ]
         .contains(&id)
         {
+            let was = zones_wait(&self.project);
             expire_fills(&self.project, &mut next);
+            // Said once, by the step that made them old; in the app they are poured by themselves after it.
+            if !was
+                && zones_wait(&next)
+                && let Some(o) = out.as_object_mut()
+            {
+                o.insert("stale_zones".into(), layout::STALE.into());
+            }
         }
         if !Arc::ptr_eq(&next, &self.project) && next != self.project {
             self.commit(next);
@@ -159,6 +171,11 @@ impl Session {
                 e
             })?);
         }
+        if !zones_wait(&work.project) {
+            for o in out.iter_mut().filter_map(Value::as_object_mut) {
+                o.remove("stale_zones");
+            }
+        }
         if work.project != self.project {
             self.commit(work.project);
             // The working revision, not the step count: the fills' `filled_at` depends on it.
@@ -166,6 +183,18 @@ impl Session {
         }
         Ok(out)
     }
+}
+/// Is there a zone whose copper is missing or old?
+pub(crate) fn zones_wait(p: &Project) -> bool {
+    let zones = p.board.iter().flat_map(|b| b.zones.values());
+    zones
+        .into_iter()
+        .any(|z| !z.keepout && z.filled_at.is_none())
+}
+/// Drawings that take room from the zones.
+fn solid(b: &cc_model::Board) -> impl Iterator<Item = (&cc_model::ShapeId, &cc_model::Drawing)> {
+    let cuts = |l: cc_model::LayerId| l <= cc_model::B_CU || l == cc_model::EDGE;
+    b.drawings.iter().filter(move |d| cuts(d.1.layer))
 }
 /// If copper, outline or rules changed, every fill is stale.
 fn expire_fills(old: &Project, next: &mut Arc<Project>) {
@@ -182,7 +211,7 @@ fn expire_fills(old: &Project, next: &mut Arc<Project>) {
                 && a.outline == b.outline
                 && a.layers == b.layers
                 && a.zones == b.zones
-                && a.drawings == b.drawings
+                && solid(a).eq(solid(b))
         });
     if !same && let Some(b) = &mut Arc::make_mut(next).board {
         for z in b.zones.values_mut() {
@@ -198,10 +227,15 @@ pub fn commands() -> &'static [CommandSpec] {
             edit_ops::COMMANDS,
             board_ops::COMMANDS,
             parts::COMMANDS,
+            library::COMMANDS,
             outputs::COMMANDS,
+            panel::COMMANDS,
             import::COMMANDS,
             variants::COMMANDS,
             layout::COMMANDS,
+            sim_ops::COMMANDS,
+            channels::COMMANDS,
+            layout::MORE,
         ]
         .concat()
     });

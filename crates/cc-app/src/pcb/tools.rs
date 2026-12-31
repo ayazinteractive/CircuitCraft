@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Every tool: its id, its name, and what to do with it in one or two sentences.
-const TOOLS: [(&str, &str, &str); 18] = [
+const TOOLS: [(&str, &str, &str); 19] = [
     ("select", "Select", ""),
     (
         "place",
@@ -86,6 +86,11 @@ const TOOLS: [(&str, &str, &str); 18] = [
         "Measure",
         "Click two points. On copper it also shows the space between the two shapes.",
     ),
+    (
+        "dimension",
+        "Dimension",
+        "Click what to measure, then where the figure goes. Ends on pads, holes, vias, parts and corners of the board follow them.",
+    ),
 ];
 
 /// What the tools remember between uses.
@@ -115,7 +120,18 @@ pub struct Options {
     target: Nm,
     /// The length the last `route.tune` reported, and the project it is true for.
     pub tuned: Option<(Arc<Project>, NetName, Nm)>,
+    /// One of `DIMENSIONS`, and the height of the figure.
+    dimension: (usize, Nm),
+    /// The project with the dimension being drawn, and what it was worked out for.
+    shown: Option<(Arc<Project>, Value, Option<Arc<Project>>)>,
 }
+const DIMENSIONS: [(&str, &str); 5] = [
+    ("aligned", "Shortest distance"),
+    ("horizontal", "Horizontal"),
+    ("vertical", "Vertical"),
+    ("radius", "Radius"),
+    ("hole", "Hole diameter"),
+];
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -134,6 +150,8 @@ impl Default for Options {
             ring: Nm(0),
             target: Nm(0),
             tuned: None,
+            dimension: (0, Nm(1_000_000)),
+            shown: None,
         }
     }
 }
@@ -164,6 +182,7 @@ pub fn stop(s: &mut AppState) {
 /// Works out the width of the next track, so the preview shows what the command will draw.
 pub fn prepare(s: &mut AppState) {
     s.board.width = Nm(0);
+    s.board.round = local(|l| l.tools.dimension.0 > 2);
     s.board.no_hint = local(|l| l.tools.popup.is_some());
     if s.board.draft.is_empty() {
         local(|l| l.tools.leg = None);
@@ -223,6 +242,36 @@ fn rule_width(p: &Project, b: &Board, net: &Option<NetName>, l: LayerId, at: Pt)
     b.tracks.values().next().map(|t| t.width)
 }
 
+fn dimension(points: &[Pt]) -> Option<Value> {
+    let (kind, height) = local(|l| l.tools.dimension);
+    let (at, ends) = points.split_last()?;
+    let mut q =
+        json!({"kind": DIMENSIONS.get(kind)?.0, "from": ends.first()?, "at": at, "height": height});
+    if let Some(to) = ends.get(1) {
+        q["to"] = json!(to);
+    }
+    Some(q)
+}
+/// Shows the dimension being drawn as the last click would leave it: the command itself runs on a copy.
+pub fn preview(s: &mut AppState) {
+    let ready = s.board.tool == "dimension" && s.board.draft.len() == s.board.ends();
+    let Some(at) = s.board.cursor.filter(|_| ready) else {
+        local(|l| l.tools.shown = None);
+        return;
+    };
+    let Some(q) = dimension(&[s.board.draft.as_slice(), &[at]].concat()) else {
+        return;
+    };
+    let p = s.session.project().clone();
+    let known = local(|l| l.tools.shown.take()).filter(|x| Arc::ptr_eq(&x.0, &p) && x.1 == q);
+    let shown = known.map(|x| x.2).unwrap_or_else(|| {
+        let mut copy = s.session.clone();
+        copy.execute("board.dimension", &q).ok()?;
+        Some(copy.project().clone())
+    });
+    s.board.preview = shown.clone();
+    local(|l| l.tools.shown = Some((p, q, shown)));
+}
 fn text_drawing(at: Pt) -> Drawing {
     local(|l| {
         let (o, rot) = (&l.tools, Angle(0));
@@ -481,6 +530,11 @@ pub fn apply(s: &mut AppState, e: Event) {
                 json!({"layer": layer, "width": width, "kind": kind}),
             );
         }
+        Event::Dimension(points) => {
+            if let Some(q) = dimension(&points) {
+                s.run("board.dimension", q);
+            }
+        }
         Event::Area(ring) => area(s, ring),
         Event::Menu(id) => drop(action(s, &id)),
     }
@@ -682,6 +736,18 @@ pub fn options(ui: &mut Ui, s: &mut AppState, b: &Board) {
             let mut r = Some(o.ring);
             if length_row(ui, "Copper ring", &mut r) {
                 o.ring = r.filter(|r| r.0 >= 0).unwrap_or(o.ring);
+            }
+        }
+        "dimension" => {
+            let names = DIMENSIONS.map(|d| d.1);
+            if forms::choice_row(ui, "Measure", &names, &mut o.dimension.0) {
+                s.board.draft.clear();
+            }
+            let mut h = Some(o.dimension.1);
+            if length_row(ui, "Text height", &mut h) {
+                o.dimension.1 = h
+                    .filter(|h| (100_000..=50_000_000).contains(&h.0))
+                    .unwrap_or(o.dimension.1);
             }
         }
         "measure" => {

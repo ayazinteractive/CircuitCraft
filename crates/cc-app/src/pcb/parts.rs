@@ -279,9 +279,10 @@ pub fn poll(ctx: &egui::Context, s: &mut AppState) {
 pub fn similar(s: &mut AppState, how: &str) {
     let p = s.session.project().clone();
     let Some(b) = &p.board else { return };
+    let flat = p.expanded();
     let value = |f: &Placed| {
         let id = f.symbol?;
-        let y = p.sheets.values().find_map(|x| x.symbols.get(&id))?;
+        let y = flat.sheets.values().find_map(|x| x.symbols.get(&id))?;
         y.fields.get("value").cloned()
     };
     let mut out: BTreeSet<Item> = s.board.selected.iter().cloned().collect();

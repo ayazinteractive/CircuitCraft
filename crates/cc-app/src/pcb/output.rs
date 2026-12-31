@@ -46,6 +46,18 @@ fn folder(s: &AppState) -> Result<PathBuf, String> {
     let name = safe_name(&s.session.project().name);
     Ok(home.join("Documents/CircuitCraft").join(name).join("fab"))
 }
+/// The folder that was typed; empty is the project's own, with this name.
+pub fn chosen(s: &AppState, typed: &str, own: &str) -> Result<PathBuf, String> {
+    let path = match typed.trim() {
+        "" => folder(s)?.with_file_name(own),
+        t => match t.strip_prefix("~/").zip(std::env::home_dir()) {
+            Some((rest, home)) => home.join(rest),
+            None => t.into(),
+        },
+    };
+    let full = path.is_absolute().then_some(path);
+    full.ok_or("Enter a full path, such as ~/Desktop/board".into())
+}
 
 const CONFIRM: Duration = Duration::from_secs(10);
 /// A single export into the project's folder.
@@ -68,14 +80,36 @@ pub fn export(s: &mut AppState, id: &str) -> Result<String, String> {
     if id == "export.pdf" {
         params["what"] = json!("both");
     }
-    s.session.execute(id, &params).map_err(|e| {
+    let v = s.session.execute(id, &params).map_err(|e| {
         if e.code != "exists" {
             return e.message;
         }
         local(|l| l.confirm = Some((id.into(), now + CONFIRM)));
+        if id == "export.kicad_pcb" {
+            // Overwriting takes all three, also those someone has changed in KiCad.
+            return format!(
+                "{name}.kicad_pcb exists already. Click again within 10 seconds to replace it, and with it {name}.kicad_pro and {name}.kicad_dru with their design rules."
+            );
+        }
         "the file already exists. Click again within 10 seconds to overwrite it.".into()
     })?;
-    Ok(format!("Exported: {}", path.display()))
+    // The 3D view reads the path between "Exported: " and what `kept` adds.
+    Ok(format!("Exported: {}{}", path.display(), kept(&v)))
+}
+/// The files the command left as they were, and what that means, as sentences after the result.
+fn kept(reply: &serde_json::Value) -> String {
+    let files = reply["kept"].as_array().into_iter().flatten();
+    let names: Vec<_> = files
+        .filter_map(|v| std::path::Path::new(v.as_str()?).file_name()?.to_str())
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    // The note of the reply says the same with the parameters of the command.
+    format!(
+        ". Not replaced, because it was made or changed elsewhere: {}. KiCad checks with the rules in it",
+        names.join(", ")
+    )
 }
 
 const FILES: [(&str, &str); 8] = [
@@ -114,20 +148,9 @@ fn without_model(reply: &serde_json::Value) -> String {
     format!(". Parts without a readable 3D model: {}", names.join(", "))
 }
 fn write(s: &mut AppState, form: &mut Form, go: Go) {
-    let path = match form.folder.trim() {
-        "" => folder(s),
-        t => Ok(match t.strip_prefix("~/").zip(std::env::home_dir()) {
-            Some((rest, home)) => home.join(rest),
-            None => t.into(),
-        }),
-    };
     (form.problem, form.done) = (None, None);
-    let path = match path {
-        Ok(p) if p.is_absolute() => p,
-        Ok(_) => {
-            form.problem = Some(("Enter a full path, such as ~/Desktop/board".into(), None));
-            return;
-        }
+    let path = match chosen(s, &form.folder, "fab") {
+        Ok(p) => p,
         Err(e) => {
             form.problem = Some((e, None));
             return;
@@ -151,14 +174,15 @@ fn write(s: &mut AppState, form: &mut Form, go: Go) {
     match s.session.execute(id, &params) {
         Ok(v) if go.one.is_some() => {
             let to = params["path"].as_str().unwrap_or_default();
-            form.done = Some(format!("Written: {to}{}", without_model(&v)));
+            form.done = Some(format!("Written: {to}{}{}", without_model(&v), kept(&v)));
         }
         Ok(v) => {
             let n = v["files"].as_array().map_or(0, Vec::len);
             form.done = Some(format!(
-                "{n} files written to {}{}",
+                "{n} files written to {}{}{}",
                 path.display(),
-                without_model(&v)
+                without_model(&v),
+                kept(&v)
             ));
         }
         Err(e) => {
@@ -172,7 +196,7 @@ fn write(s: &mut AppState, form: &mut Form, go: Go) {
             };
             let text = match e.code.as_str() {
                 "exists" if go.one.is_some() => "This file is already in the folder.".into(),
-                "exists" => "The folder already holds output files.".into(),
+                "exists" => "The folder already holds output files. Replacing them also replaces the KiCad project and rules files in it, with any change made there.".into(),
                 "not_ready" => {
                     "The board still has design rule errors or missing connections.".into()
                 }
@@ -277,6 +301,10 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
         dock::section(ui, "Single files for the fab or the assembler", |ui| {
             ui.add_enabled_ui(!stale(b), |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if forms::push_button(ui, "Panel…", false) {
+                        crate::panel::ask();
+                        leave = true;
+                    }
                     for (label, id, end) in SINGLE {
                         if forms::push_button(ui, label, false) {
                             go = Some(Go {
@@ -318,6 +346,12 @@ mod tests {
             "assembly/board.step: U3 is not in it, no file"
         ]);
         assert!(without_model(&json!({"left_out": left})).ends_with("3D model: U3"));
+    }
+    #[test]
+    fn a_kept_file_is_named() {
+        let v = json!({"files": [], "kept": ["/a/b.kicad_pro"], "note": "x"});
+        assert!(kept(&v).contains("elsewhere: b.kicad_pro."), "{}", kept(&v));
+        assert_eq!(kept(&json!({"files": []})), "");
     }
     #[test]
     fn asks_before_it_writes_a_bad_board_or_over_files() {

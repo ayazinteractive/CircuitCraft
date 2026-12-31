@@ -281,17 +281,13 @@ fn mark(pdf: &mut Pdf, (x, y): P, r: f64, n: usize) {
         one((n / 6 - 1) % 6, r * 0.5);
     }
 }
-/// The edge with its size, a mark on every hole and the table of the marks.
-fn drills(pdf: &mut Pdf, art: &Art, v: View, size: P) {
-    let mut edge: Vec<Pt> = Vec::new();
-    for d in &art.edges {
-        drawing(pdf, v, d, INK, true);
-        edge.extend(trace(&d.kind).into_iter().flatten());
-    }
-    let (lo, hi) = bounds(edge.iter()).unwrap_or_default();
+pub(crate) fn length(n: Nm) -> String {
+    format!("{} mm", crate::handoff::mm(n))
+}
+/// Width and height above and left of a box; `out` is how far outside it, in paper millimetres.
+pub(crate) fn size_lines(pdf: &mut Pdf, v: View, (lo, hi): (Pt, Pt), out: f64) {
     let ((x0, y0), (x1, y1)) = (v.at(lo), v.at(hi));
-    let text = |n: Nm| format!("{} mm", crate::handoff::mm(n));
-    let (x, y) = (x0 - 3.0, y0 - 3.0);
+    let (x, y) = (x0 - out, y0 - out);
     let style = Style::new(2.6, DIM).anchor(0, 1);
     for (a, b, back, turn) in [
         ((x0, y), (x1, y), (0.0, 2.0), 0.0),
@@ -316,8 +312,18 @@ fn drills(pdf: &mut Pdf, art: &Art, v: View, size: P) {
         } else {
             ((middle.0 - 0.4, middle.1), hi.y - lo.y)
         };
-        pdf.text(at, &text(n), Style { rot: turn, ..style });
+        pdf.text(at, &length(n), Style { rot: turn, ..style });
     }
+}
+/// The edge with its size, a mark on every hole and the table of the marks.
+fn drills(pdf: &mut Pdf, art: &Art, v: View, size: P) {
+    let mut edge: Vec<Pt> = Vec::new();
+    for d in &art.edges {
+        drawing(pdf, v, d, INK, true);
+        edge.extend(trace(&d.kind).into_iter().flatten());
+    }
+    let (lo, hi) = bounds(edge.iter()).unwrap_or_default();
+    size_lines(pdf, v, (lo, hi), 3.0);
     let all = holes(art.b, &art.copper).unwrap_or_default();
     let mut kinds = std::collections::BTreeMap::new();
     for h in &all {
@@ -356,7 +362,7 @@ fn drills(pdf: &mut Pdf, art: &Art, v: View, size: P) {
             continue;
         }
         mark(pdf, (x + 1.4, y), 1.2, n);
-        pdf.text((x + 5.0, y), &text(*tool), small);
+        pdf.text((x + 5.0, y), &length(*tool), small);
         pdf.text((x + 19.0, y), &format!("{} x", found.len()), small);
         let mut kind = String::from(if *bare { "not plated" } else { "plated" });
         if (*from, *to) != (0, art.copper.len() - 1) {

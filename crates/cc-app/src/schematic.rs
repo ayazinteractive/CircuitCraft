@@ -28,11 +28,16 @@ const PARTS: [(&str, &str, &str); 5] = [
 /// Data derived from the project; recomputed only when the project changes.
 struct Derived {
     project: Arc<Project>,
+    /// Pins as in `flat`; wires as they are drawn, for the channels on view.
     nets: Vec<cc_net::Net>,
+    /// Every channel written out, and the uses it has.
+    flat: Arc<Project>,
+    uses: Vec<Use>,
+    channel: Option<SheetId>,
     findings: Vec<Finding>,
 }
-/// The project as it is and with its active variant applied.
-type Shown = (Arc<Project>, Arc<Project>);
+/// The project as it is, the sheet and channel on view, and the project with its active variant and names of the channel.
+type Shown = (Arc<Project>, (SheetId, Option<SheetId>), Arc<Project>);
 /// View state kept in egui memory between frames.
 #[derive(Default)]
 struct Local {
@@ -210,7 +215,11 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
         }
         "menu.power" | "menu.align" => s.schematic.menu = id.into(),
         "sheet.up" => {
-            if let Some(up) = parent(s.session.project(), s.schematic.sheet) {
+            let p = s.session.project().clone();
+            let uses = p.uses();
+            let here = channel(&uses, s.schematic.sheet, s.schematic.channel);
+            let up = here.and_then(|u| u.parent).map(|x| x.0);
+            if let Some(up) = up.or_else(|| parent(&p, s.schematic.sheet)) {
                 go_to(s, up);
             }
         }
@@ -273,11 +282,11 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
 }
 /// The footprint of the only selected symbol, if the board has it.
 fn on_board(s: &AppState) -> Option<(FootprintId, Pt)> {
-    let [id] = symbols(&s.schematic.selected)[..] else {
+    let [id] = in_channel(s, &symbols(&s.schematic.selected))[..] else {
         return None;
     };
     let p = s.session.project();
-    let id = p.footprint_of(id)?;
+    let id = p.expanded().footprint_of(id)?;
     Some((id, p.board.as_ref()?.footprints.get(&id)?.at))
 }
 fn show_on_board(s: &mut AppState) {
@@ -340,6 +349,7 @@ fn set_tool(s: &mut AppState, tool: &str) {
     (c.ghost, c.ghost_part, c.ghost_sheet, c.source) = (None, None, None, None);
     (c.ghost_unit, c.ghost_name, c.ghost_rest) = (0, None, false);
     c.name.clear();
+    c.same_as = None;
 }
 /// Starts placing: `id` is a project part id, the name of a built-in part or "Library:Symbol".
 fn pick(s: &mut AppState, id: &str, footprint: Option<String>) {
@@ -369,7 +379,7 @@ fn pick(s: &mut AppState, id: &str, footprint: Option<String>) {
             s.schematic.ghost_rot = Angle(0);
             s.schematic.source = Some((id.into(), footprint));
         }
-        Err(e) => s.notice = Some(e),
+        Err(e) => s.fail(e),
     }
 }
 /// The units of the part that a component does not have yet.
@@ -472,7 +482,7 @@ fn start_paste(s: &mut AppState, text: &str) {
             s.schematic.ghost_sheet = Some(trial.project().clone());
             s.schematic.name = text.into();
         }
-        Err(e) => s.notice = Some(e.message),
+        Err(e) => s.fail(e.message),
     }
 }
 fn copy(ctx: &egui::Context, s: &mut AppState) -> bool {
@@ -547,7 +557,10 @@ fn handle(s: &mut AppState, sheet: SheetId, e: Event) {
         }
         Event::Sheet { at, size } => {
             let name = s.schematic.name.clone();
-            let p = json!({"name": name, "at": at, "size": size, "parent": sheet});
+            let mut p = json!({"name": name, "at": at, "size": size, "parent": sheet});
+            if let Some(of) = s.schematic.same_as {
+                p["same_as"] = json!(of);
+            }
             if s.run("schematic.sheet_add", p).is_some() {
                 set_tool(s, "select");
             }
@@ -695,8 +708,52 @@ fn keys(ui: &egui::Ui, s: &mut AppState, l: &mut Local) {
         }
     }
 }
-fn go_to(s: &mut AppState, id: SheetId) {
-    s.schematic.sheet = id;
+/// The use of a sheet that is on view: the chosen one, else the first.
+fn channel(uses: &[Use], sheet: SheetId, chosen: Option<SheetId>) -> Option<&Use> {
+    let mut own = uses.iter().filter(|u| u.drawing == sheet);
+    let first = own.clone().next();
+    own.find(|u| Some(u.id) == chosen).or(first)
+}
+/// The symbols as the channel on view has them.
+fn in_channel(s: &AppState, ids: &[SymbolId]) -> Vec<SymbolId> {
+    let p = s.session.project();
+    if !p.has_channels() {
+        return ids.to_vec();
+    }
+    let uses = p.uses();
+    let here = channel(&uses, s.schematic.sheet, s.schematic.channel);
+    let of = |id: &SymbolId| here.map_or(*id, |u| u.symbol(*id));
+    ids.iter().map(of).collect()
+}
+fn copy_layout(s: &mut AppState, from: &str) {
+    let Some(v) = s.run("board.copy_layout", json!({"from": from})) else {
+        return;
+    };
+    let len = |k: &str| v[k].as_array().map_or(0, Vec::len);
+    let mut text = format!(
+        "Copied the layout of {} to {} channels.",
+        from,
+        len("copied")
+    );
+    for (k, what) in [
+        ("left_out", "nets have copper that did not fit"),
+        ("overlaps", "pairs of parts overlap"),
+        ("clashes", "places break a clearance"),
+        ("locked", "locked parts stayed"),
+        ("not_on_board", "parts are not on the board yet"),
+    ] {
+        if len(k) > 0 {
+            text += &format!("\n{} {what}", len(k));
+        }
+    }
+    s.notice = Some(text);
+}
+/// Opens a sheet. Another use of a sheet, or a channel of it, opens the drawing with the names of that channel.
+pub(crate) fn go_to(s: &mut AppState, id: SheetId) {
+    let p = s.session.project();
+    let drawing = p.uses().iter().find(|u| u.id == id).map(|u| u.drawing);
+    let known = drawing.unwrap_or_else(|| p.drawing(id));
+    (s.schematic.sheet, s.schematic.channel) = (known, drawing.map(|_| id));
     s.schematic.selected.clear();
     s.schematic.draft.clear();
     (s.schematic.fitted, s.schematic.page) = (false, false);
@@ -729,9 +786,6 @@ fn status(s: &AppState, l: &Local, d: &Derived) -> Vec<Status> {
     };
     let mut out = vec![entry("erc", text, tone)];
     let p = &d.project;
-    if let Some(v) = p.active_variant.and_then(|id| p.variants.get(&id)) {
-        out.push(entry("variant", format!("Variant {}", v.name), Tone::Plain));
-    }
     let selected = movable(&s.schematic.selected).len();
     if selected > 0 {
         out.push(entry("", format!("{selected} selected"), Tone::Plain));
@@ -747,6 +801,16 @@ fn status(s: &AppState, l: &Local, d: &Derived) -> Vec<Status> {
     // 100 %: ten points for a millimetre.
     let zoom = format!("{:.0}%", s.schematic.view.scale * 1e7);
     out.push(entry("fit", zoom, Tone::Plain));
+    // Last, where nothing that comes and goes moves it.
+    let own = d.uses.iter().filter(|u| u.drawing == s.schematic.sheet);
+    let all = own.count();
+    if let Some(u) = channel(&d.uses, s.schematic.sheet, s.schematic.channel).filter(|_| all > 1) {
+        let text = format!("Channel {} of {all}", u.name);
+        out.push(entry("menu.channel", text, Tone::Plain));
+    }
+    if let Some(v) = p.active_variant.and_then(|id| p.variants.get(&id)) {
+        out.push(entry("variant", format!("Variant {}", v.name), Tone::Plain));
+    }
     out
 }
 
@@ -766,15 +830,27 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     }
     s.schematic.grid_off = !s.prefs.schematic_grid;
     let derived = match &l.derived {
-        Some(d) if Arc::ptr_eq(&d.project, &p) => d.clone(),
+        Some(d) if Arc::ptr_eq(&d.project, &p) && d.channel == s.schematic.channel => d.clone(),
         _ => {
             s.schematic.selected.retain(|i| exists(&p, i));
             let mut findings = cc_net::erc(&p);
             findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
+            let uses = p.uses();
+            let flat = match p.expanded() {
+                std::borrow::Cow::Borrowed(_) => p.clone(),
+                std::borrow::Cow::Owned(x) => Arc::new(x),
+            };
+            let mut nets = cc_net::extract(&p).0;
+            if p.has_channels() {
+                as_drawn(&p, &uses, s.schematic.channel, &mut nets);
+            }
             Arc::new(Derived {
                 project: p.clone(),
-                nets: cc_net::extract(&p).0,
+                nets,
                 findings,
+                flat,
+                uses,
+                channel: s.schematic.channel,
             })
         }
     };
@@ -787,7 +863,9 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         set_tool(s, "select");
     }
 
-    let sheets = hierarchy(&p);
+    let mut sheets = hierarchy(&p);
+    // Another use of a sheet has no page of its own; the channel is chosen beside it.
+    sheets.retain(|x| p.drawing(x.0) == x.0);
     let cells: Vec<_> = sheets
         .iter()
         .map(|(id, _)| (p.sheets.get(id).map_or("", |x| &x.name).to_string(), None))
@@ -806,6 +884,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         Some("fit") => (s.schematic.fitted, s.schematic.page) = (false, false),
         // Variants are chosen and changed in the parts table.
         Some("variant") => set_tool(s, "table"),
+        Some("menu.channel") => s.schematic.menu = "menu.channel".into(),
         _ => {}
     }
     if now != old
@@ -832,7 +911,8 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
 
     sync_ghost(s);
     // The docks may have changed it, and a new paper is fitted only once.
-    let p = shown(l, s.session.project());
+    let on = (s.schematic.sheet, s.schematic.channel);
+    let p = shown(l, s.session.project(), on);
     let canvas = ui.available_rect_before_wrap();
     if let Some(at) = ui.input(|i| {
         i.pointer
@@ -865,16 +945,49 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     }
 }
 /// What the canvas draws. Applying a variant copies the project, so it is kept until the project changes.
-fn shown(l: &mut Local, p: &Arc<Project>) -> Arc<Project> {
-    if let Some((_, shown)) = l.shown.as_ref().filter(|x| Arc::ptr_eq(&x.0, p)) {
+fn shown(l: &mut Local, p: &Arc<Project>, on: (SheetId, Option<SheetId>)) -> Arc<Project> {
+    let fresh = |x: &&Shown| Arc::ptr_eq(&x.0, p) && x.1 == on;
+    if let Some((_, _, shown)) = l.shown.as_ref().filter(fresh) {
         return shown.clone();
     }
     let new = match p.resolved() {
         std::borrow::Cow::Borrowed(_) => p.clone(),
-        std::borrow::Cow::Owned(x) => Arc::new(x),
+        std::borrow::Cow::Owned(x) if !p.has_channels() => Arc::new(x),
+        std::borrow::Cow::Owned(mut x) => {
+            // The drawing with its own ids, and the names and values it has in the channel.
+            let mut out = (**p).clone();
+            let uses = p.uses();
+            if let Some(u) = channel(&uses, on.0, on.1)
+                && let Some(from) = x.sheets.get_mut(&u.id)
+                && let Some(to) = out.sheets.get_mut(&on.0)
+            {
+                for (id, y) in &mut to.symbols {
+                    if let Some(z) = from.symbols.remove(&u.symbol(*id)) {
+                        *y = z;
+                    }
+                }
+            }
+            Arc::new(out)
+        }
     };
-    l.shown = Some((p.clone(), new.clone()));
+    l.shown = Some((p.clone(), on, new.clone()));
     new
+}
+/// Gives the wires of the channels on view the ids they are drawn with; those of the others are not on any page.
+fn as_drawn(p: &Project, uses: &[Use], chosen: Option<SheetId>, nets: &mut [cc_net::Net]) {
+    let mut wires = std::collections::HashMap::new();
+    for (id, sheet) in &p.sheets {
+        if let Some(u) = channel(uses, *id, chosen) {
+            wires.extend(sheet.wires.keys().map(|w| ((u.id, u.wire(*w)), (*id, *w))));
+        }
+    }
+    for n in nets {
+        n.wires = n
+            .wires
+            .iter()
+            .filter_map(|w| wires.get(w).copied())
+            .collect();
+    }
 }
 /// The items, plus the wires of every net among them.
 fn with_wires(d: &Derived, mut items: Vec<Item>) -> Vec<Item> {

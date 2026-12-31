@@ -381,6 +381,11 @@ fn beside(path: &[Pt]) -> Vec<Spot> {
     }
     out
 }
+/// The channels of one box are at one place, so only the first is drawn.
+fn boxes(sheet: &Sheet) -> impl Iterator<Item = &SheetRef> {
+    let first = |c: &&SheetRef| c.channel.is_none_or(|x| x.0 == 1);
+    sheet.children.iter().filter(first)
+}
 fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
     let mut l = Labeler::default();
     for w in sheet.wires.values() {
@@ -406,7 +411,7 @@ fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
             part.pins.iter().for_each(|n| l.pin(&part, y, n));
         }
     }
-    for c in &sheet.children {
+    for c in boxes(sheet) {
         for (name, at) in &c.ports {
             let (a, b) = (*at - c.at, c.at + c.size - *at);
             let (dx, dy) = (Pt::new(GAP * 2, 0), Pt::new(0, GAP * 2));
@@ -428,10 +433,19 @@ fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
     // Only now: the box of a part with several units also holds the wires between them.
     l.taken
         .extend(sheet.symbols.values().map(|y| symbol_box(p, y)));
-    for c in &sheet.children {
-        let name = p.sheets.get(&c.sheet).map(|s| s.name.as_str());
+    for c in boxes(sheet) {
+        let name = p.sheets.get(&c.sheet).map(|s| match c.channel {
+            Some((_, of)) => format!("{} to {of}", s.name),
+            None if c.repeat > 0 => format!("{} ({} channels)", s.name, c.repeat),
+            None => s.name.clone(),
+        });
         let spots = around((c.at, c.at + c.size));
-        l.put(name.unwrap_or("Missing sheet"), GRID, INK, &spots);
+        l.put(
+            name.as_deref().unwrap_or("Missing sheet"),
+            GRID,
+            INK,
+            &spots,
+        );
     }
     for y in sheet.symbols.values() {
         let Some(part) = known(y) else { continue };
@@ -491,7 +505,7 @@ fn draw(pdf: &mut Pdf, p: &Project, sheet: &Sheet, labels: &[Text], v: View) {
     for d in sheet.shapes.values() {
         drawing(pdf, v, d, DIM, |q| q);
     }
-    for c in &sheet.children {
+    for c in boxes(sheet) {
         let paint = Paint {
             line: Some((wire, INK)),
             fill: Some(FILL),
@@ -645,6 +659,8 @@ mod tests {
             (7, vec![7]),
         ] {
             let child = |c: &u128| SheetRef {
+                repeat: 0,
+                channel: None,
                 sheet: SheetId(*c),
                 at: Pt::default(),
                 size: Pt::default(),

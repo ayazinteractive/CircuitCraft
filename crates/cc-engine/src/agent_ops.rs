@@ -69,7 +69,8 @@ fn named(p: &Project, name: &str) -> Res<Vec<(SheetId, Pt, Pt)>> {
         .map(|(i, _)| (&name[..i], &name[i + 1..]))
         .find(|x| p.symbols().any(|s| s.1.designator == x.0))
         .ok_or_else(|| match name.split_once('.') {
-            Some((d, _)) => bad("pins", format!("No symbol is called {d}")),
+            Some((d, _)) => crate::channels::named_channel(p, d, "pins")
+                .unwrap_or_else(|| bad("pins", format!("No symbol is called {d}"))),
             None => shape(),
         })?;
     let (mut by_number, mut by_name) = (Vec::new(), Vec::new());
@@ -424,15 +425,23 @@ fn marks(
 /// name of a sheet or a variant.
 pub fn resolve(id: &str, v: &Value, p: &Project) -> Res<Option<Value>> {
     let is_name = |s: &str| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit());
+    // A variant can differ from channel to channel, so it knows the parts by their names there.
+    let flat = if id == "variant.assign" {
+        p.expanded()
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    };
     let symbol = |field: &str, d: &str, one: bool| -> Res<(SheetId, SymbolId)> {
+        let p = &*flat;
         let mut own = p
             .sheets
             .iter()
             .flat_map(|(k, s)| s.symbols.iter().map(move |y| (*k, y)));
         let mut own = own.by_ref().filter(|(_, y)| y.1.designator == d);
-        let first = own
-            .next()
-            .ok_or_else(|| bad(field, format!("No symbol is called {d}")))?;
+        let first = own.next().ok_or_else(|| {
+            let there = crate::channels::named_channel(p, d, field);
+            there.unwrap_or_else(|| bad(field, format!("No symbol is called {d}")))
+        })?;
         if one && own.next().is_some() {
             let message = format!("{d} has several units; use the id of one, from project.inspect");
             return Err(bad(field, message));
@@ -466,7 +475,9 @@ pub fn resolve(id: &str, v: &Value, p: &Project) -> Res<Option<Value>> {
                 "schematic.set_field" | "schematic.set_model" | "schematic.swap" => {
                     json!(symbol("id", &d, false)?.1)
                 }
-                "board.move" | "board.rotate" | "board.flip" => json!(footprint("id", &d)?),
+                "board.move" | "board.rotate" | "board.flip" | "pour.thermal" => {
+                    json!(footprint("id", &d)?)
+                }
                 _ if id.starts_with("variant.") => {
                     match p.variants.iter().find(|x| x.1.name == d) {
                         Some((k, _)) => json!(k),
@@ -475,10 +486,12 @@ pub fn resolve(id: &str, v: &Value, p: &Project) -> Res<Option<Value>> {
                 }
                 _ => continue,
             },
-            ("sheet" | "parent", Some(d)) => match p.sheets.iter().find(|x| x.1.name == d) {
-                Some((k, _)) => json!(k),
-                None => return Err(bad(key, format!("No sheet is called {d}"))),
-            },
+            ("sheet" | "parent" | "same_as", Some(d)) => {
+                match p.sheets.iter().find(|x| x.1.name == d) {
+                    Some((k, _)) => json!(k),
+                    None => return Err(bad(key, format!("No sheet is called {d}"))),
+                }
+            }
             ("net", Some(n)) if n == "GND" && ground => json!("0"),
             ("nets", None) if ground => {
                 let Some(list) = value.as_array() else {

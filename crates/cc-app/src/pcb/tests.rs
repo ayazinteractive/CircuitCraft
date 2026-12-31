@@ -372,6 +372,7 @@ fn drawn_areas_become_zones_outlines_and_rules() {
     assert_eq!(local(|l| l.window), Some(Window::Rules));
 }
 
+mod exact;
 pub(crate) mod hand;
 pub(crate) mod pictures;
 mod placing;

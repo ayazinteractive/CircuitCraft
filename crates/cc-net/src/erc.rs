@@ -1,5 +1,5 @@
 //! Electrical rule check.
-use crate::{Net, extract, finding, hidden_net, is_ground, is_port, pin_at};
+use crate::{Net, finding, hidden_net, is_ground, is_port, pin_at};
 use cc_model::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -165,7 +165,10 @@ fn units(p: &Project, out: &mut Vec<Finding>) {
 }
 
 pub fn erc(p: &Project) -> Vec<Finding> {
-    let (nets, mut out) = extract(p);
+    crate::at_the_drawing(p, flat_erc(&p.expanded()))
+}
+fn flat_erc(p: &Project) -> Vec<Finding> {
+    let (nets, mut out) = crate::flat_nets(p);
     let leads = p.leads();
     let lead = |id: &SymbolId| leads.get(id).copied().unwrap_or(*id);
     if p.sheets.values().any(|s| !s.symbols.is_empty()) && !nets.iter().any(|n| n.is_ground) {

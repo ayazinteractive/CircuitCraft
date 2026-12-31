@@ -1,8 +1,9 @@
 //! The PCB workspace: toolbar, keys, docks and status bar around the board canvas.
 mod check;
+mod exact;
 mod left;
 mod nets;
-mod output;
+pub(crate) mod output;
 mod parts;
 mod probe;
 mod properties;
@@ -31,6 +32,9 @@ enum Window {
     Rules,
     Stackup,
     Output,
+    /// Move by numbers.
+    Move,
+    Array,
 }
 type NetRows = (Arc<Project>, String, (Vec<NetName>, Vec<Vec<String>>));
 /// Temporary state of this view only; the UI runs on a single thread.
@@ -62,6 +66,7 @@ struct Local {
     refill: refill::Refill,
     probe: probe::Probe,
     parts: parts::Parts,
+    exact: exact::Form,
     /// The lines of the net table, and the project and filter they were made for.
     net_rows: Option<NetRows>,
     /// When the results of the last check stopped describing the board.
@@ -150,6 +155,12 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                         b("align.right", "Align right", "align_right", several),
                         b("align.top", "Align top", "align_top", several),
                         b("align.bottom", "Align bottom", "align_bottom", several),
+                        b(
+                            "window.array",
+                            "Array in a grid or circle",
+                            "grid",
+                            !sel.is_empty(),
+                        ),
                     ],
                 ),
                 sec(
@@ -162,6 +173,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                         b("tool.circle", "Circle", "circle", true),
                         b("tool.text", "Text", "text", true),
                         b("tool.hole", "Mounting hole", "hole", true),
+                        b("tool.dimension", "Dimension", "distribute_x", true),
                     ],
                 ),
             ],
@@ -293,21 +305,17 @@ fn stale(b: &Board) -> bool {
         .any(|z| !z.keepout && z.filled_at.is_none())
 }
 
-/// Remembers it when `f` edits the project.
-fn edits<R>(s: &mut AppState, f: impl FnOnce(&mut AppState) -> R) -> R {
-    let before = s.session.project().clone();
-    let out = f(s);
-    let now = s.session.project();
-    if !Arc::ptr_eq(&before, now) {
-        local(|l| l.refill.edited = Some(now.clone()));
+/// Call every frame, whatever workspace is shown: every edit ends with fresh copper.
+pub fn poll(ctx: &egui::Context, s: &mut AppState) {
+    let mut job = local(|l| std::mem::take(&mut l.refill));
+    s.board.pouring = job.poll(s);
+    local(|l| l.refill = job);
+    if s.board.pouring {
+        ctx.request_repaint_after(std::time::Duration::from_millis(15));
     }
-    out
 }
 /// Handles a toolbar button or a menu entry. true = handled.
 pub fn action(s: &mut AppState, id: &str) -> bool {
-    edits(s, |s| run_action(s, id))
-}
-fn run_action(s: &mut AppState, id: &str) -> bool {
     if id == "tool.place" {
         parts::pick_up(s, None);
         return true;
@@ -378,6 +386,18 @@ fn run_action(s: &mut AppState, id: &str) -> bool {
                 s.board.selected = vec![Item::Net(n)];
             }
         }
+        "select.connected" | "delete.connection" => {
+            let copper = |i: &Item| matches!(i, Item::Track(_) | Item::Via(_));
+            let list: Vec<_> = items(s).into_iter().filter(copper).collect();
+            let q = json!({"items": list, "through_pads": id == "select.connected"});
+            let Some(v) = s.run("route.connected", q) else {
+                return true;
+            };
+            select_new(s, &v);
+            if id == "delete.connection" {
+                return action(s, "delete");
+            }
+        }
         "duplicate" | "edit.duplicate" => {
             let by = Pt::mm(2.0, 2.0);
             if let Some(v) = s.run("edit.duplicate", json!({"items": items(s), "by": by})) {
@@ -389,6 +409,21 @@ fn run_action(s: &mut AppState, id: &str) -> bool {
         "window.rules" => open(Window::Rules),
         "window.stackup" => open(Window::Stackup),
         "window.output" => open(Window::Output),
+        "window.move" | "window.array" if s.board.selected.is_empty() => {
+            s.notice = Some("Select something on the board first".into());
+        }
+        "window.move" => open(Window::Move),
+        "window.array" => exact::open_array(s),
+        "board.swap" | "board.snap" => {
+            let list: Vec<_> = footprints(s).into_iter().map(Item::Footprint).collect();
+            let mut q = json!({"items": list});
+            if id == "board.snap" {
+                q["grid"] = json!(grid(s));
+            }
+            if let Some(v) = s.run(id, q) {
+                parts::tell(s, &v);
+            }
+        }
         "route.auto" => {
             let cmds = vec![(id.to_string(), json!({}))];
             s.start("Routing…", cmds, false, Default::default(), Done::Route);
@@ -452,7 +487,7 @@ fn selected_net(s: &AppState) -> Option<NetName> {
 fn select_new(s: &mut AppState, v: &Value) {
     match serde_json::from_value(v["items"].clone()) {
         Ok(items) => s.board.selected = items,
-        Err(e) => s.notice = Some(format!("The new items could not be selected: {e}")),
+        Err(e) => s.fail(format!("The new items could not be selected: {e}")),
     }
 }
 /// A group turns around its middle, a single part around its own origin.
@@ -475,12 +510,7 @@ fn run_all(s: &mut AppState, cmds: &[(String, Value)]) -> Option<Vec<Value>> {
 const GRACE: f64 = 0.4;
 /// Takes over a finished check.
 fn refresh(ctx: &egui::Context, s: &mut AppState) {
-    s.board.pouring = {
-        let mut job = local(|l| std::mem::take(&mut l.refill));
-        let busy = job.poll(s);
-        local(|l| l.refill = job);
-        busy
-    };
+    poll(ctx, s);
     let p = s.session.project().clone();
     // The board with old copper areas has faults that are gone a moment later.
     let report = if s.board.pouring {
@@ -529,7 +559,7 @@ fn refresh(ctx: &egui::Context, s: &mut AppState) {
     s.board.finding = last.and_then(|f| found.iter().position(|g| same(f, g)));
     s.board.findings = found;
     match failed {
-        Some(e) => s.notice = Some(format!("DRC failed: {e}")),
+        Some(e) => s.fail(format!("DRC failed: {e}")),
         None if asked => s.notice = Some(verdict(s)),
         None => {}
     }
@@ -763,6 +793,8 @@ fn menu(s: &AppState) -> Vec<board::MenuItem> {
         out.push(item("similar.width", "Select same width", ""));
         out.push(item("similar.layer", "Select same layer", ""));
         out.push(item("similar.net", "Select tracks of this net", ""));
+        out.push(item("select.connected", "Select connected copper", ""));
+        out.push(item("delete.connection", "Delete the whole connection", ""));
         out.push(line());
     }
     if selected_net(s).is_some() {
@@ -782,6 +814,17 @@ fn menu(s: &AppState) -> Vec<board::MenuItem> {
         }
     }
     out.push(line());
+    out.push(item("window.move", "Move by…", ""));
+    out.push(item("window.array", "Array…", ""));
+    match footprints(s).len() {
+        0 => {}
+        n => {
+            if n == 2 {
+                out.push(item("board.swap", "Swap the two parts", ""));
+            }
+            out.push(item("board.snap", "Align to grid", ""));
+        }
+    }
     out.push(item("duplicate", "Duplicate", "edit.duplicate"));
     out.push(item("delete", "Delete", "edit.delete"));
     out
@@ -894,9 +937,6 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
 /// The status bar, the docks and the canvas.
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     refresh(ui.ctx(), s);
-    edits(s, |s| workspace(ui, s));
-}
-fn workspace(ui: &mut egui::Ui, s: &mut AppState) {
     let alt = ui.input(|i| i.modifiers.alt);
     local(|l| l.parts.other = alt);
     parts::poll(ui.ctx(), s);
@@ -909,6 +949,7 @@ fn workspace(ui: &mut egui::Ui, s: &mut AppState) {
     probe.poll(ui.ctx(), s);
     local(|l| l.probe = probe);
     parts::preview(s);
+    tools::preview(s);
     let p = s.session.project().clone();
     prune(s, p.board.as_ref());
 
@@ -961,6 +1002,7 @@ fn workspace(ui: &mut egui::Ui, s: &mut AppState) {
         Some(Window::Rules) => rules::show(&ctx, s),
         Some(Window::Stackup) => stackup::show(&ctx, s),
         Some(Window::Output) => output::show(&ctx, s),
+        Some(w @ (Window::Move | Window::Array)) => exact::show(&ctx, s, w == Window::Move),
         None => {}
     }
 }

@@ -52,7 +52,7 @@ fn may_write(path: &Path, overwrite: bool) -> Res<()> {
     }
     Ok(())
 }
-fn cancelled(c: &Cancel) -> Res<()> {
+pub(crate) fn cancelled(c: &Cancel) -> Res<()> {
     if c.is_cancelled() {
         return Err(err("cancelled", "Cancelled"));
     }
@@ -118,7 +118,6 @@ params! {
     ViaP { at: Pt, net: Option<NetName> }
     Auto { nets: Option<Vec<NetName>>, #[serde(default)] seed: u64 }
     Pour { net: NetName, layer: LayerId }
-    Sim { analysis: Option<Analysis> }
 }
 
 fn ensure_root(p: &mut Project) {
@@ -199,11 +198,24 @@ pub(crate) fn sheet_of(p: &Project, id: SymbolId) -> Res<SheetId> {
         .iter()
         .find(|(_, s)| s.symbols.contains_key(&id))
         .map(|(k, _)| *k)
-        .ok_or_else(|| missing("symbol"))
+        .ok_or_else(|| crate::channels::not_drawn(p, id).unwrap_or_else(|| missing("symbol")))
 }
 pub(crate) fn sheet_mut(p: &mut Project, id: Option<SheetId>) -> Res<(SheetId, &mut Sheet)> {
     ensure_root(p);
     let id = id.unwrap_or(p.root);
+    if let Some(s) = p.sheets.get(&id)
+        && let Some(of) = s.same_as.and_then(|x| Some((x, p.sheets.get(&x)?)))
+    {
+        return Err(bad(
+            "sheet",
+            format!(
+                "{} is another use of the sheet {}; edit that one (id {}), it changes in every channel",
+                s.name,
+                of.1.name,
+                String::from(of.0)
+            ),
+        ));
+    }
     let s = p.sheets.get_mut(&id).ok_or_else(|| missing("sheet"))?;
     Ok((id, s))
 }
@@ -462,6 +474,9 @@ fn find_pin(p: &Project, name: &str, field: &str) -> Res<(SheetId, PinRef, Pt)> 
             format!("{name} is on unit {unit}, which is not placed; place that unit first");
         return Err(bad(field, message));
     }
+    if let Some(e) = crate::channels::named_channel(p, des, field) {
+        return Err(e);
+    }
     Err(CommandError {
         field: Some(field.into()),
         ..missing(name)
@@ -542,18 +557,32 @@ pub(crate) fn copy_component(p: &mut Project, from: SymbolId, to: &[SymbolId]) {
         s.fields.clone_from(&old.fields);
         s.spice_override.clone_from(&old.spice_override);
     });
+    // In every channel on its own.
+    let pairs: Vec<(SymbolId, Vec<SymbolId>)> = if p.has_channels() {
+        let uses = p.uses().into_iter();
+        let own = uses.filter(|u| {
+            let s = p.sheets.get(&u.drawing);
+            s.is_some_and(|s| s.symbols.contains_key(&from))
+        });
+        own.map(|u| (u.symbol(from), to.iter().map(|id| u.symbol(*id)).collect()))
+            .collect()
+    } else {
+        vec![(from, to.to_vec())]
+    };
     for v in p.variants.values_mut() {
-        let fields = v.fields.get(&from).cloned();
-        let absent = v.not_fitted.contains(&from);
-        for id in to {
-            match &fields {
-                Some(f) => v.fields.insert(*id, f.clone()),
-                None => v.fields.remove(id),
-            };
-            if absent {
-                v.not_fitted.insert(*id);
-            } else {
-                v.not_fitted.remove(id);
+        for (from, to) in &pairs {
+            let fields = v.fields.get(from).cloned();
+            let absent = v.not_fitted.contains(from);
+            for id in to {
+                match &fields {
+                    Some(f) => v.fields.insert(*id, f.clone()),
+                    None => v.fields.remove(id),
+                };
+                if absent {
+                    v.not_fitted.insert(*id);
+                } else {
+                    v.not_fitted.remove(id);
+                }
             }
         }
     }
@@ -681,18 +710,29 @@ fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
         .flat_map(|(id, s)| s.junctions.iter().chain(&s.no_connects).map(|q| (*id, *q)))
         .filter(|(id, q)| touched(p, *id, *q))
         .collect();
-    // The footprint stays with the units that are left.
+    // The footprint stays with the units that are left, in every channel.
+    let flat = p.expanded().into_owned();
+    let uses = p.uses();
     let gone: BTreeSet<SymbolId> = items
         .iter()
         .filter_map(|i| match i {
-            Item::Symbol(_, id) => Some(*id),
+            Item::Symbol(s, id) => Some((*s, *id)),
             _ => None,
+        })
+        .flat_map(|(s, id)| {
+            let own = uses.iter().filter(move |u| u.drawing == s);
+            own.map(move |u| u.symbol(id))
         })
         .collect();
     let links = p.board.iter().flat_map(|b| &b.footprints);
     let links = links.filter_map(|(k, f)| Some((*k, f.symbol.filter(|s| gone.contains(s))?)));
     let links: Vec<_> = links
-        .filter_map(|(k, s)| Some((k, p.component(s).into_iter().find(|x| !gone.contains(x))?)))
+        .filter_map(|(k, s)| {
+            Some((
+                k,
+                flat.component(s).into_iter().find(|x| !gone.contains(x))?,
+            ))
+        })
         .collect();
     for (k, s) in links {
         if let Some(f) = p.board.as_mut().and_then(|b| b.footprints.get_mut(&k)) {
@@ -742,6 +782,7 @@ fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
             });
         }
     }
+    crate::channels::none_left_behind(p)?;
     // Junctions and no-connect marks go with the last thing they marked.
     for (id, q) in marks {
         if !touched(p, id, q)
@@ -848,23 +889,15 @@ fn outline_ring(b: &Board) -> Option<Vec<Pt>> {
             .to_vec(),
     )
 }
-fn deck(p: &Project, a: Option<Analysis>) -> Res<String> {
-    let a = a
-        .or_else(|| p.analyses.values().next().cloned())
-        .unwrap_or(Analysis::Op);
-    cc_spice::deck(p, &a).map_err(|f| {
-        let m: Vec<_> = f.into_iter().map(|f| f.message).collect();
-        err("deck", m.join("; "))
-    })
-}
 fn nets(p: &Project) -> Value {
+    let p = p.expanded();
     let names: BTreeMap<SymbolId, &str> = p
         .sheets
         .values()
         .flat_map(|s| &s.symbols)
         .map(|(id, s)| (*id, s.designator.as_str()))
         .collect();
-    cc_net::extract(p)
+    cc_net::extract(&p)
         .0
         .iter()
         .map(|n| {
@@ -887,6 +920,7 @@ fn pin_names<'a>(pins: impl Iterator<Item = &'a Pin>) -> BTreeMap<&'a str, &'a s
         .collect()
 }
 fn inspect(p: &Project) -> Value {
+    let uses = p.uses();
     let sheets: Vec<Value> = p
         .sheets
         .iter()
@@ -908,8 +942,16 @@ fn inspect(p: &Project) -> Value {
                         "mirror": y.mirror, "fields": y.fields, "pins": pins})
                 })
                 .collect();
-            json!({"id": id, "name": s.name, "symbols": symbols, "wires": s.wires, "junctions": s.junctions,
-                "no_connects": s.no_connects, "children": s.children, "shapes": s.shapes, "paper": s.paper})
+            let mut out = json!({"id": id, "name": s.name, "symbols": symbols, "wires": s.wires, "junctions": s.junctions,
+                "no_connects": s.no_connects, "children": s.children, "shapes": s.shapes, "paper": s.paper});
+            if let Some(of) = s.same_as {
+                out["same_as"] = json!(of);
+            }
+            let own: Vec<&Use> = uses.iter().filter(|u| u.drawing == *id && !u.suffix.is_empty()).collect();
+            if !own.is_empty() {
+                out["channels"] = own.iter().map(|u| json!({"name": u.name, "designators": format!("*{}", u.suffix)})).collect();
+            }
+            out
         })
         .collect();
     json!({"name": p.name, "info": p.info, "root": p.root, "sheets": sheets, "nets": nets(p),
@@ -932,10 +974,14 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         crate::edit_ops::run,
         crate::board_ops::run,
         crate::parts::run,
+        crate::library::run,
         crate::outputs::run,
+        crate::panel::run,
         crate::import::run,
         crate::variants::run,
         crate::layout::run,
+        crate::sim_ops::run,
+        crate::channels::run,
     ] {
         if let Some(r) = module(id, v, next, access) {
             if id == "board.outline_path" && r.is_ok() {
@@ -1154,6 +1200,9 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             if !open.is_empty() {
                 out["unrouted_first"] = json!(nets);
             }
+            if crate::zones_wait(next) {
+                out["stale_zones"] = json!(crate::layout::STALE);
+            }
             let differs = outputs::differences(next);
             if !differs.is_empty() {
                 out["board_differs"] = json!(differs.iter().take(20).collect::<Vec<_>>());
@@ -1284,7 +1333,8 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                 cancel,
             );
             cancelled(cancel)?;
-            out = json!({"tracks": r.tracks.len(), "vias": r.vias.len(), "failed": r.failed});
+            out = json!({"tracks": r.tracks.len(), "vias": r.vias.len(), "failed": r.failed,
+                "open": r.open, "messages": r.messages});
             let b = board_mut(next)?;
             b.tracks
                 .extend(r.tracks.into_iter().map(|t| (TrackId::new(), t)));
@@ -1326,14 +1376,6 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             none()?;
             out = json!({"zones": fill_zones(next, rev)?});
         }
-        "sim.deck" => out = json!({"deck": deck(next, parse::<Sim>(v)?.analysis)?}),
-        "sim.run" => {
-            let d = deck(next, parse::<Sim>(v)?.analysis)?;
-            let r = cc_spice::run(&d, cancel);
-            cancelled(cancel)?;
-            let r = r.map_err(failed)?;
-            out = json!({"axis": r.axis, "x": r.x, "vectors": r.vectors, "phase": r.phase, "log": r.log});
-        }
         "library.part_save" => out = library::part_save(next, parse(v)?)?,
         "library.import_kicad" => {
             out = library::import_kicad(next, access.check(&parse::<PathP>(v)?.path)?)?
@@ -1349,13 +1391,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             outputs::write_all(&files.collect::<Vec<_>>(), q.overwrite)?;
             out = json!({"files": names});
         }
-        "export.kicad_pcb" => {
-            let q: WriteP = parse(v)?;
-            let path = access.check(&q.path)?;
-            may_write(&path, q.overwrite)?;
-            let text = cc_kicad::write_pcb(next).map_err(failed)?;
-            std::fs::write(path, text).map_err(failed)?;
-        }
+        "export.kicad_pcb" => out = outputs::kicad(parse(v)?, next, access)?,
         _ => {
             return Err(err(
                 "unknown_command",
