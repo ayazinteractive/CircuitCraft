@@ -230,7 +230,8 @@ fn windows_fit_and_close() {
     let texts = frame(&mut app, &ctx, vec![]);
     let window = [
         "New project",
-        "Open sample",
+        "LED blinker",
+        "Blinker board",
         "Open…",
         "Recent projects",
         "one",
@@ -459,4 +460,36 @@ fn cc_kicad_text(app: &mut App, file: &std::path::Path) -> String {
         .unwrap();
     app.s.saved_revision = app.s.session.revision();
     std::fs::read_to_string(file).unwrap()
+}
+
+#[test]
+fn the_autorouter_says_what_is_open_and_why() {
+    let (mut app, ctx) = (app(), egui::Context::default());
+    // A part that no track can reach.
+    app.s.run("board.update_from_schematic", json!({}));
+    let far = json!({"id": "R1", "to": {"x": 900_000_000, "y": 900_000_000}});
+    app.s.run("board.move", far).unwrap();
+    app.command("route.auto");
+    for _ in 0..500 {
+        frame(&mut app, &ctx, vec![]);
+        if app.s.work.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!app.s.unrouted.is_empty(), "{:?}", app.s.notice);
+    app.command("app.unrouted");
+    for _ in 0..2 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let texts = frame(&mut app, &ctx, vec![]);
+    at(
+        &texts,
+        "Everything else is routed. These need your attention:",
+    );
+    assert!(
+        texts.iter().any(|t| t.0.contains("R1.")),
+        "{:?}",
+        app.s.unrouted
+    );
 }

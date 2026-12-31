@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=CircuitCraft
+GenericName=Circuit design
+Comment=Schematic, simulation and board in one project
+Exec=circuitcraft %f
+Icon=circuitcraft
+Terminal=false
+Categories=Development;Electronics;Engineering;
+MimeType=application/x-circuitcraft;application/x-kicad-project;application/x-kicad-schematic;application/x-kicad-pcb;
+StartupWMClass=circuitcraft

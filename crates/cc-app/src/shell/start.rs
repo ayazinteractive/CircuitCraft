@@ -6,11 +6,23 @@ use egui::{Align, Frame, Layout, RichText, Ui};
 pub enum Event {
     Command(&'static str),
     Open(String),
+    /// The number of an example.
+    Example(usize),
+    /// The folders of the part libraries.
+    Folders,
+    /// Look again for what is missing.
+    Check,
     /// Back to the project that is open.
     Back,
 }
+/// Is it installed? `None` while that is not known.
+#[derive(Clone, Copy, Default)]
+pub struct Setup {
+    pub libraries: Option<bool>,
+    pub ngspice: Option<bool>,
+}
 /// `recent`: folders and whether they still exist. `current` is the project that is open.
-pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str) -> Option<Event> {
+pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str, setup: &Setup) -> Option<Event> {
     let tk = Tokens::get(ui.ctx());
     let mut event = None;
     egui::CentralPanel::default()
@@ -21,7 +33,7 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str) -> Option<Eve
             let mut column = full;
             column.min.x = full.center().x - width / 2.0;
             column.max.x = full.center().x + width / 2.0;
-            column.min.y += (full.height() * 0.14).min(120.0);
+            column.min.y += (full.height() * 0.07).min(96.0);
             ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(Tokens::GAP, 0.0);
                 let font = fonts::semibold(ui.ctx(), Tokens::TITLE);
@@ -31,13 +43,10 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str) -> Option<Eve
                 ui.label(RichText::new(about).color(tk.text_dim));
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
-                    for (i, (id, label)) in [
-                        ("project.new", "New project"),
-                        ("project.open", "Open…"),
-                        ("project.sample", "Open sample"),
-                    ]
-                    .into_iter()
-                    .enumerate()
+                    for (i, (id, label)) in
+                        [("project.new", "New project"), ("project.open", "Open…")]
+                            .into_iter()
+                            .enumerate()
                     {
                         let button = ui.scope(|ui| forms::push_button(ui, t(label), i == 0));
                         if id == "project.open" {
@@ -55,13 +64,34 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str) -> Option<Eve
                         }
                     });
                 });
-                ui.add_space(28.0);
-                let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
-                let head = RichText::new(t("Recent projects"))
-                    .font(font)
-                    .color(tk.text);
-                ui.label(head);
-                ui.add_space(6.0);
+                ui.add_space(20.0);
+                if let Some(e) = missing(ui, setup) {
+                    event = Some(e);
+                }
+                let head = |ui: &mut Ui, text| {
+                    let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
+                    ui.label(RichText::new(t(text)).font(font).color(tk.text));
+                    ui.add_space(6.0);
+                };
+                head(ui, "Examples");
+                let mut wide = ui.available_rect_before_wrap();
+                wide = wide.expand2(egui::vec2(12.0, 0.0));
+                let mut list = ui.new_child(egui::UiBuilder::new().max_rect(wide));
+                for (n, x) in super::examples::ALL.iter().enumerate() {
+                    let row = tree::Entry {
+                        icon: x.icon,
+                        title: x.title,
+                        detail: x.detail,
+                        tall: true,
+                        ..Default::default()
+                    };
+                    if tree::entry(&mut list, &row).clicked() {
+                        event = Some(Event::Example(n));
+                    }
+                }
+                ui.add_space(list.min_rect().height());
+                ui.add_space(20.0);
+                head(ui, "Recent projects");
                 if recent.is_empty() {
                     let text = t("Projects you save or open appear here.");
                     ui.label(RichText::new(text).color(tk.text_dim));
@@ -81,6 +111,47 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str) -> Option<Eve
                 });
             });
         });
+    event
+}
+/// What is not installed, what that means and how to get it.
+fn missing(ui: &mut Ui, setup: &Setup) -> Option<Event> {
+    let install = if cfg!(target_os = "macos") {
+        "Install it with \"brew install ngspice\"."
+    } else if cfg!(windows) {
+        "Get it from ngspice.sourceforge.io and set NGSPICE_PATH to its program file."
+    } else {
+        "Install the package ngspice, for example with \"sudo apt install ngspice\"."
+    };
+    let parts = "No part libraries were found. The built-in parts work without them; thousands more come with KiCad from \
+                 kicad.org.";
+    let sim = format!("ngspice was not found, so circuits cannot be simulated. {install}");
+    let lines = [(setup.libraries, parts), (setup.ngspice, &*sim)];
+    let gone = |s: Option<bool>| s == Some(false);
+    if !lines.iter().any(|l| gone(l.0)) {
+        return None;
+    }
+    let mut event = None;
+    let tk = Tokens::get(ui.ctx());
+    let edge = egui::Stroke::new(1.0, tk.border);
+    Frame::NONE
+        .stroke(edge)
+        .corner_radius(Tokens::RADIUS_LG)
+        .inner_margin(egui::Margin::symmetric(4, 8))
+        .show(ui, |ui| {
+            for (_, text) in lines.iter().filter(|l| gone(l.0)) {
+                cc_ui::dock::note(ui, cc_ui::shell::Tone::Warning, text);
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(30.0);
+                if forms::push_button(ui, t("Check again"), false) {
+                    event = Some(Event::Check);
+                }
+                if gone(setup.libraries) && forms::push_button(ui, t("Choose a folder…"), false) {
+                    event = Some(Event::Folders);
+                }
+            });
+        });
+    ui.add_space(20.0);
     event
 }
 /// A project folder with its name and where it is. `true` when clicked.

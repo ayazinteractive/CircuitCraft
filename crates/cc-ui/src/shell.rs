@@ -2,7 +2,7 @@
 pub use crate::base::keycap;
 use crate::base::{hit, icon_at, icon_button, line, tab as tab_button, text_width, tip};
 pub use crate::overlay::{
-    Command, Kind, Page, busy, command_palette, confirm, pages, progress, toast, window,
+    Command, Hit, Kind, Page, busy, command_palette, confirm, pages, progress, toast, window,
 };
 use cc_look::{Tokens, fonts};
 use egui::{
@@ -193,6 +193,8 @@ pub struct TopBar<'a> {
     pub can_undo: bool,
     pub can_redo: bool,
     pub assistant: bool,
+    /// The rows of the menu at the right: ids and labels.
+    pub menu: &'a [(&'static str, &'a str)],
     /// Left and right dock: shown or not. `None` hides the buttons.
     pub docks: Option<[bool; 2]>,
 }
@@ -266,6 +268,16 @@ pub fn top_bar(
     row(ui, right, Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         let docks = bar.docks.unwrap_or_default();
+        let r = icon_button(ui, "more", "More", "", true, false);
+        egui::Popup::menu(&r).show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (id, text) in bar.menu {
+                if crate::forms::menu_row(ui, text, &key(id), false).clicked() {
+                    clicked = Some(id);
+                    ui.close();
+                }
+            }
+        });
         for (id, icon, text, on, show) in [
             ("app.preferences", "settings", "Preferences", false, true),
             (

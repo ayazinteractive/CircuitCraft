@@ -1,50 +1,79 @@
-use crate::forms::button;
-use cc_look::{Tokens, text::t};
+use crate::base::{hit, icon_at, icon_button, line, tip};
+use crate::forms::{button, menu_row};
+use cc_look::{Tokens, fonts, text::t};
 use egui::{
-    Align, Color32, Frame, Key, KeyboardShortcut, Label, Layout, Margin, Modifiers, RichText,
-    ScrollArea, Stroke, TextEdit, Ui, vec2,
+    Align, Align2, Color32, Frame, Id, Key, KeyboardShortcut, Label, Layout, Margin, Modifiers,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
 };
-#[derive(Clone, Debug)]
-pub enum Item {
-    User(String),
-    Agent(String),
-    Tool { title: String, status: String },
-    Notice(String),
+#[derive(Clone, Copy, Debug)]
+pub enum Item<'a> {
+    User(&'a str),
+    Agent(&'a str),
+    /// What the agent thought before it answered; folded.
+    Thought(&'a str),
+    /// The details unfold on a click.
+    Tool {
+        title: &'a str,
+        status: &'a str,
+        detail: &'a str,
+    },
+    /// Steps with their status.
+    Plan(&'a [(String, String)]),
+    Notice(&'a str),
+    /// A button for what was just said.
+    Action(&'a str, Event),
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
-    Send(String),
+    /// Send the draft.
+    Send,
     Stop,
     Connect(usize),
+    /// Look for installed agents again.
+    Look,
+    Disconnect,
+    /// Start a new conversation.
+    New,
+    /// Show or hide the agent's own settings.
+    Settings,
+    Undo,
+    Retry,
+    /// Take an attachment away.
+    Detach(usize),
+    /// A choice of `View::attach`.
+    Attach(usize),
 }
-pub fn chat(
-    ui: &mut Ui,
-    agents: &[&str],
-    status: &str,
-    items: &[Item],
-    draft: &mut String,
-    busy: bool,
-) -> Option<Event> {
+pub struct Agent<'a> {
+    pub name: &'a str,
+    /// The command that installs it, if it is not there.
+    pub install: Option<&'a str>,
+}
+pub struct View<'a> {
+    pub agents: &'a [Agent<'a>],
+    /// The agent in use; without one the panel offers the agents.
+    pub agent: Option<&'a str>,
+    pub status: &'a str,
+    /// The agent has settings, and whether they are shown.
+    pub settings: Option<bool>,
+    pub items: &'a [Item<'a>],
+    /// Slash commands and what they do.
+    pub commands: &'a [(String, String)],
+    /// What goes along with the next message.
+    pub attached: &'a [&'a str],
+    /// What can be attached.
+    pub attach: &'a [&'a str],
+    pub busy: bool,
+    /// The agent was asked to stop and has not done so yet.
+    pub stopping: bool,
+}
+pub fn chat(ui: &mut Ui, v: &View, draft: &mut String) -> Option<Event> {
     let tk = Tokens::get(ui.ctx());
     let mut event = None;
     Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(Tokens::GAP, Tokens::GAP);
-        ui.horizontal(|ui| {
-            let r = button(ui, &tk, t("Connect"), false);
-            egui::Popup::menu(&r).show(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if agents.is_empty() {
-                    ui.label(body(t("No agent is installed"), tk.text_dim));
-                }
-                for (i, agent) in agents.iter().enumerate() {
-                    if crate::forms::menu_row(ui, agent, "", false).clicked() {
-                        event = Some(Event::Connect(i));
-                        ui.close();
-                    }
-                }
-            });
-            ui.add(Label::new(body(status, tk.text_dim)).truncate());
-        });
+        if let Some(agent) = v.agent {
+            event = header(ui, &tk, v, agent);
+        }
         // As the text box grows, the history shrinks by the height measured in the previous frame.
         let key = ui.scope_id().with("composer_height");
         let composer = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(80.0);
@@ -56,15 +85,19 @@ pub fn chat(
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                if items.is_empty() {
-                    ui.label(body(t("chat_empty"), tk.text_dim));
+                for (i, item) in v.items.iter().enumerate() {
+                    let hit = ui.push_id(i, |ui| show_item(ui, &tk, item, v.busy)).inner;
+                    event = hit.or(event);
                 }
-                for item in items {
-                    show_item(ui, &tk, item);
+                if v.agent.is_none() {
+                    event = agents(ui, &tk, v).or(event);
+                } else if v.items.is_empty() {
+                    let hint = t("Ask it to draw, check, simulate or route this project.");
+                    ui.add(Label::new(body(hint, tk.text_dim)).wrap());
                 }
             });
-        let r = ui.scope(|ui| compose(ui, &tk, draft, busy));
-        event = r.inner.or(event.take());
+        let r = ui.scope(|ui| compose(ui, &tk, v, draft));
+        event = r.inner.or(event);
         let height = r.response.rect.height();
         if (height - composer).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(key, height));
@@ -72,6 +105,106 @@ pub fn chat(
         }
     });
     event
+}
+/// The next frame puts the cursor into the message.
+pub fn focus(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(focus_id(), true));
+}
+fn focus_id() -> Id {
+    Id::unique("cc_focus_chat")
+}
+fn header(ui: &mut Ui, tk: &Tokens, v: &View, agent: &str) -> Option<Event> {
+    let mut event = None;
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (icon, text, active, what) in [
+                ("close", "Disconnect", false, Event::Disconnect),
+                ("new", "New conversation", false, Event::New),
+                (
+                    "settings",
+                    "Settings of the agent",
+                    v.settings == Some(true),
+                    Event::Settings,
+                ),
+            ] {
+                if what == Event::Settings && v.settings.is_none() {
+                    continue;
+                }
+                if icon_button(ui, icon, t(text), "", true, active).clicked() {
+                    event = Some(what);
+                }
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(body(agent, tk.text).font(fonts::semibold(ui.ctx(), Tokens::BODY)));
+                ui.add(Label::new(body(v.status, tk.text_dim)).truncate());
+            });
+        });
+    });
+    event
+}
+/// The agents to choose from: a button for those that are there, the way to get the others.
+fn agents(ui: &mut Ui, tk: &Tokens, v: &View) -> Option<Event> {
+    let mut event = None;
+    let any = v.agents.iter().any(|a| a.install.is_none());
+    ui.add(Label::new(body(v.status, tk.text_dim)).wrap());
+    let mut main = true;
+    for (i, a) in v.agents.iter().enumerate() {
+        if a.install.is_none() {
+            let size = vec2(ui.available_width(), Tokens::CONTROL);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                let r = button(ui, tk, t("Connect"), std::mem::take(&mut main));
+                r.widget_info(|| {
+                    let name = format!("{} {}", t("Connect"), a.name);
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+                });
+                if r.clicked() {
+                    event = Some(Event::Connect(i));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(body(a.name, tk.text)).truncate());
+                });
+            });
+        }
+    }
+    if v.agents.iter().all(|a| a.install.is_none()) {
+        return event;
+    }
+    let more = if any {
+        t("To use another one, install it in a terminal:")
+    } else {
+        t("Install one of these in a terminal, then look again:")
+    };
+    ui.add_space(Tokens::GAP);
+    ui.add(Label::new(body(more, tk.text_dim)).wrap());
+    for a in v.agents {
+        if let Some(command) = a.install {
+            command_row(ui, a.name, command);
+        }
+    }
+    if button(ui, tk, t("Look again"), false).clicked() {
+        event = Some(Event::Look);
+    }
+    event
+}
+/// A command for the terminal below its name, with a button that copies it.
+pub fn command_row(ui: &mut Ui, name: &str, command: &str) {
+    let tk = Tokens::get(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    let room = rect.width() - Tokens::CONTROL - Tokens::GAP;
+    let left = rect.left();
+    let at = pos2(left, rect.top() + 11.0);
+    let align = Align2::LEFT_CENTER;
+    line(ui, at, align, name, fonts::body(), tk.text, room);
+    let at = pos2(left, rect.top() + 28.0);
+    line(ui, at, align, command, fonts::mono(), tk.text_dim, room);
+    let side = Vec2::splat(Tokens::CONTROL);
+    let copy = egui::Rect::from_min_size(pos2(rect.right() - side.x, rect.top() + 6.0), side);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(copy).id_salt(command));
+    if icon_button(&mut ui, "copy", t("Copy the command"), "", true, false).clicked() {
+        ui.ctx().copy_text(command.to_owned());
+    }
 }
 fn body(text: &str, color: Color32) -> RichText {
     RichText::new(text).size(Tokens::BODY).color(color)
@@ -127,7 +260,35 @@ fn rich(ui: &Ui, tk: &Tokens, text: &str) -> egui::text::LayoutJob {
     }
     job
 }
-fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item) {
+/// A line that unfolds what is below it. Returns whether it is open.
+fn fold(ui: &mut Ui, tk: &Tokens, name: &str, can: bool, add: impl FnOnce(&mut Ui, f32)) -> bool {
+    let id = ui.scope_id().with("fold");
+    let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    let size = vec2(ui.available_width(), Tokens::ROW);
+    let r = if can {
+        hit(ui, size, name, true, false)
+    } else {
+        ui.allocate_exact_size(size, Sense::hover()).1
+    };
+    if can {
+        if r.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(id, open));
+        }
+        let icon = if open {
+            "chevron_down"
+        } else {
+            "chevron_right"
+        };
+        let at = pos2(r.rect.right() - 10.0, r.rect.center().y);
+        let small = egui::Rect::from_center_size(at, Vec2::splat(10.0));
+        cc_look::icons::paint(ui, small, icon, tk.text_dim);
+    }
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(r.rect));
+    add(&mut inner, r.rect.width() - 22.0);
+    open && can
+}
+fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item, busy: bool) -> Option<Event> {
     match item {
         Item::User(text) => {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -146,40 +307,147 @@ fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item) {
         Item::Agent(text) => {
             ui.add(Label::new(rich(ui, tk, text)).wrap());
         }
-        Item::Tool { title, status } => {
-            Frame::NONE
-                .stroke(Stroke::new(1.0, tk.border))
-                .corner_radius(Tokens::RADIUS)
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    // One line: a centered layout would take all the height that is left.
-                    let size = vec2(ui.available_width(), Tokens::ICON);
-                    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                        let (text, icon) = match status.as_str() {
-                            "completed" => ("Done", Some(("check", tk.success))),
-                            "failed" => ("Failed", Some(("error", tk.error))),
-                            "pending" | "in_progress" => ("Running…", None),
-                            other => (other, None),
-                        };
-                        ui.label(body(text, tk.text_dim));
-                        if let Some((icon, ink)) = icon {
-                            let size = egui::Vec2::splat(13.0);
-                            let (at, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                            cc_look::icons::paint(ui, at, icon, ink);
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(Label::new(body(title, tk.text)).truncate());
+        Item::Thought(text) => {
+            let name = t("Thoughts");
+            let open = fold(ui, tk, name, true, |ui, room| {
+                let at = ui.max_rect().left_center();
+                let align = Align2::LEFT_CENTER;
+                line(ui, at, align, name, fonts::body(), tk.text_dim, room);
+            });
+            if open {
+                ui.add(Label::new(body(text, tk.text_dim)).wrap());
+            }
+        }
+        Item::Tool {
+            title,
+            status,
+            detail,
+        } => {
+            let (text, icon, ink) = match *status {
+                "completed" => ("Done", "check", tk.success),
+                "failed" => ("Failed", "error", tk.error),
+                "cancelled" => ("Stopped", "stop", tk.text_dim),
+                "pending" | "in_progress" if busy => ("Running…", "run", tk.accent),
+                "pending" | "in_progress" => ("Not finished", "stop", tk.text_dim),
+                other => (other, "info", tk.text_dim),
+            };
+            let name = format!("{title}: {text}");
+            let open = fold(ui, tk, &name, !detail.is_empty(), |ui, room| {
+                let rect = ui.max_rect();
+                let y = rect.center().y;
+                icon_at(ui, pos2(rect.left() + 8.0, y), icon, ink);
+                let at = pos2(rect.left() + room, y);
+                let align = Align2::RIGHT_CENTER;
+                let dim = tk.text_dim;
+                let used = line(ui, at, align, text, fonts::body(), dim, room / 2.0);
+                let at = pos2(rect.left() + 22.0, y);
+                let room = room - used - 30.0;
+                let align = Align2::LEFT_CENTER;
+                line(ui, at, align, title, fonts::body(), tk.text, room);
+            });
+            if open {
+                Frame::NONE
+                    .fill(tk.control_fill)
+                    .corner_radius(Tokens::RADIUS)
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let text = RichText::new(*detail).font(fonts::mono());
+                            ui.add(Label::new(text.color(tk.text_dim)).wrap());
                         });
                     });
-                });
+            }
+        }
+        Item::Plan(steps) => {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let done = steps.iter().filter(|s| s.1 == "completed").count();
+                let title = format!("{} {done}/{}", t("Plan"), steps.len());
+                let font = fonts::semibold(ui.ctx(), Tokens::BODY);
+                ui.label(RichText::new(title).font(font).color(tk.text));
+                for (text, status) in *steps {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (icon, ink, words) = match status.as_str() {
+                            "completed" => ("check", tk.success, tk.text_dim),
+                            "in_progress" => ("run", tk.accent, tk.text),
+                            _ => ("minus", tk.text_dim, tk.text),
+                        };
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(Tokens::ICON), Sense::hover());
+                        let small = egui::Rect::from_center_size(rect.center(), Vec2::splat(12.0));
+                        cc_look::icons::paint(ui, small, icon, ink);
+                        ui.add(Label::new(body(text, words)).wrap());
+                    });
+                }
+            });
         }
         Item::Notice(text) => {
             crate::dock::note(ui, crate::shell::Tone::Warning, text);
         }
+        Item::Action(text, event) => {
+            if button(ui, tk, text, false).clicked() {
+                return Some(*event);
+            }
+        }
+    }
+    None
+}
+/// The slash commands that fit what was typed so far.
+fn suggestions(ui: &mut Ui, v: &View, draft: &mut String) {
+    let Some(typed) = draft.strip_prefix('/') else {
+        return;
+    };
+    if typed.contains(char::is_whitespace) {
+        return;
+    }
+    let typed = typed.to_lowercase();
+    let fits = |c: &&(String, String)| c.0.to_lowercase().starts_with(&typed) && c.0 != typed;
+    let mut chosen = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (name, about) in v.commands.iter().filter(fits).take(5) {
+            let r = menu_row(ui, &format!("/{name}"), "", false);
+            if tip(r, about, "").clicked() {
+                chosen = Some(format!("/{name} "));
+            }
+        }
+    });
+    if let Some(text) = chosen {
+        *draft = text;
+        focus(ui.ctx());
     }
 }
-fn compose(ui: &mut Ui, tk: &Tokens, draft: &mut String, busy: bool) -> Option<Event> {
+fn compose(ui: &mut Ui, tk: &Tokens, v: &View, draft: &mut String) -> Option<Event> {
     let mut send = false;
+    let mut event = None;
+    suggestions(ui, v, draft);
+    if !v.attached.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+            for (i, name) in v.attached.iter().enumerate() {
+                let width = crate::base::text_width(ui, name, fonts::body());
+                let room = ui.max_rect().width();
+                let size = vec2((width + 40.0).min(room), Tokens::CONTROL);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let edge = Stroke::new(1.0, tk.border);
+                let inside = egui::StrokeKind::Inside;
+                ui.painter().rect_stroke(rect, Tokens::RADIUS, edge, inside);
+                let at = pos2(rect.left() + 8.0, rect.center().y);
+                let align = Align2::LEFT_CENTER;
+                let room = rect.width() - 38.0;
+                line(ui, at, align, name, fonts::body(), tk.text, room);
+                let close = rect.with_min_x(rect.right() - Tokens::CONTROL);
+                let place = egui::UiBuilder::new().max_rect(close).id_salt(i);
+                let text = format!("{} {name}", t("Remove"));
+                let mut ui = ui.new_child(place);
+                if icon_button(&mut ui, "close", &text, "", true, false).clicked() {
+                    event = Some(Event::Detach(i));
+                }
+            }
+        });
+    }
     Frame::NONE
         .fill(tk.control_fill)
         .stroke(Stroke::new(1.0, tk.field_border))
@@ -200,27 +468,42 @@ fn compose(ui: &mut Ui, tk: &Tokens, draft: &mut String, busy: bool) -> Option<E
                             .desired_width(f32::INFINITY)
                             .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
                     );
+                    if ui.data_mut(|d| d.remove_temp::<bool>(focus_id())).is_some() {
+                        r.request_focus();
+                    }
                     send = r.has_focus()
                         && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                 });
         });
-    let stop = ui
-        .with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let clicked = {
-                let ready = !busy && !draft.trim().is_empty();
-                button(ui, tk, t(if busy { "Stop" } else { "Send" }), ready).clicked()
+    ui.horizontal(|ui| {
+        let r = icon_button(ui, "plus", t("Attach"), "", true, false);
+        egui::Popup::menu(&r).show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, name) in v.attach.iter().enumerate() {
+                if menu_row(ui, name, "", false).clicked() {
+                    event = Some(Event::Attach(i));
+                    ui.close();
+                }
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            let (text, hint) = match (v.busy, v.stopping) {
+                (false, _) => ("Send", ""),
+                (_, false) => ("Stop", ""),
+                _ => ("End now", "Disconnect the agent without waiting for it"),
             };
+            let ready = !v.busy && v.agent.is_some() && !draft.trim().is_empty();
+            let clicked = tip(button(ui, tk, t(text), ready), t(hint), "").clicked();
+            if clicked && v.busy {
+                event = Some(Event::Stop);
+            }
             send |= clicked;
-            clicked && busy
-        })
-        .inner;
-    if stop {
-        return Some(Event::Stop);
+        });
+    });
+    if send && !v.busy && !draft.trim().is_empty() {
+        return Some(Event::Send);
     }
-    if !send || busy || draft.trim().is_empty() {
-        return None;
-    }
-    Some(Event::Send(std::mem::take(draft).trim().to_owned()))
+    event
 }
 #[cfg(test)]
 mod test {
@@ -236,22 +519,41 @@ mod test {
             assert_eq!(job.text, "Plan\n•  put C3 at VCC\n2 * 3 ** 4 `\na - b");
         });
     }
+    fn view<'a>(items: &'a [Item<'a>]) -> View<'a> {
+        View {
+            agents: &[],
+            agent: Some("Claude"),
+            status: "Ready",
+            settings: None,
+            items,
+            commands: &[],
+            attached: &[],
+            attach: &[],
+            busy: false,
+            stopping: false,
+        }
+    }
     #[test]
     fn enter_sends_and_shift_enter_breaks_line() {
         let ctx = Context::default();
         let (mut draft, mut got) = (String::new(), Vec::new());
+        let long = "hello ".repeat(60);
         let items = [
-            Item::User("hi".into()),
-            Item::Agent("hello ".repeat(60)),
+            Item::User("hi"),
+            Item::Agent(&long),
             Item::Tool {
-                title: "erc.run".into(),
-                status: "done".into(),
+                title: "erc.run",
+                status: "done",
+                detail: "",
             },
-            Item::Notice("offline".into()),
+            Item::Notice("offline"),
         ];
+        let view = view(&items);
         let mut bottom = 0.0;
         let mut show = |ui: &mut Ui| {
-            got.extend(chat(ui, &["Claude"], "ready", &items, &mut draft, false));
+            if chat(ui, &view, &mut draft) == Some(Event::Send) {
+                got.push(std::mem::take(&mut draft));
+            }
             bottom = ui.min_rect().bottom();
         };
         let enter = |modifiers| Input::Key {
@@ -288,7 +590,7 @@ mod test {
             &mut show,
         );
         assert!(bottom <= 401.0, "{bottom}");
-        assert_eq!(got, [Event::Send("a\nb".into())]);
+        assert_eq!(got, ["a\nb"]);
         assert!(draft.is_empty());
     }
 }

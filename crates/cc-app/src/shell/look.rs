@@ -107,6 +107,16 @@ fn board(u: &mut User) {
         u.shot(name);
     }
     u.app.s.board.selected.clear();
+    u.app.command("panel.set");
+    u.wait(0.3);
+    u.shot("panel-none");
+    u.click_text("Make a panel");
+    u.wait(0.3);
+    u.shot("panel-score");
+    u.click_text("Tabs");
+    u.wait(0.3);
+    u.shot("panel-tabs");
+    u.press(Key::Escape);
     for tool in ["route.track", "tool.zone", "tool.text", "tool.place"] {
         u.app.action(tool);
         let c = u.size.to_pos2() / 2.0;
@@ -184,7 +194,13 @@ fn library(u: &mut User) {
     u.shot("cursors");
     go(u, 4);
     u.shot("library");
-    for id in ["part.new", "part.wizard", "part.import", "part.pins"] {
+    for id in [
+        "part.new",
+        "part.wizard",
+        "part.import",
+        "part.pins",
+        "part.libraries",
+    ] {
         u.app.action(id);
         u.wait(0.3);
         u.shot(id);
@@ -203,9 +219,12 @@ fn rest(u: &mut User) {
     u.wait(0.3);
     u.shot("assistant");
     use cc_agent::Entry;
-    let tool = |title: &str, status: &str| Entry::Tool {
-        title: title.into(),
-        status: status.into(),
+    let tool = |title: &str, status: &str| {
+        Entry::Tool(cc_agent::Call {
+            title: title.into(),
+            status: status.into(),
+            ..Default::default()
+        })
     };
     u.app.s.chat.entries = vec![
         Entry::User("Add a decoupling capacitor to U1 and route the board.".into()),
@@ -369,4 +388,53 @@ fn real_project() {
     u.shot("light");
     go(&mut u, 1);
     u.shot("pcb-light");
+}
+#[test]
+#[ignore = "only pictures, with the installed libraries"]
+fn parts() {
+    for (light, size) in [(false, vec2(1280.0, 720.0)), (true, vec2(1440.0, 900.0))] {
+        let mut u = user(size, light);
+        let ctx = u.ctx.clone();
+        u.app.read_libraries(&ctx);
+        go(&mut u, 0);
+        // The tab of the left dock, not the workspace.
+        let tab = u.texts.iter().rfind(|t| t.0 == "Library");
+        let tab = tab.map(|t| t.1.center());
+        tab.into_iter().for_each(|at| u.click(at));
+        u.shot("reading");
+        while u.app.s.libraries.busy() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            u.frame(vec![]);
+        }
+        u.app.s.parts.search_for("ne555p pins:8");
+        settle(&mut u);
+        u.shot("found");
+        u.click_text("Package, pins");
+        settle(&mut u);
+        u.shot("narrow");
+        go(&mut u, 4);
+        u.click_text("With 3D body");
+        u.click_text("Installed");
+        settle(&mut u);
+        u.shot("installed");
+        u.app.action("part.new");
+        u.app.action("part.wizard");
+        settle(&mut u);
+        for family in ["Moulded body (tantalum, SMA)", "SOT-223", "QFN", "BGA"] {
+            let now = u.texts.iter().any(|t| t.0 == "Chip (R, C, L)");
+            let old = if now { "Chip (R, C, L)" } else { "Package" };
+            u.click_text(old);
+            u.wait(0.2);
+            u.click_text(family);
+            settle(&mut u);
+            u.shot(family.split([' ', ',']).next().unwrap());
+            u.app.action("part.wizard");
+            u.wait(0.2);
+            u.app.action("part.wizard");
+            settle(&mut u);
+        }
+        u.app.action("part.libraries");
+        settle(&mut u);
+        u.shot("my-libraries");
+    }
 }

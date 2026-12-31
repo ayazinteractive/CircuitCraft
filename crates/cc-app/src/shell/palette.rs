@@ -82,7 +82,11 @@ impl Palette {
                 "app.assistant" => "assistant",
                 "app.home" => "home",
                 "app.save_as" => "save",
-                "app.theme" => "theme",
+                "app.save_copy" => "save",
+                "app.revert" | "app.earlier" => "undo",
+                "app.messages" | "app.about" => "info",
+                "app.shortcuts" => "keyboard",
+                "app.theme" | "app.theme_system" => "theme",
                 _ => "settings",
             };
             self.command(s, id, label, icon);

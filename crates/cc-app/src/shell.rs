@@ -1,13 +1,16 @@
+mod examples;
+mod more;
 mod palette;
 mod preferences;
 mod start;
 
+use crate::keep::{self, Copy, Crashed, Keep};
 use crate::prefs::{self, APP_ACTIONS, Store};
 use crate::state::AppState;
 use crate::{board3d, chat, library, pcb, schematic, simulate};
 use cc_look::Tokens;
 use cc_look::text::t;
-use cc_ui::shell::{Tab, TopBar};
+use cc_ui::shell::{Hit, Tab, Tone, TopBar};
 use cc_ui::{dock, forms};
 use eframe::icon_data::IconDataExt as _;
 use egui::{Frame, Panel};
@@ -18,7 +21,19 @@ const WORKSPACES: [&str; 5] = ["Schematic", "PCB", "Simulate", "3D", "Library"];
 const LIBRARY: usize = 4;
 /// Width of the assistant.
 const CHAT: f32 = 340.0;
-const NOTICE_SECONDS: f64 = 4.0;
+/// The menu at the right of the top bar.
+const MENU: [&str; 8] = [
+    "app.save_as",
+    "app.save_copy",
+    "app.revert",
+    "app.earlier",
+    "app.messages",
+    "app.shortcuts",
+    "app.theme_system",
+    "app.about",
+];
+/// Notices that can be read again.
+const MESSAGES: usize = 200;
 /// These need parameters, but the shell fills them in or asks for them.
 const HANDLED: [&str; 2] = ["project.save", "project.open"];
 
@@ -32,10 +47,22 @@ enum Window {
         found: Vec<String>,
     },
     Preferences(preferences::Page),
+    /// Copies of the board for the assembly house.
+    Panel(Box<crate::panel::Form>),
     /// What an import left out or changed.
     Notes(Vec<String>),
+    /// Why the autorouter left connections open.
+    Unrouted(Vec<String>),
     /// The project has changes that would be lost.
     Unsaved(Next),
+    /// Work that a crash left behind; the first of `App::crashed`.
+    Recover,
+    Revert,
+    Earlier(Vec<Copy>),
+    Messages,
+    Shortcuts,
+    /// The filter of the list of crates.
+    About(String),
 }
 /// What to do after the question about unsaved changes.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +70,9 @@ enum Next {
     /// `project.new` or `project.sample`
     Command(String),
     Open(String),
+    /// The number of an example.
+    Example(usize),
+    Earlier(Copy),
     Close,
 }
 
@@ -62,11 +92,21 @@ struct App {
     keep_right: bool,
     screenshot: Option<PathBuf>,
     frames: u32,
+    keep: Keep,
+    crashed: Vec<Crashed>,
+    /// Every notice so far, the newest last: when, what kind and the text.
+    messages: Vec<(u64, Tone, String)>,
+    tools: more::Tools,
+    /// The theme of the last frame; another one now is a choice of the user.
+    light: bool,
+    /// Left, top, width and height of the window and since when it is there.
+    rests: ([f32; 4], f64),
 }
 
 /// The visible notice, the button on it and the time it closes.
 #[derive(Debug)]
 struct Toast {
+    tone: Tone,
     text: String,
     action: Option<(&'static str, &'static str)>,
     until: f64,
@@ -88,12 +128,27 @@ pub fn run(project: Option<PathBuf>) -> Result<(), String> {
     let screenshot = std::env::var_os("CIRCUITCRAFT_SCREENSHOT").map(PathBuf::from);
     // A screenshot run neither reads nor writes the user's preferences.
     let path = prefs::default_path().filter(|_| screenshot.is_none());
+    let dir = path.as_ref().and_then(|p| Some(p.parent()?.to_owned()));
+    keep::catch_crashes();
+    let (store, notice) = Store::open(path);
+    let now = store.prefs();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("CircuitCraft")
+        .with_app_id("circuitcraft")
+        .with_icon(egui::IconData {
+            rgba: cc_look::app_icon::rgba(256),
+            width: 256,
+            height: 256,
+        })
+        .with_inner_size(now.size.unwrap_or([1440.0, 900.0]))
+        .with_min_inner_size([1280.0, 720.0])
+        .with_maximized(now.maximized);
+    if let Some(place) = now.place {
+        viewport = viewport.with_position(place);
+    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("CircuitCraft")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1280.0, 720.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -101,18 +156,29 @@ pub fn run(project: Option<PathBuf>) -> Result<(), String> {
         options,
         Box::new(move |cc| {
             let session = cc_engine::Session::new(cc_model::samples::divider());
-            let (store, notice) = Store::open(path);
             let mut app = App::new(AppState::new(session), store);
-            app.s.notice = notice;
-            app.s.prefs.light = light.unwrap_or(app.s.prefs.light);
+            app.keep = Keep::new(dir);
+            if let Some(text) = notice {
+                app.s.warn(text);
+            }
+            if let Some(light) = light {
+                (app.s.prefs.light, app.s.prefs.system_theme) = (light, false);
+            }
             app.s.chat.open = std::env::var_os("CIRCUITCRAFT_CHAT").is_some();
             app.workspace = workspace;
             app.screenshot = screenshot;
+            app.s.board3d.gpu = cc.wgpu_render_state.clone();
             app.s.picker = Some(crate::pick::native);
             let opened = project.is_some_and(|path| app.open_project(&path));
-            if asked.is_err() && app.screenshot.is_none() && !opened {
+            let start = app.screenshot.is_none() && asked.is_err();
+            if (start && !opened) || asked.as_deref() == Ok("start") {
                 app.command("app.home");
             }
+            app.crashed = app.keep.crashed();
+            if !app.crashed.is_empty() {
+                app.window = Some(Window::Recover);
+            }
+            app.tools.check(&cc.egui_ctx);
             cc_look::fonts::install(&cc.egui_ctx);
             motion(&cc.egui_ctx, 0.12);
             theme(app.s.prefs.light).apply(&cc.egui_ctx);
@@ -176,6 +242,7 @@ fn runs(id: &str) -> bool {
 impl App {
     fn new(mut s: AppState, store: Store) -> Self {
         s.prefs = store.prefs();
+        let light = s.prefs.light;
         App {
             s,
             workspace: 0,
@@ -189,6 +256,12 @@ impl App {
             keep_right: false,
             screenshot: None,
             frames: 0,
+            keep: Keep::default(),
+            crashed: Vec::new(),
+            messages: Vec::new(),
+            tools: Default::default(),
+            light,
+            rests: Default::default(),
         }
     }
 
@@ -215,9 +288,8 @@ impl App {
             if self.s.warned("close") {
                 return;
             }
-            self.s.notice = Some(
-                "A part in the Library has unsaved changes. Save it there; closing again discards them."
-                    .into(),
+            self.s.warn(
+                "A part in the Library has unsaved changes. Save it there; closing again discards them.",
             );
         } else if self.s.dirty() {
             self.window = Some(Window::Unsaved(Next::Close));
@@ -236,6 +308,8 @@ impl App {
         let done = match &next {
             Next::Command(id) => self.s.replace(id, json!({})),
             Next::Open(path) => self.open_project(path.as_ref()),
+            Next::Example(n) => self.open_example(*n),
+            Next::Earlier(copy) => self.bring_back(copy),
             Next::Close => {
                 if let Some(ctx) = ctx {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -258,7 +332,18 @@ impl App {
         }
         let file = path.file_name().is_some_and(|n| n == "project.ccraft");
         let dir = path.parent().filter(|_| file).unwrap_or(&path);
-        self.s.replace("project.open", json!({ "path": dir }))
+        if !self.keep.claim(dir) {
+            self.s.fail(format!(
+                "{} is open in another CircuitCraft window. Close it there first.",
+                dir.display()
+            ));
+            return false;
+        }
+        let done = self.s.replace("project.open", json!({ "path": dir }));
+        if !done && let Some(old) = &self.s.path {
+            self.keep.claim(old);
+        }
+        done
     }
 
     fn command(&mut self, id: &str) {
@@ -281,6 +366,24 @@ impl App {
             "project.save" => self.s.save(),
             "project.new" | "project.sample" => self.go_on(Next::Command(id.into()), None),
             "app.save_as" => self.s.save_as(),
+            "app.save_copy" => self.s.save_copy(),
+            "app.revert" if self.s.path.is_none() => {
+                self.s
+                    .warn("This project was never saved, so there is nothing to go back to.");
+            }
+            "app.revert" if !self.s.dirty() => {
+                self.s.notice = Some("There are no changes since the last save.".into());
+            }
+            "app.revert" => self.window = Some(Window::Revert),
+            "app.earlier" => {
+                let path = self.s.path.clone();
+                let all = path.map(|p| self.keep.history(&p)).unwrap_or_default();
+                self.window = Some(Window::Earlier(all));
+            }
+            "app.messages" => self.window = Some(Window::Messages),
+            "app.shortcuts" => self.window = Some(Window::Shortcuts),
+            "app.about" => self.window = Some(Window::About(String::new())),
+            "app.theme_system" => self.s.prefs.system_theme = true,
             "project.open" if self.s.picker.is_some() => {
                 if let Some(path) = self.s.pick(crate::pick::Pick::Project) {
                     self.go_on(Next::Open(path.to_string_lossy().into_owned()), None);
@@ -295,6 +398,9 @@ impl App {
                     found: found.iter().map(|p| p.display().to_string()).collect(),
                 });
             }
+            "app.unrouted" => {
+                self.window = Some(Window::Unrouted(self.s.unrouted.clone()));
+            }
             "app.home" => {
                 let recent = self.s.prefs.recent.iter();
                 let exists = |p: &String| std::path::Path::new(p).is_dir();
@@ -303,6 +409,7 @@ impl App {
                 ));
             }
             "app.preferences" => self.window = Some(Window::Preferences(Default::default())),
+            "panel.set" => crate::panel::ask(),
             "app.search" => self.palette = Some(palette::Palette::new(&self.s, self.workspace)),
             "app.assistant" => {
                 self.s.chat.open = !self.s.chat.open;
@@ -325,7 +432,7 @@ impl App {
                 if missing.is_empty() {
                     self.s.run(id, json!({}));
                 } else {
-                    self.s.notice = Some(format!(
+                    self.s.warn(format!(
                         "{} needs parameters: {}. Use its tool in the workspace or ask the assistant.",
                         spec.map_or(id, |c| c.label),
                         missing.join(", ")
@@ -400,6 +507,10 @@ impl App {
         let (can_undo, can_redo) = draft.unwrap_or(project);
         let title = self.s.session.project().name.clone();
         let p = &self.s.prefs;
+        let label = |id: &'static str| Some((id, APP_ACTIONS.iter().find(|a| a.0 == id)?.1));
+        // The start page hides the project, so it offers only what is about the program.
+        let there = |id: &&str| !start || !MENU[..4].contains(id);
+        let menu: Vec<_> = MENU.into_iter().filter(there).filter_map(label).collect();
         let bar = TopBar {
             title: if start { "" } else { &title },
             dirty: self.s.dirty(),
@@ -407,6 +518,7 @@ impl App {
             can_undo,
             can_redo,
             assistant: self.s.chat.open,
+            menu: &menu,
             docks: (!start).then_some([p.left_dock, p.right_dock && !self.yields]),
         };
         let before = self.workspace;
@@ -469,6 +581,9 @@ impl App {
         if !self.s.notes.is_empty() {
             self.window = Some(Window::Notes(std::mem::take(&mut self.s.notes)));
         }
+        if crate::panel::asked() {
+            self.window = Some(Window::Panel(Default::default()));
+        }
         let Some(mut window) = self.window.take() else {
             return;
         };
@@ -506,33 +621,35 @@ impl App {
                     next = chosen.map(Next::Open);
                 })
             }
-            Window::Notes(notes) => {
-                cc_ui::shell::window(ctx, "notes", t("Imported with changes"), 640.0, |ui| {
-                    ui.label(t(
-                        "The project is open. These things differ from the KiCad files:",
-                    ));
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(360.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for n in notes.iter() {
-                                let mut n = n.clone();
-                                if let Some(first) = n.get_mut(..1) {
-                                    first.make_ascii_uppercase();
-                                }
-                                ui.add(egui::Label::new(format!("•  {n}")).wrap());
-                                ui.add_space(4.0);
-                            }
-                        });
-                })
-            }
+            Window::Notes(lines) => list(
+                ctx,
+                "Imported with changes",
+                "The project is open. These things differ from the KiCad files:",
+                lines,
+            ),
+            Window::Unrouted(lines) => list(
+                ctx,
+                "Autorouter",
+                "Everything else is routed. These need your attention:",
+                lines,
+            ),
+            Window::Panel(form) => crate::panel::show(ctx, &mut self.s, form),
             Window::Preferences(page) => {
                 let before = self.s.prefs.folders.clone();
                 let open = page.show(ctx, &mut self.s, &mut libraries);
                 libraries |= self.s.prefs.folders != before;
                 open
             }
+            Window::Recover => self.recover(ctx),
+            Window::Revert => self.revert(ctx),
+            Window::Earlier(all) => {
+                let (open, chosen) = more::earlier(ctx, all);
+                next = chosen.map(Next::Earlier);
+                open
+            }
+            Window::Messages => more::messages(ctx, &self.messages),
+            Window::Shortcuts => more::shortcuts(ctx, &self.s.prefs),
+            Window::About(filter) => more::about(ctx, filter, &self.tools, self.keep.logs()),
             Window::Unsaved(then) => {
                 let name = &self.s.session.project().name;
                 let title = format!("Save the changes to \"{name}\"?");
@@ -567,28 +684,45 @@ impl App {
     /// The notice, or the running background job and its cancel button.
     fn toast(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        let action = self.s.action.take();
+        let (action, tone) = (self.s.action.take(), self.s.tone.take());
         if let Some(text) = self.s.notice.take() {
+            let tone = tone.unwrap_or(Tone::Plain);
+            let least = match tone {
+                Tone::Error => 12.0,
+                Tone::Warning => 8.0,
+                _ => 4.0,
+            };
             // Long notices stay long enough to be read.
-            let seconds = NOTICE_SECONDS.max(text.len() as f64 * 0.06);
+            let until = now + f64::max(least, text.len() as f64 * 0.06);
+            if self.messages.len() >= MESSAGES {
+                self.messages.remove(0);
+            }
+            self.messages.push((keep::now(), tone, text.clone()));
             self.toast = Some(Toast {
+                tone,
                 text,
                 action,
-                until: now + seconds,
+                until,
             });
         }
         if let Some(toast) = self.toast.take_if(|t| now >= t.until) {
             drop(toast);
         }
-        if let Some(toast) = &self.toast {
-            let wait = std::time::Duration::from_secs_f64(toast.until - now);
-            ctx.request_repaint_after(wait);
+        if let Some(toast) = &mut self.toast {
             let action = toast.action;
-            if cc_ui::shell::toast(ctx, &toast.text, action.map(|a| a.0)) {
-                self.toast = None;
-                if let Some((_, id)) = action {
-                    self.command(id);
+            match cc_ui::shell::toast(ctx, toast.tone, &toast.text, action.map(|a| a.0)) {
+                Some(Hit::Read) => toast.until = toast.until.max(now + 2.0),
+                Some(hit) => {
+                    self.toast = None;
+                    if let (Hit::Action, Some((_, id))) = (hit, action) {
+                        self.command(id);
+                    }
                 }
+                None => {}
+            }
+            if let Some(toast) = &self.toast {
+                let wait = std::time::Duration::from_secs_f64((toast.until - now).max(0.0));
+                ctx.request_repaint_after(wait);
             }
         } else if let Some(w) = &self.s.work {
             if cc_ui::shell::busy(ctx, &w.label, w.cancel.is_cancelled()) {
@@ -648,6 +782,26 @@ const MAIN: [&[&str]; 5] = [
     &[],
     &["part.save"],
 ];
+/// A window with a line of introduction and a list. false once it is closed.
+fn list(ctx: &egui::Context, title: &str, about: &str, lines: &[String]) -> bool {
+    cc_ui::shell::window(ctx, "notes", t(title), 640.0, |ui| {
+        ui.label(t(about));
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for n in lines {
+                    let mut n = n.clone();
+                    if let Some(first) = n.get_mut(..1) {
+                        first.make_ascii_uppercase();
+                    }
+                    ui.add(egui::Label::new(format!("•  {n}")).wrap());
+                    ui.add_space(4.0);
+                }
+            });
+    })
+}
 fn tabs(s: &AppState, workspace: usize) -> Vec<Tab> {
     match workspace {
         0 => schematic::tabs(s),
@@ -689,6 +843,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
+    fn on_exit(&mut self) {
+        self.leave();
+    }
 }
 
 impl App {
@@ -701,6 +858,7 @@ impl App {
                 || matches!(&app.window, Some(w) if !matches!(w, Window::Start(_)))
         };
         let before = above(self);
+        self.surroundings(&ctx);
         self.shortcuts(&ctx);
         let modal = open(self);
         if self.palette.is_none()
@@ -721,6 +879,7 @@ impl App {
         self.s.poll_work();
         self.s.libraries.poll();
         chat::poll(&ctx, &mut self.s);
+        pcb::poll(&ctx, &mut self.s);
         self.guard_close(&ctx);
         self.yields = self.makes_room(ctx.content_rect().width());
         let p = &self.s.prefs;
@@ -751,7 +910,7 @@ impl App {
             ctx.request_repaint();
         }
         if let Err(e) = self.store.sync(&self.s.prefs) {
-            self.s.notice = Some(e);
+            self.s.fail(e);
         }
         self.toast(&ctx);
         self.capture(&ctx);
@@ -789,8 +948,18 @@ impl App {
         }
         if let Some(Window::Start(recent)) = &self.window {
             let title = self.s.session.project().name.clone();
-            let hit = start::show(ui, recent, &title);
+            let setup = start::Setup {
+                libraries: self.s.has_libraries(),
+                ngspice: self.tools.ngspice(),
+            };
+            let hit = start::show(ui, recent, &title, &setup);
             match hit {
+                Some(start::Event::Example(n)) => self.go_on(Next::Example(n), None),
+                Some(start::Event::Folders) => self.s.parts.open_preferences = true,
+                Some(start::Event::Check) => {
+                    self.tools.check(&ctx);
+                    self.read_libraries(&ctx);
+                }
                 Some(start::Event::Command(id)) => self.command(id),
                 Some(start::Event::Open(path)) => self.go_on(Next::Open(path), None),
                 Some(start::Event::Back) => self.window = None,
@@ -810,6 +979,8 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod channels;
 #[cfg(test)]
 mod drive;
 #[cfg(test)]

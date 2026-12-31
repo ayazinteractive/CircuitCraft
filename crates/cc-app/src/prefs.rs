@@ -7,15 +7,26 @@ use std::path::{Path, PathBuf};
 const VERSION: u32 = 1;
 const RECENT: usize = 8;
 /// Shell actions that are not project commands: id, label, default key.
-pub const APP_ACTIONS: [(&str, &str, &str); 8] = [
+pub const APP_ACTIONS: [(&str, &str, &str); 15] = [
     ("app.search", "Search", "Cmd+K"),
     ("app.preferences", "Preferences", "Cmd+,"),
     ("app.save_as", "Save project as…", "Cmd+Shift+S"),
+    ("app.save_copy", "Save a copy…", ""),
+    ("app.revert", "Revert to saved", ""),
+    ("app.earlier", "Earlier saves…", ""),
     ("app.left_dock", "Show or hide the left panel", "Cmd+1"),
     ("app.right_dock", "Show or hide the right panel", "Cmd+2"),
     ("app.assistant", "Show or hide the assistant", "Cmd+J"),
     ("app.home", "Start page", ""),
     ("app.theme", "Switch between light and dark", ""),
+    (
+        "app.theme_system",
+        "Follow the light or dark theme of the system",
+        "",
+    ),
+    ("app.messages", "Messages", ""),
+    ("app.shortcuts", "Keyboard shortcuts", "F1"),
+    ("app.about", "About CircuitCraft", ""),
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -23,6 +34,12 @@ pub const APP_ACTIONS: [(&str, &str, &str); 8] = [
 pub struct Prefs {
     pub version: u32,
     pub light: bool,
+    /// `light` follows the system.
+    pub system_theme: bool,
+    /// Left and top, then width and height of the window in points.
+    pub place: Option<[f32; 2]>,
+    pub size: Option<[f32; 2]>,
+    pub maximized: bool,
     /// Index into the assistant's permission modes.
     pub permission: usize,
     pub schematic_grid: bool,
@@ -58,6 +75,10 @@ impl Default for Prefs {
         Prefs {
             version: VERSION,
             light: false,
+            system_theme: true,
+            place: None,
+            size: None,
+            maximized: false,
             permission: 1,
             schematic_grid: true,
             board_grid: true,

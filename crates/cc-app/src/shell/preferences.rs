@@ -254,9 +254,16 @@ impl Page {
     }
 }
 fn general(ui: &mut Ui, p: &mut Prefs) {
-    let mut theme = usize::from(p.light);
-    if forms::segmented_row(ui, t("Theme"), &[t("Dark"), t("Light")], &mut theme) {
-        p.light = theme == 1;
+    let mut theme = match (p.system_theme, p.light) {
+        (true, _) => 0,
+        (_, light) => 1 + usize::from(light),
+    };
+    let names = [t("System"), t("Dark"), t("Light")];
+    if forms::segmented_row(ui, t("Theme"), &names, &mut theme) {
+        p.system_theme = theme == 0;
+        if theme > 0 {
+            p.light = theme == 2;
+        }
     }
     forms::heading(ui, t("Panels"));
     forms::check_row(ui, t("Show the left panel"), &mut p.left_dock);

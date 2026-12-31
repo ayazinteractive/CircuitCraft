@@ -1,6 +1,7 @@
 //! What lies above the workspace: windows, the command palette, questions, notices and progress.
 use crate::base::{icon_at, icon_button, line};
 use crate::forms;
+use crate::shell::Tone;
 use crate::tree::{self, Entry};
 use cc_look::{Tokens, fonts};
 use egui::{
@@ -367,7 +368,7 @@ pub fn command_palette(
 }
 
 /// The place of notices: the bottom center, above the status bar and the zoom buttons.
-fn bottom(ctx: &Context, id: &str, body: impl FnOnce(&mut Ui)) {
+fn bottom(ctx: &Context, id: &str, body: impl FnOnce(&mut Ui)) -> egui::Response {
     egui::Area::new(Id::unique(id))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_BOTTOM, [0.0, -92.0])
@@ -375,29 +376,44 @@ fn bottom(ctx: &Context, id: &str, body: impl FnOnce(&mut Ui)) {
             raised(ctx)
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, body);
-        });
+        })
+        .response
 }
-/// A short notice with an optional action. `true` when the action was clicked.
-pub fn toast(ctx: &Context, text: &str, action: Option<&str>) -> bool {
+/// What the user did with a notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Action,
+    Close,
+    /// The pointer rests on it, so it is being read.
+    Read,
+}
+/// A short notice with an optional action.
+pub fn toast(ctx: &Context, tone: Tone, text: &str, action: Option<&str>) -> Option<Hit> {
     let tk = Tokens::get(ctx);
-    let mut hit = false;
-    bottom(ctx, "cc_notice", |ui| {
-        let room = 520.0_f32.min(ctx.content_rect().width() - 80.0);
+    let mut hit = None;
+    let r = bottom(ctx, "cc_notice", |ui| {
+        let (icon, ink) = crate::shell::tone(ui, tone);
+        let room = 520.0_f32.min(ctx.content_rect().width() - 140.0);
         let galley = ui
             .painter()
             .layout(text.to_owned(), fonts::body(), tk.text, room);
         ui.horizontal(|ui| {
+            let (at, _) = ui.allocate_exact_size(vec2(16.0, Tokens::CONTROL), Sense::hover());
+            icon_at(ui, at.center(), icon, ink);
             let size = vec2(galley.size().x, galley.size().y.max(Tokens::CONTROL));
             let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Alert, true, text));
             let at = Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size());
             ui.painter().galley(at.min, galley, tk.text);
-            if let Some(action) = action {
-                hit = forms::push_button(ui, action, false);
+            if action.is_some_and(|a| forms::push_button(ui, a, false)) {
+                hit = Some(Hit::Action);
+            }
+            if icon_button(ui, "close", "Close", "", true, false).clicked() {
+                hit = Some(Hit::Close);
             }
         });
     });
-    hit
+    hit.or(r.contains_pointer().then_some(Hit::Read))
 }
 /// A running job in the place of the notices. `true` when Cancel was clicked.
 pub fn busy(ctx: &Context, text: &str, stopping: bool) -> bool {

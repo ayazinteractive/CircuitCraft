@@ -1,5 +1,6 @@
 use cc_engine::{Access, CommandError, Effect, Session};
 use cc_model::{Cancel, Project};
+use cc_ui::shell::Tone;
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -42,12 +43,16 @@ pub struct AppState {
     pub parts: crate::parts_panel::PartsPanel,
     pub prefs: crate::prefs::Prefs,
     pub notice: Option<String>,
+    /// What the notice is; `None` is information. Set beside it, or by `warn` and `fail`.
+    pub tone: Option<Tone>,
     /// A button for the notice: its label and the command it runs.
     pub action: Option<(&'static str, &'static str)>,
     /// Set by a workspace to open another one; the shell switches after drawing and clears it.
     pub go: Option<Workspace>,
     /// What an import left out or changed; the shell shows it and clears it.
     pub notes: Vec<String>,
+    /// Why the last autorouting left connections open, for the button on its notice.
+    pub unrouted: Vec<String>,
     pub libraries: Libraries,
     pub work: Option<Work>,
     /// The file dialogs; none in tests, where a path is typed instead.
@@ -55,6 +60,8 @@ pub struct AppState {
     /// The folder the project is saved in; none if it was never saved.
     pub path: Option<std::path::PathBuf>,
     pub saved_revision: u64,
+    /// Counts the saves into `path`, whoever asked for them.
+    pub saves: u32,
     /// The assistant's changes since the last prompt: undo depth before them, revision after them.
     turn: Option<(usize, u64)>,
     /// What the user was last warned about losing: the action, the revision and the part drafts.
@@ -138,12 +145,27 @@ impl Work {
         &self.done
     }
 }
+/// The open pins of an autorouting with their reasons, then what else it had to say.
+fn why_open(v: &Value) -> Vec<String> {
+    let pins = v["open"].as_array().into_iter().flatten().map(|o| {
+        let text = |k: &str| o[k].as_str().unwrap_or_default().to_string();
+        let net = match text("net") {
+            n if n == "0" => "GND".into(),
+            n => n,
+        };
+        format!("{} ({net}): {}", text("pin"), text("why"))
+    });
+    let more = v["messages"].as_array().into_iter().flatten();
+    pins.chain(more.filter_map(|m| Some(m.as_str()?.to_string())))
+        .collect()
+}
 impl AppState {
     pub fn new(session: Session) -> Self {
         let mut s = AppState {
             path: None,
             picker: None,
             notes: Vec::new(),
+            unrouted: Vec::new(),
             saved_revision: session.revision(),
             session,
             schematic: Default::default(),
@@ -155,6 +177,8 @@ impl AppState {
             parts: Default::default(),
             prefs: Default::default(),
             notice: None,
+            tone: None,
+            saves: 0,
             action: None,
             go: None,
             libraries: Default::default(),
@@ -181,6 +205,19 @@ impl AppState {
         self.squash_turn();
         self.turn = None;
     }
+    /// Is the project between two steps of the assistant's turn? They become one undo step when it ends.
+    pub fn in_turn(&self) -> bool {
+        self.turn
+            .is_some_and(|(_, revision)| revision == self.session.revision())
+    }
+    /// Something the user should know before going on.
+    pub fn warn(&mut self, text: impl Into<String>) {
+        (self.notice, self.tone) = (Some(text.into()), Some(Tone::Warning));
+    }
+    /// Something did not work.
+    pub fn fail(&mut self, text: impl Into<String>) {
+        (self.notice, self.tone) = (Some(text.into()), Some(Tone::Error));
+    }
     /// Runs a command; an error becomes a notice.
     pub fn run(&mut self, id: &str, params: serde_json::Value) -> Option<serde_json::Value> {
         if !matches!(cc_engine::effect(id, &params), Some(Effect::Read)) {
@@ -189,7 +226,7 @@ impl AppState {
         match self.session.execute(id, &params) {
             Ok(v) => Some(v),
             Err(e) => {
-                self.notice = Some(e.message);
+                self.fail(e.message);
                 None
             }
         }
@@ -204,7 +241,7 @@ impl AppState {
         }
         self.session
             .batch(cmds)
-            .map_err(|e| self.notice = Some(e.message))
+            .map_err(|e| self.fail(e.message))
             .ok()
     }
     /// Starts a job in the background; `poll_work` collects the result.
@@ -217,8 +254,7 @@ impl AppState {
         done: Done,
     ) {
         if self.work.is_some() {
-            self.notice =
-                Some("Another job is running. Wait for it to finish or cancel it.".into());
+            self.warn("Another job is running. Wait for it to finish or cancel it.");
             return;
         }
         if !matches!(done, Done::Agent(_)) {
@@ -298,8 +334,24 @@ impl AppState {
                 if r.as_ref().is_err_and(|e| e.code == "stale") {
                     self.action = Some(("Run again", "route.auto"));
                 }
+                self.tone = Some(match &r {
+                    Ok(v)
+                        if v.first().is_some_and(|v| {
+                            v["failed"].as_array().is_some_and(|f| !f.is_empty())
+                        }) =>
+                    {
+                        Tone::Warning
+                    }
+                    Ok(_) => Tone::Good,
+                    Err(e) if e.message == "Cancelled" => Tone::Plain,
+                    Err(_) => Tone::Error,
+                });
                 self.notice = Some(match r {
                     Ok(v) => {
+                        self.unrouted = v.first().map(why_open).unwrap_or_default();
+                        if !self.unrouted.is_empty() {
+                            self.action = Some(("Show details", "app.unrouted"));
+                        }
                         let failed = v.first().and_then(|v| v["failed"].as_array());
                         let n = failed.map_or(0, Vec::len);
                         match n {
@@ -319,7 +371,7 @@ impl AppState {
                     if e.code == "stale" {
                         self.action = Some(("Run again", "sim.run"));
                     }
-                    self.notice = Some(e.message);
+                    self.fail(e.message);
                 }
             },
         }
@@ -334,6 +386,7 @@ impl AppState {
                     if let Some(path) = &self.path {
                         self.prefs.remember(path);
                     }
+                    self.saves += u32::from(id == "project.save");
                 }
                 _ => {
                     if !matches!(cc_engine::effect(id, p), Some(Effect::Read | Effect::File)) {
@@ -375,6 +428,29 @@ impl AppState {
         }
         self.save_to(path, replace);
     }
+    /// Writes the project to another folder and goes on with this one.
+    pub fn save_copy(&mut self) {
+        let Some(path) = self.pick(crate::pick::Pick::SaveAs) else {
+            return;
+        };
+        if Some(&path) == self.path.as_ref() {
+            return self.warn("That is the project itself. Choose another name for the copy.");
+        }
+        // Not in this session: a project without a name would take the one of the copy.
+        let mut copy = self.session.clone();
+        let q = serde_json::json!({
+            "path": path.to_string_lossy(),
+            // The dialog has asked before replacing a project.
+            "overwrite": path.join("project.ccraft").exists(),
+        });
+        match copy.execute("project.save", &q) {
+            Ok(_) => {
+                self.notice = Some(format!("Copy saved: {}", path.display()));
+                self.tone = Some(Tone::Good);
+            }
+            Err(e) => self.fail(e.message),
+        }
+    }
     /// The first save asks for a place; without dialogs it takes an unused name under `~/Documents/CircuitCraft`.
     pub fn save(&mut self) {
         if self.path.is_none() && self.picker.is_some() {
@@ -384,7 +460,7 @@ impl AppState {
             Some(p) => p.clone(),
             None => {
                 let Some(dir) = projects_dir() else {
-                    self.notice = Some("The project was not saved: no home folder was found. Set HOME and try again.".into());
+                    self.fail("The project was not saved: no home folder was found. Set HOME and try again.");
                     return;
                 };
                 free_path(&dir, &self.session.project().name)
@@ -398,9 +474,16 @@ impl AppState {
         if self.run("project.save", params).is_some() {
             self.saved_revision = self.session.revision();
             self.notice = Some(format!("Saved: {}", path.display()));
+            self.tone = Some(Tone::Good);
+            self.saves += 1;
             self.prefs.remember(&path);
             self.path = Some(path);
         }
+    }
+    /// Are there parts to search? `None` while the libraries are read.
+    pub fn has_libraries(&self) -> Option<bool> {
+        let filled = || cc_library::shared().is_some_and(|x| !x.entries.is_empty());
+        (!self.libraries.busy()).then(filled)
     }
     /// `true` if the same action was already refused once for exactly the same unsaved work.
     pub fn warned(&mut self, action: &'static str) -> bool {
@@ -415,13 +498,12 @@ impl AppState {
     /// unsaved changes.
     pub fn replace(&mut self, id: &str, params: Value) -> bool {
         if self.dirty() {
-            self.notice = Some("Save the project first (Cmd+S).".into());
+            self.warn("Save the project first (Cmd+S).");
             return false;
         }
         if !crate::library::unsaved(self).is_empty() && !self.warned("replace") {
-            self.notice = Some(
-                "A part in the Library has unsaved changes. Save it there; trying again discards it."
-                    .into(),
+            self.warn(
+                "A part in the Library has unsaved changes. Save it there; trying again discards it.",
             );
             return false;
         }

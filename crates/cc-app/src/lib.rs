@@ -1,7 +1,9 @@
 //! The application shell.
 pub mod board3d;
 pub mod chat;
+pub mod keep;
 pub mod library;
+mod panel;
 pub mod parts_panel;
 pub mod pcb;
 mod pick;
