@@ -10,7 +10,7 @@ use cc_look::{EdaTokens, Tokens};
 use cc_model::*;
 use draw::{Marks, Pen};
 use egui::{CursorIcon, FontId, Key, PointerButton, Pos2, Sense, Stroke};
-pub use geom::{all_items, paper_size};
+pub use geom::all_items;
 use geom::{
     anchor, banded, bounds, child_at, connects, drawing_points, edge, hit, moved, paper_area,
     push_l, snap, snap_connect,
@@ -144,25 +144,6 @@ pub fn hierarchy(p: &Project) -> Vec<(SheetId, usize)> {
 fn sheet_number(p: &Project, id: SheetId) -> usize {
     let all = hierarchy(p);
     all.iter().position(|x| x.0 == id).map_or(1, |n| n + 1)
-}
-/// Junctions and no-connect marks that would touch nothing once `gone` is deleted.
-pub fn loose_marks(p: &Project, id: SheetId, gone: &[Item]) -> Vec<Pt> {
-    let Some(sheet) = p.sheets.get(&id) else {
-        return Vec::new();
-    };
-    let mut left = sheet.clone();
-    let gone: BTreeSet<&Item> = gone.iter().collect();
-    left.symbols
-        .retain(|k, _| !gone.contains(&Item::Symbol(id, *k)));
-    left.wires
-        .retain(|k, _| !gone.contains(&Item::Wire(id, *k)));
-    left.children
-        .retain(|c| !gone.contains(&Item::Sheet(id, c.sheet)));
-    let marks = sheet.junctions.iter().chain(&sheet.no_connects);
-    let all: BTreeSet<Pt> = marks.copied().collect();
-    all.into_iter()
-        .filter(|q| !connects(p, &left, *q))
-        .collect()
 }
 fn extent(p: &Project, sh: &Sheet) -> (Pt, Pt) {
     let boxes = sh.symbols.values().map(|y| geom::symbol_box(p, y));

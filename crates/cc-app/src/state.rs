@@ -391,6 +391,7 @@ impl AppState {
             self.prefs.remember(path);
         }
         self.path = path;
+        self.session.forget_history();
         self.saved_revision = self.session.revision();
         self.library = Default::default();
         self.schematic.selected.clear();

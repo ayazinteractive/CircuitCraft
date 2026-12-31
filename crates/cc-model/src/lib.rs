@@ -388,3 +388,17 @@ pub const F_MASK: LayerId = LayerId(39);
 pub const B_MASK: LayerId = LayerId(38);
 pub const F_PASTE: LayerId = LayerId(35);
 pub const B_PASTE: LayerId = LayerId(34);
+/// Drawing size of a paper, landscape; `None` for no frame. The frame's top left corner is the sheet's origin.
+pub fn paper_size(name: &str) -> Option<Pt> {
+    let (w, h) = match name.to_ascii_lowercase().as_str() {
+        "a4" => (297.0, 210.0),
+        "a3" => (420.0, 297.0),
+        "a2" => (594.0, 420.0),
+        "a1" => (841.0, 594.0),
+        "a0" => (1189.0, 841.0),
+        "letter" => (279.4, 215.9),
+        "ansi_b" => (431.8, 279.4),
+        _ => return None,
+    };
+    Some(Pt::mm(w, h))
+}

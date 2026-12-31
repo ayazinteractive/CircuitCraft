@@ -112,7 +112,8 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, _access: &Access) -> Op
                 return Err(bad("paper", format!("Use one of {PAPERS:?}")));
             }
             sheet_mut(Arc::make_mut(next), Some(q.sheet))?.1.paper = q.paper;
-            Ok(json!({}))
+            let moved = shift::onto_paper(Arc::make_mut(next), q.sheet)?;
+            Ok(json!({ "moved": moved }))
         }),
         "project.set_info" => parse::<Info>(v).and_then(|q| {
             check_keys(&q.fields)?;

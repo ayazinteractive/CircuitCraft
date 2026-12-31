@@ -667,3 +667,62 @@ fn moving_a_part_reports_lost_connections() {
     let lost = away["disconnected"][0].as_str().unwrap();
     assert!(lost.starts_with("R1.2 from net"), "{lost}");
 }
+
+#[test]
+fn paper_open_save_and_delete_leave_nothing_odd() {
+    let mut s = Session::new(samples::divider());
+    let root = s.project().root;
+    // The sample is drawn around the origin, outside a frame that starts there.
+    let r = run(
+        &mut s,
+        "schematic.set_paper",
+        json!({"sheet": root, "paper": "A4"}),
+    );
+    assert_eq!(r["moved"], true);
+    let page = paper_size("A4").unwrap();
+    let inside = |q: &Pt| q.x.0 > 0 && q.y.0 > 0 && q.x < page.x && q.y < page.y;
+    assert!(
+        s.project().sheets[&root]
+            .wires
+            .values()
+            .flat_map(|w| &w.path)
+            .all(inside)
+    );
+    let nets = cc_net::extract(s.project()).0;
+    assert_eq!(nets, cc_net::extract(&samples::divider()).0);
+    let again = run(
+        &mut s,
+        "schematic.set_paper",
+        json!({"sheet": root, "paper": "A4"}),
+    );
+    assert_eq!(again["moved"], false);
+    // A saved pour is fresh again after opening.
+    run(&mut s, "pour.create", json!({"net": "0", "layer": 31}));
+    let dir = std::env::temp_dir().join(format!("cc-engine-open-{}", std::process::id()));
+    let path = dir.join("Lamp");
+    run(&mut s, "project.new", json!({}));
+    run(&mut s, "project.save", json!({"path": path}));
+    assert_eq!(s.project().name, "Lamp");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(
+        &mut s,
+        "project.save",
+        json!({"path": path, "overwrite": true}),
+    );
+    run(&mut s, "project.open", json!({"path": path}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let b = s.project().board.as_ref().unwrap();
+    assert!(
+        b.zones
+            .values()
+            .all(|z| z.filled_at.is_some() && !z.fill.is_empty())
+    );
+    // Junctions go with their last wire.
+    let sheet = &s.project().sheets[&root];
+    assert!(!sheet.junctions.is_empty());
+    let mut all: Vec<Item> = sheet.wires.keys().map(|k| Item::Wire(root, *k)).collect();
+    all.extend(sheet.symbols.keys().map(|k| Item::Symbol(root, *k)));
+    run(&mut s, "edit.delete", json!({"items": all}));
+    assert!(s.project().sheets[&root].junctions.is_empty());
+}

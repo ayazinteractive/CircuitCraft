@@ -67,6 +67,11 @@ impl Session {
     pub fn squash(&mut self, depth: usize) {
         self.undo.truncate(depth + 1);
     }
+    /// Drops the undo history, as when another project takes this one's place.
+    pub fn forget_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
@@ -104,7 +109,8 @@ impl Session {
         }
         let mut next = self.project.clone();
         let out = run::run(id, params, &mut next, self.revision + 1, access)?;
-        if id != "pour.fill" {
+        // Both leave fresh fills behind.
+        if !["pour.fill", "project.open"].contains(&id) {
             expire_fills(&self.project, &mut next);
         }
         if !Arc::ptr_eq(&next, &self.project) && next != self.project {

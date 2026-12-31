@@ -193,6 +193,48 @@ pub fn slide_sheet(s: &mut Sheet, on: &Picked, by: Pt) -> Res<()> {
     }
     Ok(())
 }
+/// Moves the whole drawing to the middle of the paper if a part of it lies outside the frame.
+pub fn onto_paper(p: &mut Project, sheet: SheetId) -> Res<bool> {
+    let pins = pins(p, sheet);
+    let Some(s) = p.sheets.get_mut(&sheet) else {
+        return Err(missing("sheet"));
+    };
+    let Some(page) = paper_size(&s.paper) else {
+        return Ok(false);
+    };
+    let all = Picked {
+        symbols: s.symbols.keys().copied().collect(),
+        wires: s.wires.keys().copied().collect(),
+        shapes: s.shapes.keys().copied().collect(),
+        boxes: s.children.iter().map(|c| c.sheet).collect(),
+    };
+    let mut at: Vec<Pt> = pins.into_iter().map(|x| x.1).collect();
+    at.extend(s.symbols.values().map(|y| y.at));
+    at.extend(s.wires.values().flat_map(|w| w.path.iter().copied()));
+    at.extend(s.children.iter().flat_map(|c| [c.at, c.at + c.size]));
+    for d in s.shapes.values_mut() {
+        at.extend(points(&mut d.kind).into_iter().map(|q| *q));
+    }
+    let span = |f: fn(&Pt) -> i64| {
+        let v = at.iter().map(f);
+        Some((v.clone().min()?, v.max()?))
+    };
+    let (Some(x), Some(y)) = (span(|q| q.x.0), span(|q| q.y.0)) else {
+        return Ok(false);
+    };
+    const EDGE: i64 = 10_000_000;
+    let fits = |(lo, hi): (i64, i64), size: Nm| lo >= EDGE && hi <= size.0 - EDGE;
+    if fits(x, page.x) && fits(y, page.y) {
+        return Ok(false);
+    }
+    let step = |(lo, hi): (i64, i64), size: Nm| {
+        ((size.0 - lo - hi) as f64 / 2.0 / GRID as f64).round() as i64 * GRID
+    };
+    let by = Pt::new(step(x, page.x), step(y, page.y));
+    slide_sheet(s, &all, by)?;
+    slide(s.junctions.iter_mut().chain(&mut s.no_connects), by)?;
+    Ok(by != Pt::default())
+}
 pub fn slide_board(b: &mut Board, on: &Selection, by: Pt) -> Res<()> {
     let f = b.footprints.iter_mut();
     let f = f.filter(|x| on.footprints.contains(x.0));

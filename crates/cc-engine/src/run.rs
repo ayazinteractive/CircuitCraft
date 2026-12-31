@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 pub(crate) type Res<T> = Result<T, CommandError>;
 pub(crate) const GRID: i64 = 1_270_000;
+const UNTITLED: &str = "Untitled";
 /// 1 km; keeps geometry math from overflowing. Points are held to 1 m.
 const MAX_COORD: f64 = 1e12;
 pub(crate) const MAX_POINT: i64 = 1_000_000_000;
@@ -482,6 +483,12 @@ fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
 }
 fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
     let p = Arc::make_mut(next);
+    let marks: Vec<(SheetId, Pt)> = p
+        .sheets
+        .iter()
+        .flat_map(|(id, s)| s.junctions.iter().chain(&s.no_connects).map(|q| (*id, *q)))
+        .filter(|(id, q)| touched(p, *id, *q))
+        .collect();
     for item in items {
         let gone = match &item {
             Item::Symbol(s, id) => p.sheets.get_mut(s).is_some_and(|s| {
@@ -525,7 +532,47 @@ fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
             });
         }
     }
+    // Junctions and no-connect marks go with the last thing they marked.
+    for (id, q) in marks {
+        if !touched(p, id, q)
+            && let Some(s) = p.sheets.get_mut(&id)
+        {
+            s.junctions.retain(|x| *x != q);
+            s.no_connects.retain(|x| *x != q);
+        }
+    }
     Ok(json!({}))
+}
+/// Is there a pin, wire or sheet port at the point?
+fn touched(p: &Project, sheet: SheetId, q: Pt) -> bool {
+    let Some(s) = p.sheets.get(&sheet) else {
+        return false;
+    };
+    s.wires.values().any(|w| on_wire(q, &w.path))
+        || pins(p, sheet).iter().any(|x| x.1 == q)
+        || s.children.iter().any(|c| c.ports.iter().any(|x| x.1 == q))
+}
+/// Fills every zone, highest priority first; returns how many.
+fn fill_zones(next: &mut Arc<Project>, rev: u64) -> Res<usize> {
+    let mut zones: Vec<_> = board(next)?
+        .zones
+        .iter()
+        .filter(|(_, z)| !z.keepout)
+        .map(|(id, z)| (std::cmp::Reverse(z.priority), *id, z.layers.clone()))
+        .collect();
+    zones.sort();
+    let count = zones.len();
+    for (_, id, layers) in zones {
+        let fill = layers
+            .into_iter()
+            .map(|l| (l, cc_pour::fill(next, id, l)))
+            .collect();
+        if let Some(z) = board_mut(next)?.zones.get_mut(&id) {
+            z.fill = fill;
+            z.filled_at = Some(rev);
+        }
+    }
+    Ok(count)
 }
 /// The board edge as one ring; pieces that do not close give their bounding box.
 fn outline_ring(b: &Board) -> Option<Vec<Pt>> {
@@ -653,7 +700,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             none()?;
             let mut p = Project {
                 format: io::FORMAT,
-                name: "Untitled".into(),
+                name: UNTITLED.into(),
                 ..Default::default()
             };
             ensure_root(&mut p);
@@ -667,11 +714,21 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         "project.open" => {
             let path = access.check(&parse::<PathP>(v)?.path)?;
             *next = Arc::new(io::load(&path).map_err(failed)?);
+            // Fills are not saved.
+            if next.board.as_ref().is_some_and(|b| !b.zones.is_empty()) {
+                fill_zones(next, rev)?;
+            }
         }
         "project.save" => {
             let q: WriteP = parse(v)?;
             let path = access.check(&q.path)?;
             may_write(&path.join("project.ccraft"), q.overwrite)?;
+            // A project that was never named takes the name of its folder.
+            if next.name == UNTITLED
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            {
+                Arc::make_mut(next).name = name.into();
+            }
             io::save(next, &path).map_err(failed)?;
         }
         "project.inspect" => {
@@ -970,24 +1027,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         }
         "pour.fill" => {
             none()?;
-            let mut zones: Vec<_> = board(next)?
-                .zones
-                .iter()
-                .filter(|(_, z)| !z.keepout)
-                .map(|(id, z)| (std::cmp::Reverse(z.priority), *id, z.layers.clone()))
-                .collect();
-            zones.sort();
-            out = json!({"zones": zones.len()});
-            for (_, id, layers) in zones {
-                let fill = layers
-                    .into_iter()
-                    .map(|l| (l, cc_pour::fill(next, id, l)))
-                    .collect();
-                if let Some(z) = board_mut(next)?.zones.get_mut(&id) {
-                    z.fill = fill;
-                    z.filled_at = Some(rev);
-                }
-            }
+            out = json!({"zones": fill_zones(next, rev)?});
         }
         "sim.deck" => out = json!({"deck": deck(next, parse::<Sim>(v)?.analysis)?}),
         "sim.run" => {

@@ -211,18 +211,7 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
             if items.is_empty() {
                 return true;
             }
-            // A mark without its wire or pin would connect whatever crosses it later.
-            let on = s.schematic.sheet;
-            let loose = cc_canvas::schematic::loose_marks(s.session.project(), on, &items);
-            let mut cmds = vec![("edit.delete".to_string(), json!({"items": items}))];
-            let unmark = |at| {
-                (
-                    "schematic.unmark".to_string(),
-                    json!({"at": at, "sheet": on}),
-                )
-            };
-            cmds.extend(loose.into_iter().map(unmark));
-            if s.batch(&cmds).is_some() {
+            if s.run("edit.delete", json!({"items": items})).is_some() {
                 s.schematic.selected.clear();
             }
         }

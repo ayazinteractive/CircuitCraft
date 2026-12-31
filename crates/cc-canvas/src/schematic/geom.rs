@@ -381,20 +381,7 @@ pub(super) fn joints(p: &Project, sheet: &Sheet) -> (Vec<Pt>, Vec<Pt>) {
     let open = pins(p, sheet).filter(|q| n.get(q) == Some(&1) && !marked.contains(q));
     (dots, open.collect())
 }
-/// Paper of the drawing frame, landscape, in millimetres. The frame is centred on the origin.
-pub fn paper_size(paper: &str) -> Option<(f64, f64)> {
-    Some(match paper.to_ascii_lowercase().as_str() {
-        "a4" => (297.0, 210.0),
-        "a3" => (420.0, 297.0),
-        "a2" => (594.0, 420.0),
-        "a1" => (841.0, 594.0),
-        "a0" => (1189.0, 841.0),
-        "letter" => (279.4, 215.9),
-        "ansi_b" => (431.8, 279.4),
-        _ => return None,
-    })
-}
+/// The drawing frame, from the origin to the paper's far corner.
 pub(super) fn paper_area(paper: &str) -> Option<Area> {
-    let (w, h) = paper_size(paper)?;
-    Some((Pt::mm(-w / 2.0, -h / 2.0), Pt::mm(w / 2.0, h / 2.0)))
+    Some((Pt::default(), cc_model::paper_size(paper)?))
 }
