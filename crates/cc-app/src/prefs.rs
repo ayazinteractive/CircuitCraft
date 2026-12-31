@@ -49,7 +49,7 @@ impl Default for Prefs {
             permission: 1,
             schematic_grid: true,
             board_grid: true,
-            push: false,
+            push: true,
             shortcuts: Default::default(),
             mask: 0,
             transparent: false,
@@ -341,14 +341,14 @@ mod tests {
             assert_eq!(store.prefs(), Prefs::default());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
             let p = Prefs {
-                push: true,
+                push: false,
                 ..Default::default()
             };
             store.sync(&p).unwrap();
             let old = ["old.json", "old2.json", "old3.json"][n];
             let old = std::fs::read_to_string(path.with_extension(old)).unwrap();
             assert_eq!(old, text);
-            assert!(Store::open(Some(path.clone())).0.prefs().push);
+            assert!(!Store::open(Some(path.clone())).0.prefs().push);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
