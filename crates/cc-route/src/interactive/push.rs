@@ -3,6 +3,7 @@
 use super::walk::{MARGIN, Way, along, around, exits, grow, is_45, simplify, union};
 use super::*;
 use crate::{flatten, outline_edges};
+use cc_drc::art;
 use cc_geom::{dist_pt_seg, in_ring, place};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -169,6 +170,7 @@ impl State {
             Some(Item::Via(id)) => self.via(id).map_or("a via".into(), |v| {
                 format!("a {}via of {}", lock(v.locked), of(&v.net))
             }),
+            Some(Item::BoardShape(_) | Item::Footprint(_)) => "a drawing on copper".into(),
             Some(_) => "another item".into(),
         }
     }
@@ -204,6 +206,10 @@ impl State {
                 mine.flat_map(|p| f.map_or(vec![], |f| pad_region(f, p, r)))
                     .collect()
             }
+            Some(i @ (Item::BoardShape(_) | Item::Footprint(_))) => (art(b).iter())
+                .filter(|a| a.item == *i)
+                .flat_map(|a| grow(&a.pts, a.closed, r + a.r))
+                .collect(),
             Some(_) => vec![],
         }
     }

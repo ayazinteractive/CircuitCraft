@@ -1,5 +1,5 @@
 //! Copper pour.
-use cc_drc::{Drc, THERMAL_GAP};
+use cc_drc::{Drc, TEARDROP, THERMAL_GAP, art};
 use cc_geom::{dist, in_ring, ops, place, segments_touch};
 use cc_model::*;
 use std::f64::consts::{PI, TAU};
@@ -12,6 +12,7 @@ const SLACK: Nm = Nm(5_000);
 const CHORD_ERR: f64 = 2_000.0;
 
 /// Fill of the zone on this layer. Empty if the zone does not exist, is not on the layer or is a keepout.
+/// A teardrop is filled as drawn, or not at all once its track has moved or other copper came too close.
 pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
     let Some(board) = &p.board else {
         return Vec::new();
@@ -22,7 +23,12 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
     if z.keepout || z.outline.len() < 3 || !z.layers.contains(&layer) {
         return Vec::new();
     }
+    // shortcut: every teardrop sets up its own rule check; share one if boards with thousands of them fill slowly.
     let drc = Drc::new(p);
+    if z.priority >= TEARDROP {
+        let fits = drc.teardrop_fits(z);
+        return fits.then(|| poly(z.outline.clone())).into_iter().collect();
+    }
     // Copper of another net with its clearance around it. `grow` draws the copper grown by a distance.
     let clear = |net: Option<&NetName>, least: Nm, grow: &dyn Fn(Nm) -> Vec<Poly>| {
         let (out, areas) = drc.needs(z.net.as_ref(), net);
@@ -120,6 +126,10 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
         {
             continue;
         }
+        // A teardrop joins the pour of its own net; one that lost its track is no copper.
+        if o.priority >= TEARDROP && (same(o.net.as_ref()) || !drc.teardrop_fits(o)) {
+            continue;
+        }
         let area = poly(o.outline.clone());
         if o.keepout || same(o.net.as_ref()) {
             cut.push(area);
@@ -128,6 +138,26 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
             cut.extend(clear(o.net.as_ref(), Nm(0), &|gap| {
                 ops::offset(&area, grown(gap))
             }));
+        }
+    }
+    for a in art(board).into_iter().filter(|a| a.layer == layer) {
+        let net = a.net.as_ref();
+        if same(net) {
+            anchors.extend(a.pts.windows(2).map(|w| (w[0], w[1])));
+            continue;
+        }
+        let r = Nm(a.r.ceil() as i64);
+        if a.closed {
+            let shape = [poly(a.pts)];
+            cut.extend(clear(net, Nm(0), &|gap| {
+                ops::offset(&shape, grown(gap + r))
+            }));
+            continue;
+        }
+        let lines = a.pts.windows(2).map(|w| (w[0], w[1]));
+        let dot = (a.pts.len() == 1).then(|| (a.pts[0], a.pts[0]));
+        for (from, to) in lines.chain(dot) {
+            cut.extend(clear(net, Nm(0), &|gap| vec![capsule(from, to, r + gap)]));
         }
     }
     let edges: Vec<(Pt, Pt)> = board
@@ -449,6 +479,117 @@ mod tests {
         assert!(!covered(&f, 11.9, 10.0) && covered(&f, 11.7, 10.0));
         assert!(covered(&fill(&p, ZoneId(3), F_CU), 12.5, 10.0));
         assert!(fill(&p, ZoneId(2), F_CU).is_empty());
+    }
+
+    /// A pour must keep off drawings on its layer, and DRC must agree.
+    #[test]
+    fn copper_drawings_are_cut_out() {
+        let mut p = project();
+        let kinds = [
+            DrawingKind::Seg(Seg::Line {
+                a: Pt::mm(8.0, 4.0),
+                b: Pt::mm(12.0, 4.0),
+            }),
+            DrawingKind::Circle {
+                c: Pt::mm(22.0, 5.0),
+                r: Nm::mm(1.0),
+            },
+            DrawingKind::Poly(poly(square(20.0, 12.0, 24.0, 15.0))),
+        ];
+        let b = p.board.as_mut().unwrap();
+        for (i, kind) in kinds.into_iter().enumerate() {
+            let width = Nm::mm(0.2);
+            let d = Drawing {
+                layer: F_CU,
+                width,
+                kind,
+            };
+            b.drawings.insert(ShapeId(i as u128), d);
+        }
+        let f = fill(&p, ZoneId(1), F_CU);
+        assert!(!covered(&f, 10.0, 4.29) && covered(&f, 10.0, 4.32));
+        assert!(!covered(&f, 23.29, 5.0) && covered(&f, 23.32, 5.0));
+        assert!(!covered(&f, 24.29, 13.0) && covered(&f, 24.32, 13.0));
+        // The bar of a "T" lies 1 mm above the centre and is 2/3 of the height wide; the pen is 0.3 mm.
+        let kind = DrawingKind::Text {
+            at: Pt::mm(10.0, 16.0),
+            text: "T".into(),
+            height: Nm::mm(2.0),
+            rot: Angle(0),
+        };
+        let b = p.board.as_mut().unwrap();
+        let d = Drawing {
+            layer: F_CU,
+            width: Nm(0),
+            kind,
+        };
+        b.drawings.insert(ShapeId(9), d);
+        let f = fill(&p, ZoneId(1), F_CU);
+        assert!(!covered(&f, 10.0, 14.67) && covered(&f, 10.0, 14.63));
+        assert!(!covered(&f, 10.34, 16.5) && covered(&f, 10.37, 16.5));
+        let (mut p, bad) = filled(p);
+        let errors = bad.iter().filter(|f| f.severity == Severity::Error);
+        assert_eq!(errors.count(), 0, "{bad:#?}");
+        // The check sees them: copper of the stale fill under a new drawing is a short.
+        let b = p.board.as_mut().unwrap();
+        b.drawings.get_mut(&ShapeId(0)).unwrap().kind = DrawingKind::Circle {
+            c: Pt::mm(10.0, 16.0),
+            r: Nm::mm(1.0),
+        };
+        let bad = Drc::new(&p).check(&Default::default());
+        let hit =
+            |f: &Finding| f.code == "short" && f.subjects.contains(&Item::BoardShape(ShapeId(0)));
+        assert!(bad.iter().any(hit), "{bad:#?}");
+    }
+
+    #[test]
+    fn teardrops_fill_until_their_track_moves() {
+        let mut p = project();
+        let track = |net_: &str, x0, y0, x1, y1| Track {
+            net: net(net_),
+            layer: F_CU,
+            width: Nm::mm(0.25),
+            seg: Seg::Line {
+                a: Pt::mm(x0, y0),
+                b: Pt::mm(x1, y1),
+            },
+            locked: false,
+        };
+        let b = p.board.as_mut().unwrap();
+        b.tracks
+            .insert(TrackId(1), track("VCC", 15.0, 10.0, 22.0, 10.0));
+        b.tracks
+            .insert(TrackId(2), track("0", 5.0, 10.0, 8.0, 13.0));
+        let drops = Drc::new(&p).teardrops(&|_| true);
+        assert_eq!(drops.len(), 2);
+        let b = p.board.as_mut().unwrap();
+        for (i, z) in drops.into_iter().enumerate() {
+            b.zones.insert(ZoneId(10 + i as u128), z);
+        }
+        let (mut p, bad) = filled(p);
+        assert!(bad.is_empty(), "{bad:#?}");
+        let b = p.board.as_ref().unwrap();
+        // Copper beside the 0.25 mm track, and the pour keeps off it.
+        assert!(covered(&b.zones[&ZoneId(10)].fill[&F_CU], 16.3, 10.3));
+        assert!(!covered(&b.zones[&ZoneId(1)].fill[&F_CU], 16.3, 10.5));
+        // Copper that comes too close, then a moved track.
+        let near = track("X", 16.2, 11.3, 19.0, 11.3);
+        let mut q = p.clone();
+        let b = q.board.as_mut().unwrap();
+        b.tracks.insert(TrackId(3), near);
+        let with_drop = fill(&q, ZoneId(10), F_CU);
+        assert!(!with_drop.is_empty(), "0.3 mm away is allowed");
+        b_shift(&mut q, TrackId(3), Pt::mm(0.0, -0.65));
+        assert!(fill(&q, ZoneId(10), F_CU).is_empty());
+        b_shift(&mut p, TrackId(1), Pt::mm(0.0, 0.1));
+        assert!(fill(&p, ZoneId(10), F_CU).is_empty());
+        assert!(!fill(&p, ZoneId(11), F_CU).is_empty());
+    }
+    fn b_shift(p: &mut Project, id: TrackId, by: Pt) {
+        let t = p.board.as_mut().unwrap().tracks.get_mut(&id).unwrap();
+        if let Seg::Line { a, b } = &mut t.seg {
+            (*a, *b) = (*a + by, *b + by);
+        }
     }
 
     #[test]

@@ -91,7 +91,13 @@ impl Drc {
                     || pours.covering(a).iter().any(|c| same(c.0))
             })
         };
+        let zones = self.project.board.as_ref().map(|b| &b.zones);
         for (&(k, j), touching) in contacts {
+            // A teardrop lies on its pad; it is not a pour with spokes.
+            let zone = zones.and_then(|z| z.get(&pours.list[k].0));
+            if zone.is_some_and(|z| z.priority >= TEARDROP) {
+                continue;
+            }
             for &i in touching {
                 if cancel.is_cancelled() {
                     return;

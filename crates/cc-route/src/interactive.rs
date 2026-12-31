@@ -5,7 +5,7 @@ mod push;
 mod tests;
 mod tune;
 mod walk;
-use cc_drc::{Copper, Drc};
+use cc_drc::{Copper, Drc, TEARDROP};
 use cc_geom::{cross, dist};
 use cc_model::*;
 use std::collections::BTreeSet;
@@ -72,6 +72,10 @@ fn strip(p: &Project) -> Result<Project, String> {
         designator: f.designator.clone(),
         footprint: Footprint {
             pads: f.footprint.pads.clone(),
+            drawings: (f.footprint.drawings.iter())
+                .filter(|d| d.layer <= B_CU)
+                .cloned()
+                .collect(),
             ..Default::default()
         },
         nets: f.nets.clone(),
@@ -85,7 +89,7 @@ fn strip(p: &Project) -> Result<Project, String> {
         filled_at: None,
         ..*z
     };
-    let edges = b.drawings.iter().filter(|d| d.1.layer == EDGE);
+    let edges = (b.drawings.iter()).filter(|d| d.1.layer == EDGE || d.1.layer <= B_CU);
     Ok(Project {
         board: Some(Board {
             layers: b.layers.clone(),
@@ -93,7 +97,11 @@ fn strip(p: &Project) -> Result<Project, String> {
             footprints: b.footprints.iter().map(|(k, f)| (*k, bare(f))).collect(),
             tracks: b.tracks.clone(),
             vias: b.vias.clone(),
-            zones: b.zones.iter().map(|(k, z)| (*k, outline(z))).collect(),
+            // Teardrops are made again with the pour, so they never hold a track in place.
+            zones: (b.zones.iter())
+                .filter(|(_, z)| z.priority < TEARDROP)
+                .map(|(k, z)| (*k, outline(z)))
+                .collect(),
             drawings: edges.map(|(k, d)| (*k, d.clone())).collect(),
         }),
         classes: p.classes.clone(),

@@ -8,10 +8,15 @@ use rstar::{
 use std::collections::{BTreeMap, HashMap};
 
 mod area;
+mod art;
+pub mod impedance;
 mod nets;
+mod teardrop;
 mod thermal;
 use area::{Area, Solid, strictest};
+pub use art::{Art, art};
 pub use nets::{PAIR_FANOUT, PAIR_GAP_TOLERANCE, PAIR_UNCOUPLED};
+pub use teardrop::TEARDROP;
 pub use thermal::THERMAL_GAP;
 
 /// Floating-point margin: the exact limit passes, 1 nm less fails.
@@ -179,7 +184,7 @@ fn arc_of(a: Pt, m: Pt, b: Pt) -> Option<Arc> {
     })
 }
 /// shortcut: arcs are sampled with CHORD_ERR deviation and at most 4096 chords; use analytic distance when finer accuracy is needed.
-fn seg_points(s: &Seg) -> Vec<Pt> {
+pub fn flatten(s: &Seg) -> Vec<Pt> {
     let (a, m, b) = match s {
         Seg::Line { a, b } if a == b => return vec![*a],
         Seg::Line { a, b } => return vec![*a, *b],
@@ -211,9 +216,27 @@ fn seg_points(s: &Seg) -> Vec<Pt> {
     out
 }
 
+/// The first point is repeated at the end.
+fn circle(c: Pt, r: Nm) -> Vec<Pt> {
+    let at = |x, y| c + Pt::new(x, y);
+    let (a, b) = (at(r.0, 0), at(-r.0, 0));
+    let mut out = flatten(&Seg::Arc {
+        a,
+        mid: at(0, r.0),
+        b,
+    });
+    out.pop();
+    out.extend(flatten(&Seg::Arc {
+        a: b,
+        mid: at(0, -r.0),
+        b: a,
+    }));
+    out
+}
+
 fn track_shape(t: &Track) -> Shape {
     let r = t.width.0 as f64 / 2.0;
-    Shape::new(seg_points(&t.seg), false, r, bit(t.layer), t.net.clone())
+    Shape::new(flatten(&t.seg), false, r, bit(t.layer), t.net.clone())
 }
 fn via_shape(v: &Via) -> Shape {
     let (a, b) = (v.from.min(v.to).0, v.from.max(v.to).0);
@@ -431,6 +454,8 @@ pub struct Drc {
     base: Limits,
     /// Margin of the search box: the largest clearance in the project.
     reach: f64,
+    /// Every hole on the board; filled in when it is first asked for.
+    holes: std::cell::OnceCell<Vec<Shape>>,
 }
 impl Drc {
     pub fn new(p: &Project) -> Self {
@@ -497,21 +522,17 @@ impl Drc {
                     shapes.push((Item::Pad(*id, pad.number.clone()), pad_shape(f, pad)));
                 }
             }
+            shapes.extend(art(b).into_iter().map(|a| (a.item.clone(), a.shape())));
             for d in b.outline.iter().chain(b.drawings.values()) {
                 if d.layer != EDGE {
                     continue;
                 }
                 match &d.kind {
                     DrawingKind::Seg(s) => {
-                        edges.extend(seg_points(s).windows(2).map(|w| (w[0], w[1])))
+                        edges.extend(flatten(s).windows(2).map(|w| (w[0], w[1])))
                     }
                     DrawingKind::Circle { c, r } => {
-                        let at = |x, y| *c + Pt::new(x, y);
-                        let (a, b) = (at(r.0, 0), at(-r.0, 0));
-                        for mid in [at(0, r.0), at(0, -r.0)] {
-                            let half = seg_points(&Seg::Arc { a, mid, b });
-                            edges.extend(half.windows(2).map(|w| (w[0], w[1])));
-                        }
+                        edges.extend(circle(*c, *r).windows(2).map(|w| (w[0], w[1])))
                     }
                     DrawingKind::Poly(p) => {
                         for ring in std::iter::once(&p.outer).chain(&p.holes) {
@@ -540,6 +561,7 @@ impl Drc {
             pairs,
             base,
             reach,
+            holes: Default::default(),
         }
     }
 
@@ -572,6 +594,7 @@ impl Drc {
                             one(s)
                         }
                     })
+                    .filter(|f| !f.subjects.contains(&Item::Footprint(id)))
                     .collect()
             }
         }
@@ -593,6 +616,15 @@ impl Drc {
         for node in self.tree.locate_in_envelope_intersecting(&window) {
             let (item, o) = &self.shapes[node.data];
             if own.is_some_and(|i| node.data <= i) || s.mask & o.mask == 0 || s.net == o.net {
+                continue;
+            }
+            // Copper drawn in a footprint may join its own pads: that is what a net tie is.
+            let same_part = |i: usize| match (&self.shapes[i].0, item) {
+                (Item::Footprint(a), Item::Pad(b, _) | Item::Footprint(b))
+                | (Item::Pad(a, _), Item::Footprint(b)) => a == b,
+                _ => false,
+            };
+            if own.is_some_and(same_part) {
                 continue;
             }
             let gap = s.gap(o);
@@ -629,6 +661,33 @@ impl Drc {
             );
         }
         out
+    }
+
+    /// Does the via keep every clearance and the hole spacing, and stay off all pads?
+    /// Like `clearance` it ignores zone fills.
+    pub fn room_for_via(&self, v: &Via) -> bool {
+        let s = via_shape(v);
+        let window = AABB::from_corners(s.lo, s.hi);
+        let on_pad = self
+            .tree
+            .locate_in_envelope_intersecting(&window)
+            .map(|n| &self.shapes[n.data])
+            .any(|(i, o)| matches!(i, Item::Pad(..)) && s.mask & o.mask != 0 && s.gap(o) <= EPS);
+        if on_pad || !self.clearance(Copper::Via(v)).is_empty() {
+            return false;
+        }
+        let hole = via_shape(&Via {
+            size: v.drill,
+            ..v.clone()
+        });
+        let holes = self.holes.get_or_init(|| {
+            let b = self.project.board.as_ref();
+            b.map(|b| holes(b).into_iter().map(|h| h.1).collect())
+                .unwrap_or_default()
+        });
+        holes
+            .iter()
+            .all(|o| hole.mask & o.mask == 0 || hole.gap(o) + EPS >= HOLE_GAP.0 as f64)
     }
 
     fn keepout_hits(&self, s: &Shape, item: Option<&Item>) -> Vec<Finding> {
@@ -691,6 +750,9 @@ impl Drc {
     }
 
     pub fn check(&self, cancel: &Cancel) -> Vec<Finding> {
+        art::merge_findings(self.check_all(cancel))
+    }
+    fn check_all(&self, cancel: &Cancel) -> Vec<Finding> {
         let mut out = Vec::new();
         for (i, (_, s)) in self.shapes.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -791,8 +853,11 @@ impl Drc {
     }
 
     fn check_pours(&self, b: &Board, cancel: &Cancel, out: &mut Vec<Finding>) {
+        let mut drops = Vec::new();
         for (id, z) in &b.zones {
-            if !z.keepout && z.filled_at.is_none() {
+            if !z.keepout && z.filled_at.is_none() && z.priority >= TEARDROP {
+                drops.push(Item::Zone(*id));
+            } else if !z.keepout && z.filled_at.is_none() {
                 out.push(Finding {
                     severity: Severity::Warning,
                     ..finding(
@@ -803,6 +868,18 @@ impl Drc {
                     )
                 });
             }
+        }
+        // One line for all of them: a board can have hundreds.
+        if let Some(Item::Zone(id)) = drops.first() {
+            let at = b.zones[id].outline.first().copied().unwrap_or_default();
+            let m = format!(
+                "{} teardrop(s) are not filled or stale; their copper was not checked. Refill the zones",
+                drops.len()
+            );
+            out.push(Finding {
+                severity: Severity::Warning,
+                ..finding("zone-unfilled", m, at, drops)
+            });
         }
         let pours = Pours::new(b);
         if pours.list.is_empty() {
@@ -958,7 +1035,7 @@ impl Drc {
     }
 }
 
-fn check_holes(b: &Board, cancel: &Cancel, out: &mut Vec<Finding>) {
+fn holes(b: &Board) -> Vec<(Item, Shape)> {
     let mut holes: Vec<(Item, Shape)> = Vec::new();
     for (id, v) in &b.vias {
         let hole = Via {
@@ -974,6 +1051,10 @@ fn check_holes(b: &Board, cancel: &Cancel, out: &mut Vec<Finding>) {
             }
         }
     }
+    holes
+}
+fn check_holes(b: &Board, cancel: &Cancel, out: &mut Vec<Finding>) {
+    let holes = holes(b);
     let nodes = holes.iter().enumerate();
     let tree = RTree::bulk_load(
         nodes

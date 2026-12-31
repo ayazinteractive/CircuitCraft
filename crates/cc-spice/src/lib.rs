@@ -6,6 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
+pub mod models;
 mod raw;
 
 #[derive(Clone, Debug, Default, PartialEq)]

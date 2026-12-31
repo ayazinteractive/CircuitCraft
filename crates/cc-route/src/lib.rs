@@ -1,6 +1,6 @@
 //! Autorouter and interactive routing.
-use cc_drc::Drc;
-use cc_geom::{cross, dist, dist_pt_seg, dist_seg_seg, in_ring, place};
+use cc_drc::{Drc, art};
+use cc_geom::{cross, dist, dist_pt_seg, dist_seg_seg, in_ring, ops, place};
 pub mod interactive;
 use cc_model::*;
 use std::cmp::Reverse;
@@ -278,6 +278,25 @@ fn board_shapes(b: &Board, cu: &[LayerId]) -> Vec<Shape> {
             pad: false,
         });
     }
+    for a in art(b) {
+        let Some(l) = cu.iter().position(|l| *l == a.layer) else {
+            continue;
+        };
+        let part = |pts: Vec<Pt>| Shape {
+            pts,
+            r: a.r,
+            layers: vec![l],
+            net: a.net.clone(),
+            kind: Kind::Copper,
+            anchors: vec![],
+            pad: false,
+        };
+        if a.closed || a.pts.len() == 1 {
+            out.push(part(a.pts));
+        } else {
+            out.extend(a.pts.windows(2).map(|w| part(w.to_vec())));
+        }
+    }
     out.extend(outline_edges(b).into_iter().map(|(a, b)| Shape {
         pts: vec![a, b],
         r: 0.0,
@@ -324,6 +343,142 @@ fn via_shapes(v: &Via, cu: &[LayerId]) -> [Shape; 2] {
         pad: false,
     };
     [copper, hole(vec![v.at], v.drill.0 as f64 / 2.0, vec![])]
+}
+
+/// Poured copper of a net on one layer. It joins the copper it touches, but it is no obstacle: it is poured
+/// again after routing and then pulls back from the new tracks.
+#[derive(Clone)]
+struct Fill {
+    net: NetName,
+    layer: usize,
+    poly: Poly,
+}
+impl Fill {
+    fn rings(&self) -> impl Iterator<Item = &Vec<Pt>> {
+        std::iter::once(&self.poly.outer).chain(&self.poly.holes)
+    }
+    fn touches(&self, s: &Shape) -> bool {
+        let covers =
+            |p| in_ring(p, &self.poly.outer) && !self.poly.holes.iter().any(|h| in_ring(p, h));
+        // Edges far from the shape are skipped: a pour has thousands.
+        let Some((lo, hi)) = bounds(s) else {
+            return false;
+        };
+        let r = Nm(s.r.ceil() as i64);
+        let far = |a: Pt, b: Pt| {
+            a.x.max(b.x) < lo.x - r
+                || a.x.min(b.x) > hi.x + r
+                || a.y.max(b.y) < lo.y - r
+                || a.y.min(b.y) > hi.y + r
+        };
+        s.layers.contains(&self.layer)
+            && (s.pts.iter().any(|p| covers(*p))
+                || self.rings().any(|ring| {
+                    (0..ring.len())
+                        .map(|i| (ring[i], ring[(i + 1) % ring.len()]))
+                        .any(|(a, b)| !far(a, b) && s.dist_seg(a, b) <= 0.0)
+                }))
+    }
+}
+fn fills(b: &Board, cu: &[LayerId]) -> Vec<Fill> {
+    let zones = b
+        .zones
+        .values()
+        .filter(|z| !z.keepout && z.filled_at.is_some());
+    let mut out = Vec::new();
+    for z in zones {
+        for (l, polys) in &z.fill {
+            if let (Some(net), Some(layer)) = (&z.net, cu.iter().position(|c| c == l)) {
+                out.extend(polys.iter().map(|p| Fill {
+                    net: net.clone(),
+                    layer,
+                    poly: p.clone(),
+                }));
+            }
+        }
+    }
+    out
+}
+/// Takes new copper of other nets out of the fills, a little more than pouring again will.
+fn cut_fills(fills: &mut Vec<Fill>, new: &[Shape], net: &NetName, drc: &Drc) {
+    let mut out = Vec::new();
+    for f in fills.drain(..) {
+        if f.net == *net {
+            out.push(f);
+            continue;
+        }
+        let cut: Vec<Poly> = new
+            .iter()
+            .filter(|s| s.layers.contains(&f.layer))
+            .filter_map(|s| {
+                let (a, b) = (*s.pts.first()?, *s.pts.last()?);
+                let (clear, areas) = drc.needs(Some(&f.net), Some(net));
+                let clear = areas.iter().map(|a| a.1).fold(clear, Nm::max);
+                let r = s.r + clear.0 as f64 + 10_000.0;
+                let (dx, dy) = ((b.x - a.x).0 as f64, (b.y - a.y).0 as f64);
+                let len = dx.hypot(dy);
+                let (ux, uy) = if len > 0.0 {
+                    (dx / len * r, dy / len * r)
+                } else {
+                    (r, 0.0)
+                };
+                let at = |p: Pt, on: f64, side: f64| {
+                    let (x, y) = (ux * on - uy * side, uy * on + ux * side);
+                    p + Pt::new(x.round() as i64, y.round() as i64)
+                };
+                Some(Poly {
+                    outer: vec![
+                        at(a, -1., -1.),
+                        at(b, 1., -1.),
+                        at(b, 1., 1.),
+                        at(a, -1., 1.),
+                    ],
+                    holes: vec![],
+                })
+            })
+            .collect();
+        if cut.is_empty() {
+            out.push(f);
+            continue;
+        }
+        let left = ops::difference(std::slice::from_ref(&f.poly), &cut);
+        out.extend(left.into_iter().map(|poly| Fill {
+            poly,
+            net: f.net.clone(),
+            layer: f.layer,
+        }));
+    }
+    *fills = out;
+}
+/// The net's own shapes with the group each belongs to; existing copper and fills join groups.
+fn groups<'a>(shapes: &'a [Shape], fills: &[Fill], net: &NetName) -> (Vec<&'a Shape>, Vec<usize>) {
+    let own: Vec<&Shape> = shapes
+        .iter()
+        .filter(|s| s.net.as_ref() == Some(net))
+        .collect();
+    let mut group: Vec<usize> = (0..own.len()).collect();
+    let mut join = |i: usize, j: usize| {
+        let (a, b) = (group[i], group[j]);
+        if a != b {
+            group.iter_mut().filter(|x| **x == a).for_each(|x| *x = b);
+        }
+    };
+    for i in 0..own.len() {
+        for j in 0..i {
+            if own[i].touches(own[j]) {
+                join(i, j);
+            }
+        }
+    }
+    for f in fills.iter().filter(|f| f.net == *net) {
+        let on: Vec<usize> = (0..own.len()).filter(|i| f.touches(own[*i])).collect();
+        on.windows(2).for_each(|w| join(w[0], w[1]));
+    }
+    (own, group)
+}
+fn pad_groups(own: &[&Shape], group: &[usize]) -> BTreeSet<usize> {
+    let pads = own.iter().zip(group).filter(|x| x.0.pad);
+    pads.map(|x| *x.1).collect()
 }
 
 struct Grid {
@@ -485,6 +640,8 @@ struct Search<'a> {
     rules: &'a NetRules,
     track_blocked: Vec<bool>,
     via_blocked: Vec<bool>,
+    /// Factor on the track length, per layer.
+    cost: Vec<u64>,
 }
 impl<'a> Search<'a> {
     fn new(
@@ -503,6 +660,7 @@ impl<'a> Search<'a> {
             rules,
             track_blocked: (0..n * g.cu.len()).map(|i| !g.inside[i % n]).collect(),
             via_blocked: g.inside.iter().map(|x| !x).collect(),
+            cost: vec![1; g.cu.len()],
         };
         let mut tables: BTreeMap<Option<&NetName>, usize> = BTreeMap::new();
         for sh in shapes.iter().filter(|s| s.net.as_ref() != Some(net)) {
@@ -691,7 +849,8 @@ impl<'a> Search<'a> {
                     continue;
                 }
                 let turn = if last == 8 || last == d as u8 { 0 } else { 5 };
-                relax(j, if dx * dy == 0 { 10 } else { 14 } + turn, d as u8);
+                let step = if dx * dy == 0 { 10 } else { 14 } * self.cost[i / n];
+                relax(j, step + turn, d as u8);
             }
             if !self.via_blocked[i % n] {
                 for l in (0..g.cu.len()).filter(|l| *l != i / n) {
@@ -711,7 +870,7 @@ type Pass<'a> = (BTreeMap<&'a NetName, Routed>, Vec<(NetName, String)>);
 
 fn route_net(
     g: &Grid,
-    shapes: &[Shape],
+    (shapes, fills): (&[Shape], &[Fill]),
     net: &NetName,
     rules: &NetRules,
     drc: &Drc,
@@ -719,28 +878,19 @@ fn route_net(
     cancel: &Cancel,
 ) -> Result<Routed, String> {
     // Pads already joined by existing copper count as one piece.
-    let own: Vec<&Shape> = shapes
-        .iter()
-        .filter(|s| s.net.as_ref() == Some(net))
-        .collect();
-    let mut group: Vec<usize> = (0..own.len()).collect();
-    for i in 0..own.len() {
-        for j in 0..i {
-            if group[i] != group[j] && own[i].touches(own[j]) {
-                let (a, b) = (group[i], group[j]);
-                group.iter_mut().filter(|x| **x == a).for_each(|x| *x = b);
-            }
-        }
-    }
-    let with_pad: BTreeSet<usize> = (0..own.len())
-        .filter(|&i| own[i].pad)
-        .map(|i| group[i])
-        .collect();
+    let (own, group) = groups(shapes, fills, net);
+    let with_pad = pad_groups(&own, &group);
     let (mut tracks, mut vias) = (Vec::new(), Vec::new());
     if with_pad.len() < 2 {
         return Ok((tracks, vias));
     }
     let mut s = Search::new(g, shapes, net, rules, drc, cancel);
+    // Tracks stay off inner planes of other nets while there is another way: they would cut the plane.
+    for f in fills.iter().filter(|f| f.net != *net) {
+        if f.layer > 0 && f.layer + 1 < g.cu.len() {
+            s.cost[f.layer] = 4;
+        }
+    }
     let n = g.plane();
     let mut parts: Vec<BTreeMap<usize, Pt>> = Vec::new();
     for c in with_pad {
@@ -918,6 +1068,7 @@ pub fn autoroute(
     };
     let drc = Drc::new(p);
     let base = board_shapes(board, &g.cu);
+    let poured = fills(board, &g.cu);
     let rules: BTreeMap<&NetName, NetRules> = pins
         .keys()
         .map(|n| (n, NetRules::new(&g, &drc, n)))
@@ -932,6 +1083,8 @@ pub fn autoroute(
         (len, mix)
     });
 
+    let has_fill = |n: &NetName| poured.iter().any(|f| f.net == *n);
+
     let mut best: Option<Pass> = None;
     let mut seen = BTreeSet::new();
     let passes = r.max_passes.max(1);
@@ -940,16 +1093,31 @@ pub fn autoroute(
             break;
         }
         let mut shapes = base.clone();
-        let mut done = BTreeMap::new();
-        let mut failed = Vec::new();
-        for (i, &n) in order.iter().enumerate() {
+        let mut fills = poured.clone();
+        let mut done: BTreeMap<&NetName, Routed> = BTreeMap::new();
+        let mut failed: Vec<(NetName, String)> = Vec::new();
+        // The tracks of this pass may cut a pour in two, so nets with one get a second turn at the end.
+        let again = order.iter().filter(|n| has_fill(n));
+        for (i, &n) in order.iter().chain(again).enumerate() {
+            if failed.iter().any(|f| f.0 == *n) {
+                continue;
+            }
             let routed = if c.is_cancelled() {
                 Err("cancelled".to_string())
             } else {
-                route_net(&g, &shapes, n, &rules[n], &drc, r.via_cost.max(1), c)
+                route_net(
+                    &g,
+                    (&shapes, &fills),
+                    n,
+                    &rules[n],
+                    &drc,
+                    r.via_cost.max(1),
+                    c,
+                )
             };
             match routed {
                 Ok((ts, vs)) => {
+                    let from = shapes.len();
                     for t in &ts {
                         if let (Seg::Line { a, b }, Some(l)) =
                             (&t.seg, g.cu.iter().position(|l| *l == t.layer))
@@ -958,11 +1126,22 @@ pub fn autoroute(
                         }
                     }
                     shapes.extend(vs.iter().flat_map(|v| via_shapes(v, &g.cu)));
-                    done.insert(n, (ts, vs));
+                    cut_fills(&mut fills, &shapes[from..], n, &drc);
+                    let old = done.entry(n).or_default();
+                    old.0.extend(ts);
+                    old.1.extend(vs);
                 }
                 Err(e) => failed.push((n.clone(), e)),
             }
-            progress((pass as f32 + (i + 1) as f32 / order.len() as f32) / passes as f32);
+            let part = ((i + 1) as f32 / order.len() as f32).min(1.0);
+            progress((pass as f32 + part) / passes as f32);
+        }
+        for &n in order.iter().filter(|n| has_fill(n)) {
+            let (own, group) = groups(&shapes, &fills, n);
+            if pad_groups(&own, &group).len() > 1 && !failed.iter().any(|f| f.0 == *n) {
+                let why = "new tracks cut its zone apart; fill the zones and route it again";
+                failed.push((n.clone(), why.into()));
+            }
         }
         // Nets that failed go first in the next pass; the rest are ripped up and rerouted.
         order.sort_by_key(|n| !failed.iter().any(|f| f.0 == **n));
@@ -1220,6 +1399,84 @@ mod tests {
         let mut new = check(&q);
         new.retain(|f| !old.contains(&key(f)));
         (q, new)
+    }
+    /// Fills are given by hand: this crate does not pour.
+    #[test]
+    fn a_poured_net_is_only_routed_where_its_zone_is_cut() {
+        let run_with = |cross: bool, fill: Vec<Pt>| {
+            let mut pads = vec![("G", 3., 5., 1., 1., TWO), ("G", 17., 5., 1., 1., TWO)];
+            if cross {
+                pads.extend([
+                    ("S", 10., 1., 1., 1., &[B_CU][..]),
+                    ("S", 10., 9., 1., 1., &[B_CU]),
+                ]);
+            }
+            let mut p = board(&pads);
+            let zone = Zone {
+                net: Some(NetName("G".into())),
+                layers: vec![B_CU],
+                outline: fill.clone(),
+                priority: 0,
+                keepout: false,
+                fill: [(
+                    B_CU,
+                    vec![Poly {
+                        outer: fill,
+                        holes: vec![],
+                    }],
+                )]
+                .into(),
+                filled_at: Some(1),
+            };
+            let b = p.board.as_mut().unwrap();
+            b.zones.insert(ZoneId(1), zone);
+            let r = run(&p);
+            assert!(r.failed.is_empty(), "{:?}", r.failed);
+            let on = |n: &str| {
+                let own = r.tracks.iter().filter(|t| t.net == Some(NetName(n.into())));
+                own.count()
+            };
+            (on("G"), on("S"))
+        };
+        let strip = || square(2., 4., 16., 2.);
+        assert_eq!(run_with(false, strip()), (0, 0));
+        // The fill misses the second pad.
+        assert!(run_with(false, square(2., 4., 5., 2.)).0 > 0);
+        // The track of S cuts the strip in two, so G needs a track after all.
+        let (g, s) = run_with(true, strip());
+        assert!(g > 0 && s > 0);
+    }
+    #[test]
+    fn drawings_on_copper_are_in_the_way() {
+        let mut p = board(&[("A", 3., 5., 1., 1., F), ("A", 17., 5., 1., 1., F)]);
+        let line = Drawing {
+            layer: F_CU,
+            width: Nm::mm(0.2),
+            kind: DrawingKind::Seg(Seg::Line {
+                a: Pt::mm(10., 0.),
+                b: Pt::mm(10., 10.),
+            }),
+        };
+        let b = p.board.as_mut().unwrap();
+        b.drawings.insert(ShapeId(1), line);
+        let r = run(&p);
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!((r.vias.len(), apply(&p, &r).1), (2, vec![]));
+        // Text blocks the same way.
+        let d = p.board.as_mut().unwrap().drawings.get_mut(&ShapeId(1));
+        d.unwrap().kind = DrawingKind::Text {
+            at: Pt::mm(10., 5.),
+            text: "I".into(),
+            height: Nm::mm(9.5),
+            rot: Angle(0),
+        };
+        let r = run(&p);
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!((r.vias.len(), apply(&p, &r).1), (2, vec![]));
+        let net = NetName("A".into());
+        let path = [Pt::mm(3., 8.), Pt::mm(17., 8.)];
+        let e = interactive::push(&p, Some(&net), F_CU, &path, Nm::mm(0.25)).unwrap_err();
+        assert!(e.contains("drawing on copper"), "{e}");
     }
     fn square(x: f64, y: f64, w: f64, h: f64) -> Vec<Pt> {
         [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
