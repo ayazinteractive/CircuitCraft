@@ -131,11 +131,11 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                     "Place",
                     vec![
                         b("tool.place", "Place parts one by one", "component", true),
-                        b("board.arrange", "Arrange beside the board", "stackup", true),
+                        b("board.arrange", "Arrange beside the board", "arrange", true),
                         b(
                             "board.place",
                             "Place automatically: a starting point",
-                            "autoroute",
+                            "auto_place",
                             parts::busy().is_none() && !routing,
                         ),
                     ],

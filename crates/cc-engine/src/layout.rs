@@ -31,7 +31,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "board.arrange",
         label: "Arrange beside the board",
-        icon: "component",
+        icon: "arrange",
         shortcut: None,
         effect: Effect::Edit,
         input: concat!(
@@ -43,7 +43,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "board.place",
         label: "Place automatically",
-        icon: "component",
+        icon: "auto_place",
         shortcut: None,
         effect: Effect::Edit,
         input: concat!(
