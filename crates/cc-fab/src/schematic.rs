@@ -2,7 +2,7 @@
 use crate::bom::is_dnp;
 use crate::common::bounds;
 use crate::pdf::{Paint, Pdf, Rgb, Style, width};
-use crate::sheet::{DIM, INK, Label, NOT_FITTED, Page, View, as_placed, fit, paper, ratio};
+use crate::sheet::{DIM, INK, Label, NOT_FITTED, Page, View, as_placed, fit, paper, ratio, usual};
 use cc_geom::{dist, place, strictly_inside};
 use cc_model::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,8 +11,8 @@ const GRID: i64 = 1_270_000;
 const PIN_TEXT: i64 = GRID * 7 / 10;
 /// Space between a label and what it belongs to.
 const GAP: i64 = GRID * 3 / 10;
-/// Paper size over real size at most: labels then print at nine points.
-const LARGEST: f64 = 2.5;
+/// Paper size over real size at most: labels then print at seven points.
+const LARGEST: f64 = 2.0;
 const WIRE: Rgb = (5, 127, 69);
 const NET: Rgb = (150, 90, 0);
 const FILL: Rgb = (250, 251, 252);
@@ -48,8 +48,11 @@ pub(crate) fn pages<'a>(p: &'a Project) -> Vec<Page<'a>> {
         let all = extent(p, sheet).chain(labels.iter().flat_map(|l| [l.area.0, l.area.1]));
         let all: Vec<Pt> = all.collect();
         let around = bounds(all.iter()).unwrap_or_default();
-        let framed = as_placed(size, around).filter(|_| !sheet.paper.is_empty());
-        let view = framed.unwrap_or_else(|| fit(size, around, false, |s| s.min(LARGEST)));
+        let framed = paper_size(&sheet.paper).is_some();
+        let placed = as_placed(size, around).filter(|_| framed);
+        let most = if framed { 1.0 } else { LARGEST };
+        let view =
+            placed.unwrap_or_else(|| fit(size, around, false, false, |s| usual(s.min(most))));
         let label = Label {
             name: sheet.name.clone(),
             scale: ratio(view.scale),
@@ -325,6 +328,40 @@ fn around((a, b): Area) -> Vec<Spot> {
     }
     out
 }
+/// Places for the name of a wire: above it or to its right, only then on the other side.
+fn beside(path: &[Pt]) -> Vec<Spot> {
+    let mut out = Vec::new();
+    for other in [false, true] {
+        for gap in [GAP, GAP * 2] {
+            for s in path.windows(2) {
+                let (a, b) = (s[0].min(s[1]), s[0].max(s[1]));
+                let d = b - a;
+                let part = |f: i64| a + Pt::new(d.x.0 * f / 4, d.y.0 * f / 4);
+                if d.x.0.abs() < d.y.0.abs() {
+                    let (gap, anchor) = if other { (-gap, 1) } else { (gap, -1) };
+                    out.extend([2, 1, 3].map(|f| (part(f) + Pt::new(gap, 0), (anchor, 0))));
+                    continue;
+                }
+                let (gap, anchor) = if other { (gap, -1) } else { (-gap, 1) };
+                // A name longer than its wire starts or ends with it, clear of the pin at the other end.
+                // The last two stand past its ends.
+                let along = [
+                    (2, 0),
+                    (1, 0),
+                    (3, 0),
+                    (0, -1),
+                    (4, 1),
+                    (2, 1),
+                    (2, -1),
+                    (0, 1),
+                    (4, -1),
+                ];
+                out.extend(along.map(|(f, x)| (part(f) + Pt::new(0, gap), (x, anchor))));
+            }
+        }
+    }
+    out
+}
 fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
     let mut l = Labeler::default();
     for w in sheet.wires.values() {
@@ -363,34 +400,13 @@ fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
     }
     l.taken
         .extend(sheet.children.iter().map(|c| (c.at, c.at + c.size)));
-    l.taken
-        .extend(sheet.symbols.values().map(|y| symbol_box(p, y)));
     for w in sheet.wires.values() {
         let Some(name) = &w.net_name else { continue };
-        let mut spots = Vec::new();
-        // Beside the wire; a little further away when a junction or a pin is in the way.
-        let spread = [GAP / 2, GAP * 3 / 2]
-            .into_iter()
-            .flat_map(|gap| [2, 1, 3].map(|f| (gap, f)));
-        for (gap, f) in spread {
-            for s in w.path.windows(2) {
-                let (a, d) = (s[0], s[1] - s[0]);
-                let q = a + Pt::new(d.x.0 * f / 4, d.y.0 * f / 4);
-                spots.extend(if d.x.0.abs() >= d.y.0.abs() {
-                    [
-                        (q - Pt::new(0, gap), (0, 1)),
-                        (q + Pt::new(0, gap), (0, -1)),
-                    ]
-                } else {
-                    [
-                        (q + Pt::new(gap, 0), (-1, 0)),
-                        (q - Pt::new(gap, 0), (1, 0)),
-                    ]
-                });
-            }
-        }
-        l.put(name, GRID, NET, &spots);
+        l.put(name, GRID, NET, &beside(&w.path));
     }
+    // Only now: the box of a part with several units also holds the wires between them.
+    l.taken
+        .extend(sheet.symbols.values().map(|y| symbol_box(p, y)));
     for c in &sheet.children {
         let name = p.sheets.get(&c.sheet).map(|s| s.name.as_str());
         let spots = around((c.at, c.at + c.size));
@@ -558,6 +574,26 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn a_net_name_stands_above_or_right_of_its_wire() {
+        let place = |path: [Pt; 2]| {
+            let mut l = Labeler::default();
+            l.line(path[0], path[1]);
+            l.put("SENSE", GRID, NET, &beside(&path));
+            l.out[0].area
+        };
+        let g = |x, y| Pt::new(x * GRID, y * GRID);
+        for path in [[g(0, 0), g(3, 0)], [g(3, 0), g(0, 0)]] {
+            assert_eq!(place(path).1.y, Nm(-GAP));
+        }
+        assert_eq!(place([g(0, 3), g(0, 0)]).0.x, Nm(GAP));
+        // The number of a pin at the right end pushes the name to the left, still above the wire.
+        let mut l = Labeler::default();
+        l.put("12", PIN_TEXT, DIM, &[(g(3, 0) - Pt::new(0, GAP), (1, 1))]);
+        l.put("SENSE", GRID, NET, &beside(&[g(0, 0), g(3, 0)]));
+        assert!(!overlap(l.out[0].area, l.out[1].area));
+        assert_eq!(l.out[1].area.1.y, Nm(-GAP));
+    }
     fn bounds_of(run: &[Pt]) -> Option<Area> {
         bounds(run.iter())
     }
@@ -565,13 +601,13 @@ mod tests {
     fn paper_with_a_frame_prints_as_placed() {
         let mut p = samples::divider();
         let scale = |p: &Project| pages(p)[0].label.scale.clone();
-        assert_eq!(scale(&p), "2.5:1");
+        assert_eq!(scale(&p), "2:1");
         p.sheets.get_mut(&p.root).unwrap().paper = "A4".into();
         assert_eq!(scale(&p), "1:1");
         // Something under the title block: the sheet is fitted instead.
-        let mark = Pt::mm(100.0, 80.0);
+        let mark = Pt::mm(250.0, 190.0);
         p.sheets.get_mut(&p.root).unwrap().no_connects.push(mark);
-        assert_ne!(scale(&p), "1:1");
+        assert_eq!(scale(&p), "1:2");
     }
     #[test]
     fn sheets_come_after_their_parent_and_only_once() {

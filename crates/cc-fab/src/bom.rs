@@ -115,7 +115,7 @@ pub fn bom(p: &Project, group: &[String]) -> Result<Bom, String> {
         .iter()
         .map(|(t, names)| ((*t).into(), names.iter().map(|n| (*n).into()).collect()))
         .collect();
-    let internal = ["dnp", "reference", "designator"];
+    let internal = ["dnp", "reference", "designator", "library"];
     for (s, part) in &symbols {
         let library = part.iter().flat_map(|q| &q.fields);
         for (key, value) in s.fields.iter().chain(library) {
@@ -127,7 +127,9 @@ pub fn bom(p: &Project, group: &[String]) -> Result<Bom, String> {
                 || low.starts_with("sim.")
                 || low.starts_with("spice");
             if !known && !hidden && !name.is_empty() && !["", "~"].contains(&value.trim()) {
-                columns.push((key.trim().into(), vec![name]));
+                let mut letters = key.trim().chars();
+                let first = letters.next().into_iter().flat_map(char::to_uppercase);
+                columns.push((first.chain(letters).collect(), vec![name]));
             }
         }
     }
@@ -300,7 +302,7 @@ th,td{padding:7px 14px 7px 0;vertical-align:top}td{border-bottom:1px solid #dfe2
 @page{size:landscape;margin:12mm}
 @media print{body{margin:0;max-width:none;padding:0;font-size:10px}thead{display:table-header-group}tr{break-inside:avoid}h2{break-after:avoid}a{color:inherit;text-decoration:none}}
 ";
-fn html(s: &str) -> String {
+pub(crate) fn html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -322,16 +324,11 @@ pub fn bom_csv(p: &Project) -> String {
 pub fn pick_place_csv(p: &Project) -> String {
     let mut out = String::from("Designator,Value,Package,X (mm),Y (mm),Rotation,Side\r\n");
     let absent = not_fitted(p);
-    let hole = |f: &Placed| {
-        f.symbol.is_none()
-            && f.nets.is_empty()
-            && f.footprint.pads.iter().all(|q| q.drill.is_some())
-    };
     let mut parts: Vec<&Placed> = p
         .board
         .iter()
         .flat_map(|b| b.footprints.values())
-        .filter(|f| is_fitted(f, &absent) && !hole(f))
+        .filter(|f| is_fitted(f, &absent) && !crate::handoff::bare(f))
         .collect();
     parts.sort_by_key(|f| natural(&f.designator));
     let symbols: BTreeMap<&SymbolId, &Symbol> =

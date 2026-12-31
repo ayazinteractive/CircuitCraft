@@ -1,7 +1,8 @@
 //! Board pages: single layers and the assembly drawings.
 use crate::common::{bounds, designators, outline, trace};
+use crate::features::holes;
 use crate::pdf::{CAP, P, Paint, Pdf, Rgb, Style, width};
-use crate::sheet::{DIM, INK, Label, NOT_FITTED, Page, View, fit, fitted, paper, ratio};
+use crate::sheet::{DIM, INK, Label, NOT_FITTED, Page, View, fit, fitted, paper, ratio, usual};
 use crate::{Art, HAIRLINE, art, check_fills, is_fitted, not_fitted, opens, span};
 use cc_geom::place;
 use cc_model::*;
@@ -9,7 +10,7 @@ use cc_model::*;
 type Draw<'a> = Box<dyn Fn(&mut Pdf, View) + 'a>;
 const WHITE: Rgb = (255, 255, 255);
 const FAB: [LayerId; 2] = [LayerId(49), LayerId(48)];
-const TECHNICAL: [(LayerId, &str); 9] = [
+pub(crate) const TECHNICAL: [(LayerId, &str); 9] = [
     (F_SILK, "F.Silk"),
     (F_MASK, "F.Mask"),
     (F_PASTE, "F.Paste"),
@@ -21,20 +22,16 @@ const TECHNICAL: [(LayerId, &str); 9] = [
     (FAB[1], "B.Fab"),
 ];
 
-/// The layers a board document shows unless told otherwise: silkscreen and mask of both sides, and all copper.
+/// The layers a board document shows unless told otherwise: all copper from the top down, mask, silkscreen, paste,
+/// and the board edge with the holes.
 pub fn board_layers(p: &Project) -> Vec<LayerId> {
     let layers = p.board.iter().flat_map(|b| &b.layers);
     let copper = layers.filter(|l| l.kind == LayerKind::Copper);
     let mut copper: Vec<LayerId> = copper.map(|l| l.id).collect();
     copper.sort();
     copper.dedup();
-    [vec![F_SILK, F_MASK], copper, vec![B_MASK, B_SILK]].concat()
-}
-/// True size if it fits, otherwise the next usual reduction.
-fn usual(largest: f64) -> f64 {
-    let steps = [1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0];
-    let fits = steps.into_iter().map(|s| 1.0 / s).find(|s| *s <= largest);
-    fits.unwrap_or(largest)
+    copper.extend([F_MASK, B_MASK, F_SILK, B_SILK, F_PASTE, B_PASTE, EDGE]);
+    copper
 }
 fn color(layer: LayerId, copper: &[LayerId]) -> Rgb {
     const INNER: [Rgb; 6] = [
@@ -94,8 +91,8 @@ pub(crate) fn pages<'a>(p: &'a Project, wanted: &[LayerId]) -> Result<Vec<Page<'
     }
     let around = bounds(all.iter()).unwrap_or_default();
     let (name, size) = paper("");
-    let page = |title: String, mirror, draw: Draw<'a>| {
-        let view = fit(size, around, mirror, usual);
+    let page = |title: String, mirror, above, draw: Draw<'a>| {
+        let view = fit(size, around, mirror, above, usual);
         Page {
             size,
             label: Label {
@@ -107,6 +104,14 @@ pub(crate) fn pages<'a>(p: &'a Project, wanted: &[LayerId]) -> Result<Vec<Page<'
         }
     };
     let mut out = Vec::new();
+    for (back, title) in [
+        (false, "Assembly, top side"),
+        (true, "Assembly, bottom side"),
+    ] {
+        let art = art.clone();
+        let draw = move |pdf: &mut Pdf, v: View| assembly(pdf, p, &art, back, v, size);
+        out.push(page(title.into(), back, false, Box::new(draw)));
+    }
     for &l in wanted {
         let own = b.layers.iter().find(|x| x.id == l).map(|x| x.name.as_str());
         let usual = TECHNICAL.iter().find(|t| t.0 == l).map(|t| t.1);
@@ -117,20 +122,17 @@ pub(crate) fn pages<'a>(p: &'a Project, wanted: &[LayerId]) -> Result<Vec<Page<'
             None => return Err(format!("the board has no layer {}", l.0)),
         };
         let art = art.clone();
+        if l == EDGE {
+            // Fails here rather than while drawing.
+            holes(b, &art.copper)?;
+            let draw = move |pdf: &mut Pdf, v: View| drills(pdf, &art, v, size);
+            let title = "Board edge and drill drawing".into();
+            out.push(page(title, false, true, Box::new(draw)));
+            continue;
+        }
         let draw = move |pdf: &mut Pdf, v: View| layer(pdf, p, &art, l, v);
-        out.push(page(
-            format!("Layer {name}, seen from the top"),
-            false,
-            Box::new(draw),
-        ));
-    }
-    for (back, title) in [
-        (false, "Assembly, top side"),
-        (true, "Assembly, bottom side"),
-    ] {
-        let art = art.clone();
-        let draw = move |pdf: &mut Pdf, v: View| assembly(pdf, p, &art, back, v, size);
-        out.push(page(title.into(), back, Box::new(draw)));
+        let title = format!("Layer {name}, seen from the top");
+        out.push(page(title, false, false, Box::new(draw)));
     }
     Ok(out)
 }
@@ -229,14 +231,14 @@ fn layer(pdf: &mut Pdf, p: &Project, art: &Art, l: LayerId, v: View) {
     }
     if rank.is_some() {
         for f in b.footprints.values() {
-            holes(pdf, f, v);
+            white_holes(pdf, f, v);
         }
     }
     for d in &art.edges {
         drawing(pdf, v, d, INK, true);
     }
 }
-fn holes(pdf: &mut Pdf, f: &Placed, v: View) {
+fn white_holes(pdf: &mut Pdf, f: &Placed, v: View) {
     for pad in &f.footprint.pads {
         let Some(d) = &pad.drill else { continue };
         let (w, h) = (d.size.x, d.size.y);
@@ -246,6 +248,118 @@ fn holes(pdf: &mut Pdf, f: &Placed, v: View) {
         // A line without length and with round ends is a round hole.
         let ends = [to(Pt::default() - half), to(half)];
         pdf.line(&ends, v.len(tool), WHITE);
+    }
+}
+/// Six marks, and their pairs for more kinds of holes.
+fn mark(pdf: &mut Pdf, (x, y): P, r: f64, n: usize) {
+    let mut one = |n: usize, r: f64| match n {
+        0 | 1 => {
+            let d = if n == 0 { r } else { 0.0 };
+            let e = if n == 0 { 0.0 } else { r * 0.75 };
+            pdf.line(&[(x - d - e, y - e), (x + d + e, y + e)], 0.13, INK);
+            pdf.line(&[(x + e, y - d - e), (x - e, y + d + e)], 0.13, INK);
+        }
+        2 => pdf.circle((x, y), r, line(0.13, INK)),
+        3 => pdf.rect((x - r, y - r), (x + r, y + r), line(0.13, INK)),
+        4 => {
+            let ring = vec![(x, y - r), (x + r, y), (x, y + r), (x - r, y)];
+            pdf.rings([&ring], line(0.13, INK));
+        }
+        _ => {
+            let ring = vec![(x, y - r), (x + r, y + r * 0.8), (x - r, y + r * 0.8)];
+            pdf.rings([&ring], line(0.13, INK));
+        }
+    };
+    one(n % 6, r);
+    if n >= 6 {
+        one((n / 6 - 1) % 6, r * 0.5);
+    }
+}
+/// The edge with its size, a mark on every hole and the table of the marks.
+fn drills(pdf: &mut Pdf, art: &Art, v: View, size: P) {
+    let mut edge: Vec<Pt> = Vec::new();
+    for d in &art.edges {
+        drawing(pdf, v, d, INK, true);
+        edge.extend(trace(&d.kind).into_iter().flatten());
+    }
+    let (lo, hi) = bounds(edge.iter()).unwrap_or_default();
+    let ((x0, y0), (x1, y1)) = (v.at(lo), v.at(hi));
+    let text = |n: Nm| format!("{} mm", crate::handoff::mm(n));
+    let (x, y) = (x0 - 3.0, y0 - 3.0);
+    let style = Style::new(2.6, DIM).anchor(0, 1);
+    for (a, b, back, turn) in [
+        ((x0, y), (x1, y), (0.0, 2.0), 0.0),
+        ((x, y0), (x, y1), (2.0, 0.0), 90.0),
+    ] {
+        pdf.line(&[a, b], 0.13, DIM);
+        for p in [a, b] {
+            // A slash on the line and a thin line towards the edge.
+            pdf.line(&[(p.0 - 0.8, p.1 + 0.8), (p.0 + 0.8, p.1 - 0.8)], 0.2, DIM);
+            pdf.line(
+                &[
+                    (p.0 - back.0 / 2.0, p.1 - back.1 / 2.0),
+                    (p.0 + back.0, p.1 + back.1),
+                ],
+                0.13,
+                DIM,
+            );
+        }
+        let middle = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let (at, n) = if turn == 0.0 {
+            ((middle.0, middle.1 - 0.4), hi.x - lo.x)
+        } else {
+            ((middle.0 - 0.4, middle.1), hi.y - lo.y)
+        };
+        pdf.text(at, &text(n), Style { rot: turn, ..style });
+    }
+    let all = holes(art.b, &art.copper).unwrap_or_default();
+    let mut kinds = std::collections::BTreeMap::new();
+    for h in &all {
+        let key = (!h.plated, h.from, h.to, h.tool, h.a != h.b);
+        kinds.entry(key).or_insert_with(Vec::new).push(h);
+    }
+    let (top, rows) = (size.1 - 10.0 - 35.0, 7);
+    let small = Style::new(2.6, INK).anchor(-1, 0);
+    pdf.text(
+        (14.0, top + 3.0),
+        "Holes",
+        Style {
+            size: 3.0,
+            ..small.bold()
+        },
+    );
+    if all.is_empty() {
+        pdf.text((14.0, top + 8.0), "This board has no holes", small);
+    }
+    for (n, ((bare, from, to, tool, slot), found)) in kinds.iter().enumerate() {
+        for h in found {
+            let ((ax, ay), (bx, by)) = (v.at(h.a), v.at(h.b));
+            let r = (v.len(*tool) / 2.0).clamp(0.6, 1.4);
+            mark(pdf, ((ax + bx) / 2.0, (ay + by) / 2.0), r, n);
+        }
+        let (x, y) = (
+            14.0 + 70.0 * (n / rows) as f64,
+            top + 8.0 + 4.0 * (n % rows) as f64,
+        );
+        if n >= 2 * rows {
+            continue;
+        }
+        if n + 1 == 2 * rows && kinds.len() > 2 * rows {
+            let more = format!("and {} more kinds, see the drill files", kinds.len() - n);
+            pdf.text((x, y), &more, small);
+            continue;
+        }
+        mark(pdf, (x + 1.4, y), 1.2, n);
+        pdf.text((x + 5.0, y), &text(*tool), small);
+        pdf.text((x + 19.0, y), &format!("{} x", found.len()), small);
+        let mut kind = String::from(if *bare { "not plated" } else { "plated" });
+        if (*from, *to) != (0, art.copper.len() - 1) {
+            kind += &format!(", L{} to L{}", from + 1, to + 1);
+        }
+        if *slot {
+            kind += ", slot";
+        }
+        pdf.text((x + 31.0, y), &kind, small);
     }
 }
 fn assembly(pdf: &mut Pdf, p: &Project, art: &Art, back: bool, v: View, size: P) {

@@ -15,7 +15,8 @@ const BLOCK: P = (130.0, 35.0);
 pub(crate) fn info<'a>(p: &'a Project, key: &str) -> &'a str {
     p.info.get(key).map_or("", |v| v.trim())
 }
-pub(crate) fn title(p: &Project) -> &str {
+/// The title of the title block, otherwise the project name.
+pub fn title(p: &Project) -> &str {
     match info(p, "title") {
         "" if p.name.trim().is_empty() => "Untitled",
         "" => p.name.trim(),
@@ -24,15 +25,13 @@ pub(crate) fn title(p: &Project) -> &str {
 }
 /// Name and size in millimetres; everything is landscape.
 pub(crate) fn paper(name: &str) -> (&'static str, P) {
-    match name.to_ascii_lowercase().as_str() {
-        "a3" => ("A3", (420.0, 297.0)),
-        "a2" => ("A2", (594.0, 420.0)),
-        "a1" => ("A1", (841.0, 594.0)),
-        "a0" => ("A0", (1189.0, 841.0)),
-        "letter" => ("Letter", (279.4, 215.9)),
-        "ansi_b" => ("ANSI B", (431.8, 279.4)),
-        _ => ("A4", (297.0, 210.0)),
-    }
+    let same = |shown: &&str| shown.replace(' ', "_").eq_ignore_ascii_case(name);
+    let shown = ["A3", "A2", "A1", "A0", "Letter", "ANSI B"]
+        .into_iter()
+        .find(same)
+        .unwrap_or("A4");
+    let size = paper_size(&shown.replace(' ', "_")).unwrap_or(Pt::mm(297.0, 210.0));
+    (shown, (size.x.to_mm(), size.y.to_mm()))
 }
 /// Puts a drawing on the paper.
 #[derive(Clone, Copy)]
@@ -55,7 +54,14 @@ impl View {
     }
 }
 /// Centres the box on the paper, clear of the title block, at the scale that `choose` makes of the largest possible one.
-pub(crate) fn fit(size: P, (lo, hi): (Pt, Pt), mirror: bool, choose: impl Fn(f64) -> f64) -> View {
+/// `above` keeps the whole strip beside the title block free.
+pub(crate) fn fit(
+    size: P,
+    (lo, hi): (Pt, Pt),
+    mirror: bool,
+    above: bool,
+    choose: impl Fn(f64) -> f64,
+) -> View {
     let margin = INNER + 6.0;
     let (w, h) = (
         (hi.x.to_mm() - lo.x.to_mm()).max(0.1),
@@ -77,10 +83,10 @@ pub(crate) fn fit(size: P, (lo, hi): (Pt, Pt), mirror: bool, choose: impl Fn(f64
     let mut best = place(x1, block.1);
     // Left of the block, then the middle of the paper, if that makes the drawing larger or no smaller.
     let beside = place(block.0, y1);
-    if beside.0 > best.0 {
+    if beside.0 > best.0 && !above {
         best = beside;
     }
-    if clear && whole.0 >= best.0 {
+    if clear && whole.0 >= best.0 && !above {
         best = whole;
     }
     View {
@@ -93,13 +99,13 @@ pub(crate) fn fit(size: P, (lo, hi): (Pt, Pt), mirror: bool, choose: impl Fn(f64
         mirror,
     }
 }
-/// True size around the middle of the paper, where the canvas shows its frame; `None` if something is outside or
+/// True size with the sheet's origin in the top left corner of the paper, where the canvas shows its frame; `None` if something is outside or
 /// under the title block.
 pub(crate) fn as_placed(size: P, (lo, hi): (Pt, Pt)) -> Option<View> {
     let view = View {
         scale: 1.0,
         centre: (0.0, 0.0),
-        to: (size.0 / 2.0, size.1 / 2.0),
+        to: (0.0, 0.0),
         mirror: false,
     };
     let (a, b) = (view.at(lo), view.at(hi));
@@ -226,6 +232,12 @@ pub(crate) struct Page<'a> {
     pub size: P,
     pub label: Label<'a>,
     pub draw: Box<dyn Fn(&mut Pdf) + 'a>,
+}
+/// The usual scale that comes next below; past the last reduction whatever fits.
+pub(crate) fn usual(largest: f64) -> f64 {
+    let up = [10.0, 5.0, 2.0].into_iter();
+    let down = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0].map(|s| 1.0 / s);
+    up.chain(down).find(|s| *s <= largest).unwrap_or(largest)
 }
 /// "2:1", "1:2.5".
 pub(crate) fn ratio(scale: f64) -> String {

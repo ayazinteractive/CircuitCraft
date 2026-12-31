@@ -71,18 +71,24 @@ fn the_pdf_is_sound_and_searchable() {
         },
     );
     let layers = cc_fab::board_layers(&p);
-    assert_eq!(layers, [F_SILK, F_MASK, F_CU, B_CU, B_MASK, B_SILK]);
+    assert_eq!(
+        layers,
+        [
+            F_CU, B_CU, F_MASK, B_MASK, F_SILK, B_SILK, F_PASTE, B_PASTE, EDGE
+        ]
+    );
     let o = objects(&cc_fab::pdf(&p, true, Some(&layers)).unwrap());
-    // Two sheets, six layers and two assembly drawings.
-    assert_eq!(pages(&o), 2 + 6 + 2);
+    // Two sheets, nine layers and two assembly drawings.
+    assert_eq!(pages(&o), 2 + 9 + 2);
     let all = o.join("\n");
     for text in [
         "(R1) Tj",
         "(330) Tj",
         "(GND) Tj",
         "(G\\374\\347 \\(kart) Tj",
-        "(1:1) Tj",
-        "(1 of 10) Tj",
+        "(2:1) Tj",
+        "(1 of 13) Tj",
+        "(Board edge and drill drawing) Tj",
     ] {
         assert!(all.contains(text), "{text}");
     }
@@ -176,7 +182,8 @@ fn bom_groups_by_what_is_bought() {
     assert_eq!(lines(&p, &["Value"]), ["D1 R1 R2", "V1"]);
     set(&mut p, "R1", "MPN", "RC-1");
     set(&mut p, "R2", "Part Number", "RC-2");
-    set(&mut p, "R2", "Tolerance", "1 %");
+    set(&mut p, "R2", "tolerance", "1 %");
+    set(&mut p, "R2", "library", "Device:R");
     set(&mut p, "R2", "Datasheet", "javascript:alert(1)");
     set(&mut p, "R1", "Datasheet", "https://example.com/<a>");
     assert_eq!(lines(&p, &[]), ["D1", "R1", "R2", "V1"]);

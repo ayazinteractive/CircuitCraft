@@ -101,6 +101,40 @@ impl Shape {
         !self.beside(text) && (in_ring(text[0], &self.path) || self.near(text))
     }
 }
+/// Shapes that can be asked for by place, so that a board with thousands of parts stays quick.
+#[derive(Default)]
+struct Busy {
+    all: Vec<Shape>,
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+    /// Those that would fill too many cells.
+    wide: Vec<usize>,
+}
+impl Busy {
+    const CELL: i64 = 4_000_000;
+    fn cells(lo: Pt, hi: Pt) -> impl Iterator<Item = (i64, i64)> {
+        let n = |v: Nm| v.0.div_euclid(Self::CELL);
+        let (x, y) = (n(lo.x)..=n(hi.x), n(lo.y)..=n(hi.y));
+        x.flat_map(move |x| y.clone().map(move |y| (x, y)))
+    }
+    fn push(&mut self, s: Shape) {
+        let i = self.all.len();
+        if Self::cells(s.lo, s.hi).nth(64).is_some() {
+            self.wide.push(i);
+        } else {
+            for c in Self::cells(s.lo, s.hi) {
+                self.cells.entry(c).or_default().push(i);
+            }
+        }
+        self.all.push(s);
+    }
+    fn hits(&self, text: &[Pt; 4]) -> usize {
+        let near = Self::cells(text[0], text[2]).filter_map(|c| self.cells.get(&c));
+        let mut near: Vec<usize> = near.flatten().chain(&self.wide).copied().collect();
+        near.sort_unstable();
+        near.dedup();
+        near.iter().filter(|i| self.all[**i].hits(text)).count()
+    }
+}
 fn boxed(c: Pt, half: Pt) -> [Pt; 4] {
     let other = Pt {
         x: half.x,
@@ -185,7 +219,7 @@ fn on_board(p: Pt, edges: &[Shape]) -> bool {
 /// pads, part outlines, silkscreen, earlier designators and the board edge wins; if none is, the least crowded one.
 pub fn designators(b: &Board) -> Vec<(FootprintId, Pt)> {
     // [front, back]
-    let mut busy: [Vec<Shape>; 2] = Default::default();
+    let mut busy: [Busy; 2] = Default::default();
     let mut edges = Vec::new();
     let mut own = Vec::new();
     for d in &b.outline {
@@ -194,8 +228,8 @@ pub fn designators(b: &Board) -> Vec<(FootprintId, Pt)> {
     for d in b.drawings.values() {
         let shapes = trace(&d.kind).into_iter().map(|t| Shape::new(t, d.width));
         match d.layer {
-            F_SILK => busy[0].extend(shapes),
-            B_SILK => busy[1].extend(shapes),
+            F_SILK => shapes.for_each(|s| busy[0].push(s)),
+            B_SILK => shapes.for_each(|s| busy[1].push(s)),
             EDGE => edges.extend(shapes),
             _ => {}
         }
@@ -282,8 +316,7 @@ pub fn designators(b: &Board) -> Vec<(FootprintId, Pt)> {
                 let text = boxed(at, half);
                 let off = !on_board(at, &edges) || edges.iter().any(|e| e.near(&text));
                 // Text over the edge is cut away, so it is worse than any crowding.
-                let bad = side.iter().filter(|s| s.hits(&text)).count()
-                    + if off { side.len() + 1 } else { 0 };
+                let bad = side.hits(&text) + if off { side.all.len() + 1 } else { 0 };
                 if best.is_none_or(|(least, _)| bad < least) {
                     best = Some((bad, at));
                 }

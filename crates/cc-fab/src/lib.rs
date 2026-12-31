@@ -1,17 +1,27 @@
 //! Fabrication outputs. The Gerber/Excellon y axis points up; it is flipped only when writing.
 mod bom;
 pub mod common;
+mod features;
 pub mod font;
+mod handoff;
+mod ipc2581;
+mod ipc356;
 mod layers;
+mod odb;
 mod pdf;
 mod schematic;
 mod sheet;
+mod tar;
 pub use bom::{Bom, bom, bom_csv, not_fitted, pick_place_csv};
 use cc_geom::{cross, place};
 use cc_model::*;
 use common::{HEIGHT, centre, designators, outline, pad_layers};
+use features::{Shape, features, halves, holes, sides};
+pub use ipc356::ipc356;
+pub use ipc2581::ipc2581;
 pub use layers::board_layers;
-pub use sheet::pdf;
+pub use odb::{odb, odb_tgz};
+pub use sheet::{pdf, title};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -77,9 +87,7 @@ impl Plot {
         }
     }
     fn ring(&mut self, ring: &[Pt], width: Nm) {
-        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-            self.stroke(&Seg::Line { a: *a, b: *b }, width);
-        }
+        sides(ring).for_each(|s| self.stroke(&s, width));
     }
     fn drawing(&mut self, d: &Drawing, edge: bool) {
         match &d.kind {
@@ -89,33 +97,7 @@ impl Plot {
                 self.line(&format!("{}D03*", xy(*c)));
             }
             DrawingKind::Circle { c, r } => {
-                let (l, r) = (*c - Pt { x: *r, y: Nm(0) }, *c + Pt { x: *r, y: Nm(0) });
-                let (up, down) = (
-                    *c - Pt {
-                        x: Nm(0),
-                        y: r.x - c.x,
-                    },
-                    *c + Pt {
-                        x: Nm(0),
-                        y: r.x - c.x,
-                    },
-                );
-                self.stroke(
-                    &Seg::Arc {
-                        a: l,
-                        mid: up,
-                        b: r,
-                    },
-                    d.width,
-                );
-                self.stroke(
-                    &Seg::Arc {
-                        a: r,
-                        mid: down,
-                        b: l,
-                    },
-                    d.width,
-                );
+                halves(*c, *r).iter().for_each(|s| self.stroke(s, d.width));
             }
             // Filled polygons are drawn first, with their holes, in `fills`.
             DrawingKind::Poly(p) => {
@@ -424,12 +406,8 @@ pub fn facts(p: &Project) -> Result<Facts, String> {
 }
 
 pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let Art {
-        b,
-        copper,
-        drawings,
-        edges,
-    } = art(p)?;
+    let art = art(p)?;
+    let (b, copper) = (art.b, &art.copper);
     check_fills(b)?;
     let absent = not_fitted(p);
     let mut out = Vec::new();
@@ -473,60 +451,26 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
         };
         targets.push((l, name, function));
     }
-    let rank = |l: LayerId| copper.iter().position(|c| *c == l);
     for (layer, name, function) in targets {
         let mut plot = Plot::default();
-        let paste = [F_PASTE, B_PASTE].contains(&layer);
-        let here = || drawings.iter().filter(|d| d.layer == layer);
-        let mut polys: Vec<Poly> = b
-            .zones
-            .values()
-            .filter(|z| !z.keepout)
-            .flat_map(|z| z.fill.get(&layer).into_iter().flatten().cloned())
-            .collect();
-        polys.extend(here().filter_map(|d| match &d.kind {
-            DrawingKind::Poly(p) => Some(p.clone()),
+        let all = features(&art, &absent, layer)?;
+        let polys = all.iter().filter_map(|f| match f.shape {
+            Shape::Fill(q) => Some(q.clone()),
             _ => None,
-        }));
-        plot.fills(polys);
-        here().for_each(|d| plot.drawing(d, false));
-        for t in b.tracks.values().filter(|t| t.layer == layer) {
-            plot.stroke(&t.seg, t.width);
-        }
-        // No paste for a part that is not fitted.
-        for f in b
-            .footprints
-            .values()
-            .filter(|f| !paste || is_fitted(f, &absent))
-        {
-            for pad in &f.footprint.pads {
-                if opens(pad, f, layer, &copper) {
-                    plot.pad(f, pad);
-                }
+        });
+        plot.fills(polys.collect());
+        let mut dark = true;
+        for f in &all {
+            if f.dark != dark {
+                dark = f.dark;
+                plot.line(if dark { "%LPD*%" } else { "%LPC*%" });
             }
-        }
-        // Silkscreen is not printed on mask openings: the openings are cleared last.
-        if let Some(mask) = [(F_SILK, F_MASK), (B_SILK, B_MASK)]
-            .iter()
-            .find_map(|(silk, mask)| (*silk == layer).then_some(*mask))
-        {
-            plot.line("%LPC*%");
-            for f in b.footprints.values() {
-                for pad in f
-                    .footprint
-                    .pads
-                    .iter()
-                    .filter(|p| opens(p, f, mask, &copper))
-                {
-                    plot.pad(f, pad);
-                }
-            }
-            plot.line("%LPD*%");
-        }
-        if let Some(i) = rank(layer) {
-            for v in b.vias.values() {
-                let (from, to) = span(v, &copper)?;
-                if (from..=to).contains(&i) {
+            match f.shape {
+                Shape::Fill(_) => {}
+                Shape::Drawing(d) => plot.drawing(d, false),
+                Shape::Track(t) => plot.stroke(&t.seg, t.width),
+                Shape::Pad(f, pad) => plot.pad(f, pad),
+                Shape::Via(v) => {
                     plot.select(format!("C,{}", mm(v.size)));
                     plot.line(&format!("{}D03*", xy(v.at)));
                 }
@@ -538,9 +482,9 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
         ));
     }
     let mut plot = Plot::default();
-    edges.iter().for_each(|d| plot.drawing(d, true));
+    art.edges.iter().for_each(|d| plot.drawing(d, true));
     out.push(("edge.gbr".into(), plot.finish("Profile,NP", false)));
-    out.extend(drills(b, &copper)?);
+    out.extend(drills(b, copper)?);
     Ok(out)
 }
 fn span(v: &Via, copper: &[LayerId]) -> Result<(usize, usize), String> {
@@ -560,38 +504,9 @@ fn drills(b: &Board, copper: &[LayerId]) -> Result<Vec<(String, Vec<u8>)>, Strin
     let mut files: BTreeMap<(bool, usize, usize), Tools> = [true, false]
         .map(|plated| ((plated, full.0, full.1), Tools::new()))
         .into();
-    let mut add = |key, d: Nm, hole| -> Result<(), String> {
-        if d.0 <= 0 {
-            return Err("drill diameter is zero or negative".into());
-        }
-        files
-            .entry(key)
-            .or_default()
-            .entry(d)
-            .or_default()
-            .push(hole);
-        Ok(())
-    };
-    for v in b.vias.values() {
-        let (from, to) = span(v, copper)?;
-        add((true, from, to), v.drill, (v.at, v.at))?;
-    }
-    for f in b.footprints.values() {
-        for pad in &f.footprint.pads {
-            let Some(d) = &pad.drill else { continue };
-            let (w, h) = (d.size.x, d.size.y);
-            let tool = w.min(h);
-            let half = Pt {
-                x: Nm((w - tool).0 / 2),
-                y: Nm((h - tool).0 / 2),
-            };
-            let t = |p| place(place(p, pad.at, pad.rot, false), f.at, f.rot, f.back);
-            add(
-                (d.plated, full.0, full.1),
-                tool,
-                (t(Pt::default() - half), t(half)),
-            )?;
-        }
+    for h in holes(b, copper)? {
+        let tools = files.entry((h.plated, h.from, h.to)).or_default();
+        tools.entry(h.tool).or_default().push((h.a, h.b));
     }
     Ok(files
         .into_iter()
