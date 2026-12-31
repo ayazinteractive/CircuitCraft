@@ -218,7 +218,9 @@ impl Remote {
     fn wait(&mut self) -> io::Result<Value> {
         let mut told = false;
         let mut buf = Vec::new();
-        self.out.set_read_timeout(Some(Duration::from_millis(50)))?;
+        // On the handle that is read: Windows does not share this with its copy.
+        let timeout = Some(Duration::from_millis(50));
+        self.input.get_ref().set_read_timeout(timeout)?;
         loop {
             let room = (MAX_MESSAGE.saturating_sub(buf.len())) as u64;
             let got = self.input.by_ref().take(room).read_until(b'\n', &mut buf);
