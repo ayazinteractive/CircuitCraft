@@ -174,7 +174,19 @@ fn layers(ui: &mut Ui, s: &mut AppState, b: &Board) {
             });
             dock::section(ui, "Other layers", |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let other = |l: &&Layer| !copper(l) && l.kind != LayerKind::Dielectric;
+                // KiCad boards bring dozens of user layers; an empty one has nothing to show or hide.
+                let drawn: std::collections::BTreeSet<LayerId> = b
+                    .outline
+                    .iter()
+                    .chain(b.drawings.values())
+                    .chain(b.footprints.values().flat_map(|f| &f.footprint.drawings))
+                    .map(|d| d.layer)
+                    .collect();
+                let other = |l: &&Layer| match l.kind {
+                    LayerKind::Copper | LayerKind::Dielectric => false,
+                    LayerKind::User => drawn.contains(&l.id),
+                    _ => true,
+                };
                 b.layers
                     .iter()
                     .filter(other)

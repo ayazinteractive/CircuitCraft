@@ -223,6 +223,7 @@ mod tests {
     }
     fn footprint(drawings: Vec<Drawing>) -> Placed {
         let pad = |n: &str, x| Pad {
+            margin: Default::default(),
             number: n.into(),
             at: Pt::mm(x, 0.0),
             rot: Angle(0),

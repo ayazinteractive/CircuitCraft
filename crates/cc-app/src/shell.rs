@@ -499,6 +499,10 @@ impl App {
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for n in notes.iter() {
+                                let mut n = n.clone();
+                                if let Some(first) = n.get_mut(..1) {
+                                    first.make_ascii_uppercase();
+                                }
                                 ui.add(egui::Label::new(format!("•  {n}")).wrap());
                                 ui.add_space(4.0);
                             }

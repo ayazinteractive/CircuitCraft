@@ -378,6 +378,8 @@ pub struct Drc {
     shapes: Vec<(Item, Shape)>,
     tree: RTree<Node>,
     edges: Vec<(Pt, Pt)>,
+    /// A loose end of the board edge. Then there is no inside, and `edges` is empty.
+    loose: Option<Pt>,
     keepouts: Vec<(ZoneId, Shape)>,
     /// Net rules, with class rules below them.
     nets: HashMap<NetName, Limits>,
@@ -437,6 +439,7 @@ impl Drc {
             .0 as f64;
 
         let (mut shapes, mut edges, mut keepouts) = (Vec::new(), Vec::new(), Vec::new());
+        let mut ends: Vec<Pt> = Vec::new();
         if let Some(b) = &p.board {
             for (id, z) in &b.zones {
                 if z.keepout && z.outline.len() > 2 {
@@ -462,6 +465,8 @@ impl Drc {
                 }
                 match &d.kind {
                     DrawingKind::Seg(s) => {
+                        let (Seg::Line { a, b } | Seg::Arc { a, b, .. }) = s;
+                        ends.extend([*a, *b]);
                         edges.extend(flatten(s).windows(2).map(|w| (w[0], w[1])))
                     }
                     DrawingKind::Circle { c, r } => {
@@ -476,6 +481,17 @@ impl Drc {
                 }
             }
         }
+        // Ends this close are one corner, as in the outputs.
+        // shortcut: compares every end with every other, needs an index for edges of many thousand pieces
+        let near = |a: &Pt, b: &Pt| dist(*a, *b) <= 10_000.0;
+        let alone = |(i, a): &(usize, &Pt)| {
+            let mut others = ends.iter().enumerate().filter(|(k, _)| k != i);
+            !others.any(|(_, b)| near(a, b))
+        };
+        let loose = ends.iter().enumerate().find(alone).map(|x| *x.1);
+        if loose.is_some() {
+            edges.clear();
+        }
         let tree = RTree::bulk_load(
             shapes
                 .iter()
@@ -488,6 +504,7 @@ impl Drc {
             shapes,
             tree,
             edges,
+            loose,
             keepouts,
             nets,
             areas,
@@ -687,6 +704,10 @@ impl Drc {
     }
     fn check_all(&self, cancel: &Cancel) -> Vec<Finding> {
         let mut out = Vec::new();
+        if let Some(at) = self.loose {
+            let m = "The board edge is not closed here, so distances to it are not checked";
+            out.push(finding("open-edge", m.into(), at, vec![]));
+        }
         for (i, (_, s)) in self.shapes.iter().enumerate() {
             if cancel.is_cancelled() {
                 return out;
@@ -1113,6 +1134,7 @@ mod tests {
     fn rotated_pad_and_back_side() {
         let mut p = project();
         let pad = Pad {
+            margin: Default::default(),
             number: "1".into(),
             at: Pt::new(0, 0),
             rot: Angle(90_000),
@@ -1261,6 +1283,7 @@ mod tests {
     }
     fn pad(shape: PadShape, size: Pt, drill: Option<Drill>) -> Pad {
         Pad {
+            margin: Default::default(),
             number: "1".into(),
             at: Pt::default(),
             rot: Angle(0),
@@ -1654,6 +1677,26 @@ mod tests {
         };
         assert!(edge(19_400_000).is_empty());
         assert_eq!(edge(19_400_001), ["edge-clearance"]);
+    }
+
+    #[test]
+    fn an_open_board_edge_is_one_finding() {
+        let mut p = project();
+        let b = p.board.as_mut().unwrap();
+        let line = |a, b| Drawing {
+            kind: DrawingKind::Seg(Seg::Line { a, b }),
+            layer: EDGE,
+            width: Nm(100_000),
+        };
+        let c = rect(-20 * MM, -20 * MM, 20 * MM, 20 * MM);
+        b.outline = (0..4).map(|i| line(c[i], c[(i + 1) % 4])).collect();
+        b.tracks.insert(
+            TrackId(1),
+            track("A", Pt::new(0, 30 * MM), Pt::new(MM, 30 * MM)),
+        );
+        assert_eq!(check(&p), ["edge-clearance"]);
+        p.board.as_mut().unwrap().outline.pop();
+        assert_eq!(check(&p), ["open-edge"]);
     }
 
     #[test]
