@@ -1,12 +1,16 @@
 # Status
 
-What works today and what remains, as of 2026-12-31. The target is in [SPEC.md](SPEC.md); where the command names here
-differ from [CONTRACTS.md](CONTRACTS.md), this file describes what is implemented.
+What works today and what remains, as of 2026-12-31. The target is in [SPEC.md](SPEC.md) and the comparison with Altium
+Designer in [ALTIUM.md](ALTIUM.md); where names differ from [CONTRACTS.md](CONTRACTS.md), the code is right.
 
 ## World and connectivity
 
 - Units are nm, y points down. The schematic grid is 1_270_000 nm (50 mil).
 - Connectivity: a shared point, or a point strictly inside a wire segment. Crossing does not connect; `junctions` do.
+- A wire whose name is a bus, such as `D[0..7]` or `{SDA SCL}`, groups its members: a wire that touches it and is
+  named `D3` joins that member. The full rule is at the top of `crates/cc-net/src/bus.rs`.
+- Units of one component share a designator. `Symbol.unit` 0 is the whole part, 1 is unit A.
+- A hidden supply pin joins the net of its name on every sheet, and ERC says so.
 - Ground: a single-pin part with `spice.nodes == ["0"]`; its net name is "0".
 - Power port (VCC): single pin, prefix "#PWR"; its net name is the part name.
 - Child sheets are used once. A port joins the wires of that name inside the child to whatever touches the port outside.
@@ -16,82 +20,35 @@ differ from [CONTRACTS.md](CONTRACTS.md), this file describes what is implemente
 
 ## Commands
 
-The source is `crates/cc-engine/src/table.rs`. Ids are 32-digit hex text; lengths are integer nm;
-Pt = `{"x":..,"y":..}`; Angle is in thousandths of a degree. `?` marks an optional parameter.
-
-| id | parameters → reply |
-|---|---|
-| `project.new` | {} |
-| `project.sample` | {} (divider) |
-| `project.open` | {path} |
-| `project.save` | {path, overwrite?} |
-| `project.inspect` | {} → full summary |
-| `edit.undo`, `edit.redo` | {} |
-| `edit.delete` | {items:[Item]} (the serde form of `Item`: Symbol, Wire, Footprint, Track, Via or Zone) |
-| `schematic.place` | {part:name, at:Pt, rot?, designator?, value?, sheet?} → {id, designator} |
-| `schematic.move` | {id, to:Pt} |
-| `schematic.rotate`, `schematic.mirror` | {id} |
-| `schematic.wire` | {path:[Pt], net_name?, sheet?} → {id} |
-| `schematic.connect` | {from:"R1.1", to:"D1.1"} → {id} (L-shaped wire) |
-| `schematic.set_field` | {id, key, value} (including "value" and "designator") |
-| `schematic.junction`, `schematic.no_connect` | {at:Pt, sheet?} |
-| `schematic.unmark` | {at:Pt, sheet?} (removes a junction or no-connect mark) |
-| `schematic.sheet_add` | {name, at:Pt, size?:Pt, parent?} → {id} |
-| `schematic.sheet_set` | {sheet, name?, at?:Pt, size?:Pt} (ports follow the box) |
-| `schematic.sheet_port` | {sheet, name, at:Pt} (on the edge of the box) |
-| `schematic.port_delete` | {sheet, name} |
-| `net.rename` | {sheet, wire, name} (an empty name clears this wire's label) |
-| `rule.set` | {id?, name, scope:Scope, limits:Limits} → {id} |
-| `rule.delete`, `class.delete` | {id} |
-| `class.set` | {id?, name, nets:[name], limits:Limits} → {id} |
-| `net.list` | {} → {nets} |
-| `erc.run`, `drc.run` | {} → {findings} |
-| `board.update_from_schematic` | {} → {changes:[..]} |
-| `board.outline` | {width, height} |
-| `board.move` | {id, to:Pt} |
-| `board.rotate`, `board.flip` | {id} |
-| `route.track` | {layer:int, net?, path:[Pt], width?} |
-| `route.via` | {at:Pt, net?} |
-| `route.auto` | {nets?:[name], seed?} → {tracks, vias, failed:[[net, reason]]} |
-| `route.unroute` | {} |
-| `route.push` | {layer:int, net?, path:[Pt], width?} → {ids, moved} (shoves other nets aside) |
-| `route.pair` | {a, b, layer:int, path:[Pt]} → {ids} (path is the centre line) |
-| `route.tune` | {net, length} → {length} |
-| `pour.create` | {net, layer:int} (from the board edge) |
-| `pour.fill` | {} |
-| `sim.deck` | {analysis?:Analysis} → {deck} |
-| `sim.run` | {analysis?:Analysis} → {axis, x, vectors, phase} |
-| `library.search` | {query} → {parts:[{id, name, pins}]} |
-| `library.import_kicad` | {path} |
-| `library.part_save` | {id?, part:Part} → {id} |
-| `export.gerber` | {path (folder), overwrite?} |
-| `export.kicad_pcb` | {path (file), overwrite?} |
-| `export.bom` | {} → {csv} |
+The program is the list: `circuitcraft-cli commands` prints every id with its name, and `circuitcraft-cli commands <id>`
+its parameters. Ids of things are 32-digit hex text; lengths are whole nm; a point is `{"x":..,"y":..}`; angles are in
+thousandths of a degree.
 
 An unknown parameter name is an error. Every command that makes a change is a single undo step; an error does not change
 the project. Without `overwrite: true`, writing over an existing file fails with `exists`.
 
-## Current status
+## Checked
 
-Everything in the v1 scope of `SPEC.md` has a working first version except the items below.
+With KiCad 10.0.9 and ngspice 47 on macOS:
 
-Checked on 2026-12-31 with KiCad 10.0.9 and ngspice 47:
-
-- A two-sheet circuit built only over MCP simulates to the hand-calculated value, autoroutes, and gives 0 violations and
-  0 unconnected items in `kicad-cli pcb drc`.
-- Copper, mask, paste and edge layers differ from KiCad's own plots by at most 0.0025 % of the board area. An independent
-  parser reads every Gerber file without errors.
-- A dense board (30 parts, 40 nets, 2 layers) autoroutes completely with 0 new DRC findings in about 0.5 s (release).
-- 20,000 tracks: full DRC in about 0.1 s, board canvas in about 3.4 ms per frame (release, GPU time not measured).
+- A board of 11 parts from KiCad's libraries, built only over MCP from an empty project to the output folder: ERC and DRC
+  are clean, and `kicad-cli pcb drc` finds 0 unconnected items and no violations except unknown library names.
+- 19 KiCad templates open with the same nets as `kicad-cli` gives, pin by pin (668 nets).
+- Gerber, IPC-2581 and ODB++ copper, mask and paste differ from KiCad's own output by less than 0.02 mm² per layer.
+- 7,253 of the 7,258 STEP files in KiCad's library load completely; 5 load partly.
+- 146 random circuits simulate to the values of an independent solver.
+- About 1,200 random editing sessions: undo, redo and the connectivity always agree.
+- A simulation deck passes an allow-list; about 40 ways to load code or read files through a model were refused.
+- Speed (release): 500 parts edit in milliseconds, 20,000 tracks draw in about 5 ms per frame, a 32 MB KiCad board opens
+  in 0.4 s.
 
 ## Remaining work
 
 1. The assistant panel has not been tried with a real ACP agent.
-2. IBM Plex is not bundled; the app uses egui's default fonts.
-3. CI has only been checked as YAML until its first run.
-4. Not in the app yet: editable area rules, keepout and hole tools, stackup editor, buses, align, copy and paste, PDF
-   output, Specctra DSN/SES, an MCP screenshot tool.
-5. Library editor: no courtyard tool, no pad rotation, SPICE cards are edited line by line.
-6. Text on copper and mask layers is not written to Gerber.
-7. A running ratsnest or project save cannot be cancelled.
-8. Windows and Linux have not been tried by hand.
+2. Windows and Linux have not been tried by hand. CI builds and tests on macOS and Linux.
+3. IPC-2581 and ODB++ have been compared with KiCad's files, but not opened in a CAM program.
+4. Altium's own files (`.SchDoc`, `.PcbDoc`, `.SchLib`, `.PcbLib`) are not read; go through KiCad's importer.
+5. No multi-channel design, rigid-flex, embedded parts, panels, live stock and prices, or signal integrity.
+6. LAPLACE and FREQ sources fail in ngspice itself; model cards with XSPICE parts are refused on purpose.
+7. A solder mask sliver check is missing.
+8. Edits made by the assistant leave zones to be filled again by hand or by `pour.fill`.

@@ -18,8 +18,10 @@ other than `cc-look`, `cc-ui`, `cc-canvas` and `cc-app` may depend on `egui`. `t
 | 4 | `cc-spice` | Netlist, ngspice process, rawfile, playback |
 | 4 | `cc-route` | Interactive routing and autorouter |
 | 4 | `cc-pour` | Copper pour |
-| 4 | `cc-kicad` | Reading KiCad symbols/footprints, writing `.kicad_pcb`, DSN/SES |
-| 4 | `cc-fab` | Gerber, Excellon, BOM, pick-and-place, PDF |
+| 4 | `cc-kicad` | Reading KiCad symbols, footprints and whole projects, writing `.kicad_pcb` |
+| 4 | `cc-library` | Index of the installed symbol, footprint and 3D model libraries |
+| 4 | `cc-step` | Reading and writing STEP files |
+| 4 | `cc-fab` | Gerber, Excellon, IPC-2581, ODB++, IPC-D-356, BOM, pick-and-place, PDF |
 | 5 | `cc-engine` | Session, command registry, undo/redo, long jobs |
 | 6 | `cc-mcp` | MCP tools, bridge to the application |
 | 6 | `cc-agent` | ACP client, permission gate, chat state (no UI) |
@@ -268,7 +270,8 @@ pub enum Effect { Read, Edit, File, Destructive }
 
 ### Commands
 
-The table in `STATUS.md` lists every command with its parameters; `crates/cc-engine/src/table.rs` is the source.
+`circuitcraft-cli commands` lists every command, and `circuitcraft-cli commands <id>` its parameters. The sources are
+`crates/cc-engine/src/table.rs` and the command modules beside it.
 
 ## 5. Files
 
