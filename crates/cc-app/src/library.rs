@@ -285,6 +285,24 @@ fn add(s: &mut AppState) {
         None => format!("Added to the project: {name}"),
     });
 }
+/// Hands the part to the schematic, where it hangs at the pointer. Changes are saved first.
+fn place(s: &mut AppState) {
+    if s.library
+        .drafts
+        .last()
+        .is_some_and(|d| d.id.is_none() || d.dirty())
+    {
+        add(s);
+    }
+    let open = s.library.drafts.last().filter(|d| !d.dirty());
+    let Some(id) = open.and_then(|d| d.id) else {
+        return;
+    };
+    // "Saved" or "already in the project" says nothing new here.
+    s.notice = None;
+    crate::schematic::action(s, &format!("place:{}", String::from(id)));
+    s.go = Some(crate::state::Workspace::Schematic);
+}
 /// Reads the models of a SPICE file.
 fn read_models(s: &mut AppState, path: &str) {
     let path = path.trim().to_string();
@@ -365,6 +383,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                     button("part.duplicate", "Duplicate", "layer", true, false),
                     form("part.import", "Import KiCad", "folder", import),
                     button("part.save", "Save", "save", true, false),
+                    button("part.place", "Place in the schematic", "part", true, false),
                 ],
             ),
             section(
@@ -510,6 +529,7 @@ fn apply(s: &mut AppState, id: &str) {
         }
         "part.add" => add(s),
         "part.save" => save(s),
+        "part.place" => place(s),
         _ if id.starts_with("tool.") => {
             l.corner = None;
             l.tool = match id {

@@ -26,14 +26,7 @@ impl Camera {
         mut draw: impl FnMut(&mut egui::Ui, u32),
     ) {
         const SCALE: f32 = 2.0;
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut renderer = Renderer::new(&self.device, format, RendererOptions::default());
-        let pixels = [(size.x * SCALE) as u32, (size.y * SCALE) as u32];
-        let screen = ScreenDescriptor {
-            size_in_pixels: pixels,
-            pixels_per_point: SCALE,
-        };
-        let mut last = Vec::new();
+        let mut film = Film::new(self);
         for pass in 0..passes {
             let mut input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -44,21 +37,55 @@ impl Camera {
             let view = input.viewports.entry(input.viewport_id).or_default();
             view.native_pixels_per_point = Some(SCALE);
             let out = ctx.run_ui(input, |ui| draw(ui, pass));
-            for (id, deltas) in &out.textures_delta.set {
-                for delta in deltas {
-                    renderer.update_texture(&self.device, &self.queue, *id, delta);
-                }
-            }
-            let mut delta = out.textures_delta;
-            delta.clear();
-            last = ctx.tessellate(out.shapes, SCALE);
+            film.expose(self, out);
         }
+        film.write(self, ctx, size, SCALE, path);
+    }
+}
+/// The textures so far and the shapes of the last frame.
+pub struct Film {
+    renderer: Renderer,
+    shapes: Vec<egui::epaint::ClippedShape>,
+}
+impl Film {
+    pub fn new(camera: &Camera) -> Self {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        Film {
+            renderer: Renderer::new(&camera.device, format, RendererOptions::default()),
+            shapes: Vec::new(),
+        }
+    }
+    pub fn expose(&mut self, camera: &Camera, mut out: egui::FullOutput) {
+        for (id, deltas) in &out.textures_delta.set {
+            for delta in deltas {
+                self.renderer
+                    .update_texture(&camera.device, &camera.queue, *id, delta);
+            }
+        }
+        out.textures_delta.clear();
+        self.shapes = out.shapes;
+    }
+    pub fn write(
+        &mut self,
+        camera: &Camera,
+        ctx: &egui::Context,
+        size: Vec2,
+        scale: f32,
+        path: &std::path::Path,
+    ) {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let pixels = [(size.x * scale) as u32, (size.y * scale) as u32];
+        let screen = ScreenDescriptor {
+            size_in_pixels: pixels,
+            pixels_per_point: scale,
+        };
+        let last = ctx.tessellate(self.shapes.clone(), scale);
         let extent = wgpu::Extent3d {
             width: pixels[0],
             height: pixels[1],
             depth_or_array_layers: 1,
         };
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let texture = camera.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: extent,
             mip_level_count: 1,
@@ -69,14 +96,15 @@ impl Camera {
             view_formats: &[],
         });
         let row = (pixels[0] * 4).next_multiple_of(256);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = camera.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: u64::from(row * pixels[1]),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        renderer.update_buffers(&self.device, &self.queue, &mut encoder, &last, &screen);
+        let mut encoder = camera.device.create_command_encoder(&Default::default());
+        self.renderer
+            .update_buffers(&camera.device, &camera.queue, &mut encoder, &last, &screen);
         {
             let view = texture.create_view(&Default::default());
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -91,7 +119,8 @@ impl Camera {
                 })],
                 ..Default::default()
             });
-            renderer.render(&mut pass.forget_lifetime(), &last, &screen);
+            self.renderer
+                .render(&mut pass.forget_lifetime(), &last, &screen);
         }
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
@@ -105,10 +134,11 @@ impl Camera {
             },
             extent,
         );
-        self.queue.submit([encoder.finish()]);
+        camera.queue.submit([encoder.finish()]);
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        self.device
+        camera
+            .device
             .poll(wgpu::PollType::wait_indefinitely())
             .unwrap();
         let bytes = slice.get_mapped_range().unwrap();

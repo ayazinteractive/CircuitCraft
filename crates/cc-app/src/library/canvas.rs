@@ -206,7 +206,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, l: &mut Library, p: &Project, pads: b
         input(ui, &resp, l, p, view, pads);
     }
     let mut next = view;
-    next.navigate(ui, &resp);
+    cc_canvas::schematic::navigate(&mut next, ui, &resp);
     if next != view {
         if pads {
             l.footprint.view = next;
@@ -238,12 +238,23 @@ fn caption(ui: &egui::Ui, rect: Rect, l: &Library, part: &Part, pads: bool) {
     let at = rect.left_top() + vec2(Tokens::PAD, Tokens::PAD);
     let font = FontId::proportional(Tokens::SMALL);
     painter.text(at, Align2::LEFT_TOP, text, font, t.text_dim);
-    if pads && part.footprint.is_none() && l.corner.is_none() {
-        let text = "No footprint. Add pads, use the wizard or choose an installed one.";
+    let empty = if pads {
+        part.footprint.is_none()
+    } else {
+        part.pins.is_empty() && part.drawings.is_empty()
+    };
+    if empty && l.corner.is_none() {
+        let text = if pads {
+            "No footprint. Add pads, use the wizard or choose an installed one."
+        } else {
+            "No symbol. Add pins, or let the footprint wizard draw a box with a pin for every pad."
+        };
         let font = FontId::proportional(Tokens::BODY);
         let width = (rect.width() - 48.0).max(80.0);
         let galley = painter.layout(text.into(), font, t.text_dim, width);
         let at = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+        // Below the designator in the middle.
+        let at = at.translate(vec2(0.0, if pads { 0.0 } else { 48.0 }));
         painter.galley(at.min, galley, t.text_dim);
     }
 }

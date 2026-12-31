@@ -135,6 +135,9 @@ fn body(ui: &mut Ui, s: &mut AppState, d: &Derived) {
             super::props::set_fitted(s, &parts, !fitted);
         }
     }
+    if super::on_board(s).is_some() && entry(ui, "Show on board", None, true) {
+        action(s, "show.board");
+    }
     if let [Item::Sheet(_, child)] = items[..]
         && entry(ui, "Open sheet", None, true)
     {

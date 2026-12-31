@@ -172,7 +172,7 @@ pub fn reveal(s: &mut AppState, place: &Place, here: usize) -> usize {
     s.schematic.selected = place.item.iter().cloned().collect();
     s.schematic.fitted = place.at.is_some();
     if let Some(at) = place.at {
-        s.schematic.view.center = (at.x.0 as f64, at.y.0 as f64);
+        s.schematic.show_at(at);
     }
     0
 }

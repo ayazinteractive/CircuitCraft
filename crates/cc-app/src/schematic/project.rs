@@ -37,6 +37,9 @@ pub(super) fn switch(ui: &mut Ui, l: &mut Local) {
     let mut now = usize::from(l.library);
     if dock::tabs(ui, &["Project", "Library"], &mut now) {
         l.library = now == 1;
+        if l.library {
+            dock::focus_filter(ui.ctx());
+        }
     }
 }
 pub(super) fn rows(
@@ -114,12 +117,21 @@ pub(super) fn rows(
     parts.sort_by(|a, b| a.0.cmp(&b.0));
     let parts = parts.into_iter().map(|x| x.1).collect();
     group("g:parts", "Components", "component", parts);
-    let nets = d.nets.iter().map(|n| {
+    // An open pin is a net of its own to the rule check, but not to a person.
+    let joined = |n: &&cc_net::Net| !n.wires.is_empty() || n.pins.len() > 1;
+    let nets = d.nets.iter().filter(joined).map(|n| {
         let sel = selected.contains(&Item::Net(n.name.clone()));
-        (format!("net:{}", n.name.0), n.name.0.clone(), "net", 0, sel)
+        (format!("net:{}", n.name.0), net_label(n), "net", 0, sel)
     });
     group("g:nets", "Nets", "net", nets.collect());
     out
+}
+/// SPICE calls ground "0"; everybody else calls it GND.
+pub(super) fn net_label(n: &cc_net::Net) -> String {
+    match n.name.0.as_str() {
+        "0" => "GND (0)".into(),
+        name => name.into(),
+    }
 }
 /// Power symbols are only names of nets.
 pub(super) fn is_component(p: &Project, y: &Symbol) -> bool {
@@ -225,8 +237,7 @@ pub(super) fn reveal(s: &mut AppState, d: &Derived, f: &Finding) {
     }
     s.schematic.selected = items;
     if let Some(at) = f.at.or(place.map(|x| x.1)) {
-        s.schematic.view.center = (at.x.0 as f64, at.y.0 as f64);
-        s.schematic.fitted = true;
+        s.schematic.show_at(at);
     }
 }
 pub(super) fn findings(ui: &mut Ui, s: &mut AppState, d: &Derived) {
@@ -283,7 +294,7 @@ fn finding(ui: &mut Ui, s: &mut AppState, d: &Derived, i: usize, f: &Finding) {
     }
 }
 /// The first steps, on a sheet with nothing on it.
-pub(super) fn welcome(ui: &Ui, s: &mut AppState, l: &mut Local, canvas: egui::Rect) {
+pub(super) fn welcome(ui: &Ui, s: &mut AppState, canvas: egui::Rect) {
     let c = &s.schematic;
     let blank = |x: &Sheet| {
         x.symbols.is_empty() && x.wires.is_empty() && x.children.is_empty() && x.shapes.is_empty()
@@ -316,7 +327,6 @@ pub(super) fn welcome(ui: &Ui, s: &mut AppState, l: &mut Local, canvas: egui::Re
             });
         });
     if act.is_some() {
-        l.library = true;
         action(s, "tool.part");
     }
 }

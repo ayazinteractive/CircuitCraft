@@ -333,6 +333,10 @@ impl AppState {
                     continue;
                 }
             }
+            // Undo must not bring another project back: the next save would write it into this one's folder.
+            if id != "project.save" {
+                self.session.forget_history();
+            }
             self.saved_revision = self.session.revision();
         }
     }

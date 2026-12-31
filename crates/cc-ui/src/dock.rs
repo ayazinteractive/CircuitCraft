@@ -144,7 +144,22 @@ pub fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
 }
 /// Filter field that reports a change on every keystroke.
 pub fn filter(ui: &mut Ui, hint: &str, text: &mut String) -> bool {
-    padded(ui, 0, 8, |ui| forms::search_field(ui, hint, text).changed())
+    padded(ui, 0, 8, |ui| {
+        let r = forms::search_field(ui, hint, text);
+        if ui.data_mut(|d| d.remove_temp::<bool>(focus_id())).is_some() {
+            r.request_focus();
+            // Typing replaces the search before this one.
+            forms::select_all(ui, r.id, text);
+        }
+        r.changed()
+    })
+}
+fn focus_id() -> Id {
+    Id::unique("cc_focus_filter")
+}
+/// The next filter field that is drawn gets the keyboard.
+pub fn focus_filter(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(focus_id(), true));
 }
 /// Shown when a list or view is empty: what to do next, and a button for it.
 pub fn empty(ui: &mut Ui, text: &str, button: Option<&str>) -> bool {

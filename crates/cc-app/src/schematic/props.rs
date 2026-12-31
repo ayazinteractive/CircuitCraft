@@ -1,5 +1,5 @@
 //! Right dock: the properties of the selection, of the sheet, or what the active tool needs.
-use super::project::{is_component, select_symbol};
+use super::project::{is_component, net_label, select_symbol};
 use super::{Derived, Local, go_to, movable, number, set_tool};
 use crate::parts_panel::{Chooser, chooser, web};
 use crate::state::AppState;
@@ -116,17 +116,13 @@ fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
     }
     if !label.is_empty() {
         body(ui, |ui| {
+            // The next port needs a name too, so every new one gives the field the keyboard again.
+            let made = (tool.to_string(), s.session.revision());
             let id = ui.scope_id().with("pending");
+            let take = ui.data(|d| d.get_temp(id)).as_ref() != Some(&made);
+            ui.data_mut(|d| d.insert_temp(id, made));
             // The canvas needs the text on every keystroke, for the picture at the pointer.
-            let field = egui::TextEdit::singleline(&mut s.schematic.name)
-                .id(id)
-                .hint_text(label);
-            let r = ui.add_sized([ui.available_width(), Tokens::CONTROL], field);
-            let started = ui.data(|d| d.get_temp::<String>(id));
-            if started.as_deref() != Some(tool) {
-                ui.data_mut(|d| d.insert_temp(id, tool.to_string()));
-                r.request_focus();
-            }
+            forms::live_field(ui, label, &mut s.schematic.name, take);
         });
     }
     dock::empty(ui, how, None);
@@ -188,7 +184,12 @@ fn replace(ui: &mut Ui, s: &mut AppState, c: &mut Props) {
     let mut act = None;
     body(ui, |ui| {
         forms::text_row(ui, "Find", find);
-        forms::text_row(ui, "Replace with", with);
+        // Enter in the last field does what the button does.
+        if forms::text_row(ui, "Replace with", with)
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            act = Some(true);
+        }
         forms::choice_row(
             ui,
             "In",
@@ -346,6 +347,13 @@ fn components(
         Some(y) => dock::title(ui, &y.designator, None),
         None => dock::title(ui, "Components", Some(all.len())),
     }
+    if let Some(v) = p.active_variant.and_then(|id| p.variants.get(&id)) {
+        let text = format!(
+            "The sheet shows the variant {}. The values here are those of the base design; change the variant in the parts table.",
+            v.name
+        );
+        dock::note(ui, Tone::Plain, &text);
+    }
     let part = shared(all.iter().map(|x| x.1.part)).and_then(|id| Some((id, p.parts.get(&id)?)));
     body(ui, |ui| {
         if let Some(y) = one {
@@ -441,9 +449,16 @@ fn footprint(
         let found = found.and_then(|mut v| serde_json::from_value(v["footprints"].take()).ok());
         c.fits = Some((first, found.unwrap_or_default()));
     }
+    let prefix = p.parts.get(&first).map_or("", |x| &x.prefix).to_owned();
     let fits = c.fits.as_ref().map_or(&[][..], |x| &x.1);
     let shown = now.as_deref().unwrap_or("Mixed");
-    if let Some(id) = chooser(ui, &mut c.chooser, &String::from(first), shown, fits) {
+    if let Some(id) = chooser(
+        ui,
+        &mut c.chooser,
+        (&String::from(first), &prefix),
+        shown,
+        fits,
+    ) {
         s.run(
             "schematic.set_footprint",
             json!({"ids": ids, "footprint": id}),
@@ -652,10 +667,10 @@ fn wire(ui: &mut Ui, s: &mut AppState, d: &Derived, net: &cc_net::Net, items: &[
                     s.run("net.rename", q);
                 }
                 if old.is_empty() {
-                    forms::info_row(ui, "Known as", &net.name.0);
+                    forms::info_row(ui, "Known as", &net_label(net));
                 }
             }
-            None => forms::info_row(ui, "Name", &net.name.0),
+            None => forms::info_row(ui, "Name", &net_label(net)),
         }
         forms::info_row(ui, "Wires", &net.wires.len().to_string());
     });

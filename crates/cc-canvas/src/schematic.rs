@@ -13,7 +13,7 @@ use egui::{CursorIcon, FontId, Key, PointerButton, Pos2, Sense, Stroke};
 pub use geom::all_items;
 use geom::{
     anchor, banded, bounds, child_at, connects, drawing_points, edge, hit, moved, paper_area,
-    push_l, snap, snap_connect,
+    push_bend, snap, snap_connect,
 };
 use labels::Scene;
 use std::collections::BTreeSet;
@@ -61,6 +61,8 @@ pub struct State {
     scene: Option<Scene>,
     ghost_scene: Option<Scene>,
     drag: Option<Drag>,
+    /// The wire bends the other way.
+    flip: bool,
 }
 #[derive(Clone, Debug)]
 enum Drag {
@@ -120,6 +122,65 @@ pub enum Event {
     Text(Pt),
     /// Where the clipboard goes, top left
     Paste(Pt),
+}
+impl State {
+    /// Takes back the unfinished drag, or the last point of the wire being drawn. `false`: nothing is unfinished.
+    pub fn step_back(&mut self) -> bool {
+        self.drag.take().is_some() || self.draft.pop().is_some()
+    }
+    /// Puts the point in the middle, large enough to read what is there.
+    pub fn show_at(&mut self, at: Pt) {
+        self.view.center = (at.x.0 as f64, at.y.0 as f64);
+        self.view.scale = self.view.scale.max(8e-6);
+        self.fitted = true;
+    }
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+}
+/// A wheel zooms; two fingers on a trackpad move the sheet and a pinch zooms, as everywhere on a Mac. The middle
+/// and the right button drag it.
+pub fn navigate(view: &mut View, ui: &egui::Ui, resp: &egui::Response) {
+    use egui::{Event as Input, MouseWheelSource as Source, Vec2};
+    let id = resp.id.with("trackpad");
+    let (events, zoom, smooth) = ui.input(|i| {
+        let wheel = i.events.iter().filter_map(|e| match e {
+            Input::MouseWheel { delta, source, .. } => {
+                let pad = matches!(source, Source::Trackpad | Source::Momentum);
+                Some((*delta, pad))
+            }
+            _ => None,
+        });
+        let wheel: Vec<_> = wheel.collect();
+        (wheel, i.zoom_delta(), i.smooth_scroll_delta())
+    });
+    let mut pad = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+    if let Some((_, now)) = events.last() {
+        // egui spreads a scroll over later frames, which carry no event.
+        pad = *now;
+        ui.data_mut(|d| d.insert_temp(id, pad));
+    }
+    let mut slide = |by: Vec2| {
+        view.center.0 -= f64::from(by.x) / view.scale;
+        view.center.1 -= f64::from(by.y) / view.scale;
+    };
+    // Besides the middle button, which many mice and every trackpad lack.
+    if resp.dragged_by(PointerButton::Secondary) {
+        slide(resp.drag_delta());
+        ui.set_cursor_icon(CursorIcon::Grabbing);
+    }
+    if zoom != 1.0 || (smooth.x == 0.0 && !(pad && smooth.y != 0.0)) {
+        return view.navigate(ui, resp);
+    }
+    if !resp.hovered() {
+        return;
+    }
+    slide(if pad {
+        events.iter().fold(Vec2::ZERO, |sum, e| sum + e.0)
+    } else {
+        // Shift and the wheel move sideways.
+        Vec2::new(smooth.x, 0.0)
+    });
 }
 /// Sheets with their depth, each parent before its children; sheets the root does not reach come last.
 pub fn hierarchy(p: &Project) -> Vec<(SheetId, usize)> {
@@ -220,7 +281,7 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
     {
         s.view.center = (at.x.0 as f64, at.y.0 as f64);
     }
-    s.view.navigate(ui, &resp);
+    navigate(&mut s.view, ui, &resp);
     let c = scene(ui, s.scene.take(), p, sheet, sh);
     let tol = 6.0 / s.view.scale;
     let view = s.view;
@@ -258,6 +319,7 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
     match s.tool.as_str() {
         "wire" => {
             marks.wiring = true;
+            s.flip ^= keys && ui.input(|i| i.key_pressed(Key::Space));
             if let Some(at) = click {
                 let at = snap_connect(p, sh, at, tol);
                 let started = !s.draft.is_empty();
@@ -266,7 +328,8 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
                         out.push(Event::WireDone(std::mem::take(&mut s.draft)));
                     }
                 } else {
-                    push_l(&mut s.draft, at);
+                    push_bend(p, sh, &mut s.draft, at, s.flip);
+                    s.flip = false;
                     if started && s.draft.len() >= 2 && connects(p, sh, at) {
                         out.push(Event::WireDone(std::mem::take(&mut s.draft)));
                     }
@@ -279,10 +342,10 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
                 (true, true) => "Click to start",
                 (true, false) => "Click a pin or a wire to start",
                 (false, true) => "Click to connect",
-                (false, false) => "Click for a corner, double-click to end",
+                (false, false) => "Click for a corner, Space bends the other way, double-click ends",
             };
             if let Some(q) = end.filter(|_| !preview.is_empty()) {
-                push_l(&mut preview, q);
+                push_bend(p, sh, &mut preview, q, s.flip);
             }
         }
         "place" => {

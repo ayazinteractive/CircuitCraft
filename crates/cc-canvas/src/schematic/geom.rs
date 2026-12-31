@@ -75,6 +75,33 @@ pub(super) fn push_l(path: &mut Vec<Pt>, to: Pt) {
         path.push(to);
     }
 }
+/// `push_l` with the corner that touches fewer foreign pins, wire ends and bodies; `flip` takes the other one.
+pub(super) fn push_bend(p: &Project, sheet: &Sheet, path: &mut Vec<Pt>, to: Pt, flip: bool) {
+    let Some(&a) = path.last() else {
+        return push_l(path, to);
+    };
+    let corners = [Pt { x: to.x, y: a.y }, Pt { x: a.x, y: to.y }];
+    let cost = |c: &Pt| {
+        let ends = sheet.wires.values().flat_map(|w| w.path.iter().copied());
+        let on = |q: &Pt| q == c || strictly_inside(*q, a, *c) || strictly_inside(*q, *c, to);
+        let own = |q: &Pt| *q == a || *q == to;
+        let touched = pins(p, sheet).chain(ends).filter(|q| !own(q) && on(q));
+        let legs = [bounds([a, *c]), bounds([*c, to])];
+        let bodies = sheet.symbols.values().filter(|y| {
+            let body = symbol_box(p, y);
+            legs.iter().flatten().any(|l| overlap(*l, body))
+        });
+        (touched.count(), bodies.count())
+    };
+    let other = (cost(&corners[1]) < cost(&corners[0])) != flip;
+    let corner = corners[usize::from(other)];
+    if corner != a && corner != to {
+        path.push(corner);
+    }
+    if a != to {
+        path.push(to);
+    }
+}
 pub(super) fn drawing_points<'a>(drawings: impl IntoIterator<Item = &'a Drawing>) -> Vec<Pt> {
     let mut v = Vec::new();
     for d in drawings {
@@ -177,6 +204,18 @@ pub(super) fn moved(p: &Project, sheet: &Sheet, items: &BTreeSet<Item>, by: Pt) 
     for y in symbols.iter().filter_map(|id| sheet.symbols.get(id)) {
         let pins = p.parts.get(&y.part).map_or(&[][..], |q| &q.pins);
         tips.extend(pins.iter().map(|n| place(n.at, y.at, y.rot, y.mirror)));
+    }
+    for q in out.no_connects.iter_mut().filter(|q| tips.contains(q)) {
+        *q = *q + by;
+    }
+    let old = wires.iter().filter_map(|id| sheet.wires.get(id));
+    let old: Vec<_> = old.flat_map(|w| w.path.windows(2)).collect();
+    let on = |q: &Pt| {
+        let hit = |s: &&[Pt]| *q == s[0] || *q == s[1] || strictly_inside(*q, s[0], s[1]);
+        old.iter().any(hit)
+    };
+    for q in out.junctions.iter_mut().filter(|q| on(q)) {
+        *q = *q + by;
     }
     for (id, w) in &mut out.wires {
         let (Some(&a), Some(&b)) = (w.path.first(), w.path.last()) else {

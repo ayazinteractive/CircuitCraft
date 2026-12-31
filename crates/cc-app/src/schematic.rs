@@ -2,6 +2,7 @@
 mod menu;
 mod project;
 mod props;
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -30,10 +31,13 @@ struct Derived {
     nets: Vec<cc_net::Net>,
     findings: Vec<Finding>,
 }
+/// The project as it is and with its active variant applied.
+type Shown = (Arc<Project>, Arc<Project>);
 /// View state kept in egui memory between frames.
 #[derive(Default)]
 struct Local {
     derived: Option<Arc<Derived>>,
+    shown: Option<Shown>,
     browser: project::Browser,
     props: props::Props,
     /// The left dock shows the library, not the project.
@@ -155,6 +159,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                     vec![
                         tool("annotate", "Annotate", "annotate"),
                         tool("replace", "Find and replace", "search"),
+                        tool("table", "Parts table", "bom"),
                     ],
                 ),
                 section(
@@ -170,6 +175,15 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
     ]
 }
 
+/// Undo while something is unfinished takes back that, not the last change of the project.
+pub fn step_back(s: &mut AppState) -> bool {
+    let c = &mut s.schematic;
+    let paste = c.tool == "paste";
+    if paste {
+        set_tool(s, "select");
+    }
+    paste || s.schematic.step_back()
+}
 /// Handles a toolbar button. true = handled.
 pub fn action(s: &mut AppState, id: &str) -> bool {
     match id {
@@ -186,8 +200,10 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
             s.schematic.name = "Text".into();
         }
         "tool.select" | "tool.wire" | "tool.no_connect" | "tool.port" | "tool.part"
-        | "tool.line" | "tool.rectangle" | "tool.annotate" | "tool.replace" => {
+        | "tool.line" | "tool.rectangle" | "tool.annotate" | "tool.replace" | "tool.table" => {
             set_tool(s, id.trim_start_matches("tool."));
+            // These ask for something in the right dock.
+            s.prefs.right_dock |= ["tool.port", "tool.annotate", "tool.replace"].contains(&id);
         }
         "menu.power" | "menu.align" => s.schematic.menu = id.into(),
         "sheet.up" => {
@@ -229,6 +245,7 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
                 s.schematic.selected = cc_canvas::schematic::all_items(id, sheet);
             }
         }
+        "show.board" => show_on_board(s),
         // The list shows the findings of the current project, so it stays right after every edit.
         "erc.run" => {
             s.schematic.findings = !s.schematic.findings && s.run(id, json!({})).is_some();
@@ -251,8 +268,33 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
     }
     true
 }
+/// The footprint of the only selected symbol, if the board has it.
+fn on_board(s: &AppState) -> Option<(FootprintId, Pt)> {
+    let [id] = symbols(&s.schematic.selected)[..] else {
+        return None;
+    };
+    let board = s.session.project().board.as_ref()?;
+    let mut all = board.footprints.iter();
+    all.find(|(_, f)| f.symbol == Some(id))
+        .map(|(k, f)| (*k, f.at))
+}
+fn show_on_board(s: &mut AppState) {
+    let Some((id, at)) = on_board(s) else {
+        s.notice = Some("This part is not on the board yet. Use Update PCB.".into());
+        return;
+    };
+    s.board.selected = vec![Item::Footprint(id)];
+    s.board.view.center = (at.x.0 as f64, at.y.0 as f64);
+    s.board.fitted = true;
+    s.go = Some(crate::state::Workspace::Pcb);
+}
 /// Says which pins lost a connection; moving a part off a wire is allowed, but never silent.
 fn report_cut(s: &mut AppState, replies: &[Value]) {
+    if let Some(nets) = replies.iter().find_map(|v| v["joined"].as_array()) {
+        let nets: Vec<&str> = nets.iter().filter_map(Value::as_str).collect();
+        s.notice = Some(format!("Now connected: {}", nets.join(" and ")));
+        return;
+    }
     let all = replies.iter().filter_map(|v| v["disconnected"].as_array());
     let cut: Vec<&str> = all.flatten().filter_map(Value::as_str).collect();
     if cut.is_empty() {
@@ -518,8 +560,9 @@ const KEYS: [(&str, &str); 9] = [
     ("edit.delete", "delete"),
     ("edit.duplicate", "duplicate"),
 ];
-fn keys(ui: &egui::Ui, s: &mut AppState, l: &Local) {
-    if ui.ctx().egui_wants_keyboard_input() {
+fn keys(ui: &egui::Ui, s: &mut AppState, l: &mut Local) {
+    // An open menu has the keyboard too: Esc closes it and changes nothing else.
+    if ui.ctx().egui_wants_keyboard_input() || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
     use egui::{Key, Modifiers};
@@ -528,6 +571,8 @@ fn keys(ui: &egui::Ui, s: &mut AppState, l: &Local) {
             if act == "rotate" && s.schematic.tool == "place" {
                 let turned = s.schematic.ghost_rot.0 + 90_000;
                 s.schematic.ghost_rot = Angle(turned.rem_euclid(360_000));
+            } else if act == "delete" && s.schematic.step_back() {
+                // The last point of the wire is what the user sees at the pointer.
             } else {
                 action(s, act);
             }
@@ -562,8 +607,10 @@ fn keys(ui: &egui::Ui, s: &mut AppState, l: &Local) {
     }
     if take(Modifiers::NONE, Key::Escape) {
         let resting = s.schematic.tool == "select";
-        // One step back at a time: the unfinished line, the tool, then the selection.
-        if s.schematic.draft.is_empty() {
+        // One step back at a time: the unfinished drag or line, the tool, then the selection.
+        if s.schematic.dragging() {
+            s.schematic.step_back();
+        } else if s.schematic.draft.is_empty() {
             set_tool(s, "select");
             if resting {
                 s.schematic.findings = false;
@@ -573,7 +620,13 @@ fn keys(ui: &egui::Ui, s: &mut AppState, l: &Local) {
             s.schematic.draft.clear();
         }
     }
-    if take(Modifiers::NONE, Key::Backspace) {
+    if take(Modifiers::COMMAND, Key::F) {
+        s.prefs.left_dock = true;
+        s.schematic.findings = false;
+        l.library = false;
+        dock::focus_filter(ui.ctx());
+    }
+    if take(Modifiers::NONE, Key::Backspace) && !s.schematic.step_back() {
         action(s, "delete");
     }
     if take(Modifiers::NONE, Key::F) {
@@ -626,6 +679,10 @@ fn status(s: &AppState, l: &Local, d: &Derived) -> Vec<Status> {
         tone,
     };
     let mut out = vec![entry("erc", text, tone)];
+    let p = &d.project;
+    if let Some(v) = p.active_variant.and_then(|id| p.variants.get(&id)) {
+        out.push(entry("variant", format!("Variant {}", v.name), Tone::Plain));
+    }
     let selected = movable(&s.schematic.selected).len();
     if selected > 0 {
         out.push(entry("", format!("Selected: {selected}"), Tone::Plain));
@@ -646,6 +703,9 @@ fn status(s: &AppState, l: &Local, d: &Derived) -> Vec<Status> {
 
 /// Status bar, docks and canvas.
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
+    if s.schematic.tool == "table" {
+        return table::show(ui, s);
+    }
     let shared = local(ui.ctx());
     let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
     let l = &mut *guard;
@@ -673,6 +733,8 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     if s.schematic.tool == "part" {
         // Choosing a part happens in the dock, so there is no such tool on the canvas.
         l.library = true;
+        s.prefs.left_dock = true;
+        dock::focus_filter(ui.ctx());
         set_tool(s, "select");
     }
 
@@ -693,6 +755,8 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         Some("unit") => l.mil = !l.mil,
         Some("grid") => s.prefs.schematic_grid = !s.prefs.schematic_grid,
         Some("fit") => s.schematic.fitted = false,
+        // Variants are chosen and changed in the parts table.
+        Some("variant") => set_tool(s, "table"),
         _ => {}
     }
     if now != old
@@ -706,6 +770,8 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         if l.library {
             if let Some(parts_panel::Event::Place { part, footprint }) = parts_panel::show(ui, s) {
                 pick(s, &part, footprint);
+                // The next keys, such as R, are for the part at the pointer.
+                ui.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
             }
         } else if s.schematic.findings {
             project::findings(ui, s, &derived);
@@ -715,6 +781,8 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     });
     dock::right(ui, "schematic.right", |ui| props::show(ui, s, l, &derived));
 
+    // The docks may have changed it, and a new paper is fitted only once.
+    let p = shown(l, s.session.project());
     let canvas = ui.available_rect_before_wrap();
     if let Some(at) = ui.input(|i| {
         i.pointer
@@ -727,7 +795,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     for e in cc_canvas::schematic::show(ui, &p, sheet, &mut s.schematic) {
         handle(s, sheet, e);
     }
-    project::welcome(ui, s, l, canvas);
+    project::welcome(ui, s, canvas);
     let nav = [
         ("fit", "fit", "Fit (F)"),
         ("in", "zoom_in", "Zoom in"),
@@ -745,6 +813,18 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         // This frame still shows the project before the change.
         ui.ctx().request_repaint();
     }
+}
+/// What the canvas draws. Applying a variant copies the project, so it is kept until the project changes.
+fn shown(l: &mut Local, p: &Arc<Project>) -> Arc<Project> {
+    if let Some((_, shown)) = l.shown.as_ref().filter(|x| Arc::ptr_eq(&x.0, p)) {
+        return shown.clone();
+    }
+    let new = match p.resolved() {
+        std::borrow::Cow::Borrowed(_) => p.clone(),
+        std::borrow::Cow::Owned(x) => Arc::new(x),
+    };
+    l.shown = Some((p.clone(), new.clone()));
+    new
 }
 /// The items, plus the wires of every net among them.
 fn with_wires(d: &Derived, mut items: Vec<Item>) -> Vec<Item> {

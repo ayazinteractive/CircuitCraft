@@ -125,6 +125,8 @@ pub fn add_pin(part: &mut Part) -> Sel {
     let number = free_number(part.pins.iter().map(|x| x.number.as_str()));
     let used: Vec<Pt> = part.pins.iter().map(|x| x.at).collect();
     part.pins.push(Pin {
+        unit: 0,
+        hidden: false,
         name: number.clone(),
         number,
         at: free_place(&used, Pt::new(-4 * GRID, 0), Pt::new(0, GRID)),
@@ -132,6 +134,39 @@ pub fn add_pin(part: &mut Part) -> Sel {
         kind: PinKind::Passive,
     });
     Sel::Pin(part.pins.len() - 1)
+}
+/// A box with a pin for every pad, numbered down the left side and up the right one: the symbol to start from.
+pub fn box_symbol(part: &mut Part) {
+    let mut numbers: Vec<String> = Vec::new();
+    for pad in part.footprint.iter().flat_map(|f| &f.pads) {
+        if !pad.number.is_empty() && !numbers.contains(&pad.number) {
+            numbers.push(pad.number.clone());
+        }
+    }
+    let (n, left) = (numbers.len() as i64, numbers.len().div_ceil(2) as i64);
+    if n == 0 {
+        return;
+    }
+    for (i, number) in (0..n).zip(numbers) {
+        let right = i >= left;
+        let row = if right { n - 1 - i } else { i };
+        let (y, side) = ((2 * row + 1 - left) * GRID, if right { 1 } else { -1 });
+        let at = Pt::new(6 * GRID * side, y);
+        let lead = forms(Form::Line, Pt::new(4 * GRID * side, y), at, false);
+        add_drawings(part, lead, None);
+        part.pins.push(Pin {
+            unit: 0,
+            hidden: false,
+            name: number.clone(),
+            number,
+            at,
+            dir: Angle(if right { 0 } else { 180_000 }),
+            kind: PinKind::Passive,
+        });
+    }
+    let corner = Pt::new(4 * GRID, left * GRID);
+    let body = forms(Form::Rect, Pt::default() - corner, corner, false);
+    add_drawings(part, body, None);
 }
 /// The new pad takes the number of a pin that has no pad yet.
 pub fn add_pad(part: &mut Part) -> Sel {
@@ -150,6 +185,7 @@ pub fn add_pad(part: &mut Part) -> Sel {
     );
     let used: Vec<Pt> = f.pads.iter().map(|x| x.at).collect();
     f.pads.push(Pad {
+        margin: Default::default(),
         number,
         at: free_place(&used, Pt::default(), Pt::new(2_000_000, 0)),
         rot: Angle(0),
@@ -264,6 +300,8 @@ impl Array {
         }
         for (_, number, at, right) in items {
             part.pins.push(Pin {
+                unit: 0,
+                hidden: false,
                 name: number.clone(),
                 number,
                 at: snap(at, GRID),
@@ -722,6 +760,17 @@ mod tests {
     fn codes(part: &Part, others: &[&str]) -> Vec<(Severity, String)> {
         let v = check(part, others);
         v.into_iter().map(|f| (f.severity, f.code)).collect()
+    }
+    #[test]
+    fn a_footprint_gives_a_symbol_to_start_from() {
+        let mut p = part("OPAMP");
+        (p.pins, p.drawings) = Default::default();
+        box_symbol(&mut p);
+        let at = |n: usize| (p.pins[n].number.as_str(), p.pins[n].at);
+        assert_eq!(at(0), ("1", Pt::new(-6 * GRID, -3 * GRID)));
+        assert_eq!(at(7), ("8", Pt::new(6 * GRID, -3 * GRID)));
+        assert_eq!((p.pins.len(), p.drawings.len()), (8, 9));
+        assert!(check(&p, &[]).is_empty(), "{:?}", check(&p, &[]));
     }
     #[test]
     fn builtin_parts_have_no_errors() {

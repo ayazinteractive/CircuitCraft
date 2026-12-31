@@ -50,6 +50,8 @@ struct App {
     window: Option<Window>,
     store: Store,
     toast: Option<Toast>,
+    /// Cmd+S was pressed in a text field: save when the field has committed its text.
+    save_later: bool,
     screenshot: Option<PathBuf>,
     frames: u32,
 }
@@ -158,6 +160,10 @@ fn required(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// The field being edited commits its text when it loses focus.
+fn leave_field(ctx: &egui::Context) {
+    ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+}
 /// Can the shell start this action without asking for anything else?
 fn runs(id: &str) -> bool {
     HANDLED.contains(&id)
@@ -178,6 +184,7 @@ impl App {
             window: None,
             store,
             toast: None,
+            save_later: false,
             screenshot: None,
             frames: 0,
         }
@@ -192,6 +199,13 @@ impl App {
     /// Unsaved changes keep the window open and ask; for a part draft a second request closes.
     fn guard_close(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if ctx.text_edit_focused() {
+            // The typed text counts as a change, so ask again when it is committed.
+            leave_field(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         let part = !library::unsaved(&self.s).is_empty();
@@ -244,6 +258,9 @@ impl App {
                 library::action(&mut self.s, id);
                 return;
             }
+        }
+        if id == "edit.undo" && self.workspace == 0 && schematic::step_back(&mut self.s) {
+            return;
         }
         match id {
             "project.save" => self.s.save(),
@@ -312,9 +329,10 @@ impl App {
                 && self.s.prefs.take(ctx, id)
         });
         if let Some(id) = hit {
-            if id == "project.save" {
-                // The field being edited commits its text when it loses focus.
-                ctx.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+            if id == "project.save" && typing {
+                leave_field(ctx);
+                self.save_later = true;
+                return;
             }
             self.command(id);
         } else if !typing && !start && self.search_key(ctx) {
@@ -646,6 +664,10 @@ impl App {
         let p = &self.s.prefs;
         dock::set_open(&ctx, [p.left_dock, p.right_dock]);
         self.bars_and_workspace(ui);
+        if std::mem::take(&mut self.save_later) {
+            self.command("project.save");
+            ctx.request_repaint();
+        }
         if let Some(to) = self.s.go.take() {
             if self.workspace != to as usize {
                 (self.workspace, self.tab) = (to as usize, 0);
@@ -709,6 +731,10 @@ impl App {
 }
 
 #[cfg(test)]
+mod drive;
+#[cfg(test)]
 mod render;
+#[cfg(test)]
+mod sessions;
 #[cfg(test)]
 mod tests;

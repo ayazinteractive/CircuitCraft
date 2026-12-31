@@ -157,7 +157,7 @@ fn part_rows(ui: &mut Ui, p: &mut Part) {
 /// The footprint field; `true`: open the wizard.
 fn footprint_rows(ui: &mut Ui, l: &mut Library, p: &mut Part, notice: &mut Option<String>) -> bool {
     let now = p.footprint.as_ref().map_or("", |f| &f.name).to_string();
-    if let Some(id) = chooser(ui, &mut l.chooser, "part", &now, &l.fits) {
+    if let Some(id) = chooser(ui, &mut l.chooser, ("part", &p.prefix), &now, &l.fits) {
         l.footprint_file.ask(ui.ctx(), move || {
             let index = cc_library::shared().ok_or("The installed libraries are not ready yet.")?;
             index.footprint(&id)
@@ -689,6 +689,10 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
     if let (Some(true), Ok(f)) = (done, &built) {
         let mut part = s.library.part();
         part.footprint = Some(f.clone());
+        if part.pins.is_empty() && part.drawings.is_empty() {
+            super::draft::box_symbol(&mut part);
+            s.library.symbol.fitted = false;
+        }
         s.library.edit(p, part);
         s.library.sel = None;
     }

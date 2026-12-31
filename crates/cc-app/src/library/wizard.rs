@@ -312,6 +312,7 @@ impl Wizard {
         let mut smd = |x: f64, y: f64, w: f64, h: f64| {
             let (w, h) = (round(w), round(h));
             pads.push(Pad {
+                margin: Default::default(),
                 number: (pads.len() + 1).to_string(),
                 at: Pt::mm(round4(x), round4(y)),
                 rot: Angle(0),
@@ -382,6 +383,7 @@ impl Wizard {
                 for i in 0..self.pins {
                     let (x, y) = at(i);
                     pads.push(Pad {
+                        margin: Default::default(),
                         number: (i + 1).to_string(),
                         at: Pt::mm(round4(x), round4(y)),
                         rot: Angle(0),
@@ -427,6 +429,7 @@ impl Wizard {
             return;
         }
         let mut pad = Pad {
+            margin: Default::default(),
             number: (pads.len() + 1).to_string(),
             at: Pt::default(),
             rot: Angle(0),

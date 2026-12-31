@@ -213,8 +213,8 @@ fn draft_field(
         info.current_text_value = Some(draft.clone());
         info
     });
-    if r.gained_focus() && !now.is_empty() && look.mono {
-        // A number is replaced more often than edited.
+    if r.gained_focus() && !now.is_empty() {
+        // A value is replaced more often than edited; a second click puts the cursor into it.
         select_all(ui, id, &draft);
     }
     if r.has_focus() {
@@ -225,7 +225,7 @@ fn draft_field(
     let (escape, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
     (r.lost_focus() && !escape).then_some((draft, enter))
 }
-fn select_all(ui: &Ui, id: egui::Id, text: &str) {
+pub(crate) fn select_all(ui: &Ui, id: egui::Id, text: &str) {
     let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
     let all = egui::text::CCursorRange::two(
         egui::text::CCursor::new(0),
@@ -294,6 +294,23 @@ pub fn number_row(ui: &mut Ui, label: &str, value: &mut Option<f64>, unit: &str)
             None => false,
         }
     })
+}
+/// A field without a label that changes on every keystroke. With `take` it gets the keyboard and its text is
+/// selected, so typing replaces it.
+pub fn live_field(ui: &mut Ui, hint: &str, text: &mut String, take: bool) -> Response {
+    let id = ui.make_persistent_id(("live_field", hint));
+    let look = Look {
+        hint,
+        unit: "",
+        bad: false,
+        mono: false,
+    };
+    let r = field(ui, id, &look, text, 8);
+    if take {
+        r.request_focus();
+        select_all(ui, id, text);
+    }
+    r
 }
 /// A field with a lens and a button that clears it. It changes on every keystroke.
 pub fn search_field(ui: &mut Ui, hint: &str, text: &mut String) -> Response {
@@ -524,7 +541,7 @@ mod test {
             frame(&ctx, vec![], &mut show);
             frame(&ctx, key(end), &mut show);
             frame(&ctx, vec![], &mut show);
-            let want: &[&str] = if committed { &["10kx"] } else { &[] };
+            let want: &[&str] = if committed { &["x"] } else { &[] };
             assert_eq!(commits, want);
         }
     }

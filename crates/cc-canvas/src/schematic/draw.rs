@@ -240,7 +240,9 @@ impl Pen<'_> {
     /// The outline of one item: selected or under the pointer.
     fn outline(&self, sheet: &Sheet, area: Option<Area>, item: &Item, stroke: Stroke) {
         let frame = |a: Area| {
-            let r = self.box_of(a).expand(5.0);
+            // Not over the designator and the value beside the symbol.
+            let room = (GAP as f64 * 0.6 * self.view.scale).clamp(1.5, 5.0);
+            let r = self.box_of(a).expand(room as f32);
             self.painter.rect_stroke(r, 3.0, stroke, StrokeKind::Middle);
         };
         match item {
@@ -323,7 +325,10 @@ impl Pen<'_> {
             if let Some(stroke) = marked(&item) {
                 self.outline(sheet, None, &item, stroke);
             }
-            self.path(&w.path, wire);
+            let bus = |n: &str| cc_net::bus_members(n).is_some();
+            let bus = w.net_name.as_deref().is_some_and(bus);
+            let wide = Stroke::new(2.5 * wire.width, wire.color);
+            self.path(&w.path, if bus { wide } else { wire });
         }
         let room = Pt::new(2 * GRID, 2 * GRID);
         for ((k, y), (_, (a, b))) in sheet.symbols.iter().zip(&c.boxes) {

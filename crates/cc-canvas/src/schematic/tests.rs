@@ -10,6 +10,8 @@ fn measure(t: &str, _: bool) -> egui::Vec2 {
 fn sample() -> (Project, SheetId, SymbolId, WireId) {
     let (sid, yid, wid, pid) = (SheetId(1), SymbolId(2), WireId(3), PartId(4));
     let pin = |n: &str, x| Pin {
+        unit: 0,
+        hidden: false,
         number: n.into(),
         name: n.into(),
         at: Pt::new(x, 0),
@@ -21,6 +23,7 @@ fn sample() -> (Project, SheetId, SymbolId, WireId) {
         ..Default::default()
     };
     let sym = Symbol {
+        unit: 0,
         part: pid,
         designator: "R1".into(),
         at: Pt::new(0, 0),
@@ -66,8 +69,8 @@ fn snaps_and_connects() {
 #[test]
 fn l_path_and_dots() {
     let mut path = vec![Pt::new(0, 0)];
-    push_l(&mut path, Pt::new(G, G));
-    push_l(&mut path, Pt::new(G, G));
+    geom::push_l(&mut path, Pt::new(G, G));
+    geom::push_l(&mut path, Pt::new(G, G));
     assert_eq!(path, [Pt::new(0, 0), Pt::new(G, 0), Pt::new(G, G)]);
     let (mut p, s, ..) = sample();
     assert!(joints(&p, &p.sheets[&s]).0.is_empty());

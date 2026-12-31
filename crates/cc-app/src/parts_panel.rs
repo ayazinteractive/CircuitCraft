@@ -215,7 +215,6 @@ pub(crate) fn list(ui: &mut Ui, panel: &mut PartsPanel, s: &AppState, scope: Sco
     let state = libraries(s);
     let mut open = panel.keys(ui);
     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-    ui.add_space(8.0);
     let r = ui.scope(|ui| dock::filter(ui, "Search parts", &mut panel.query));
     let field = r.response.rect;
     padded(ui, |ui| {
@@ -492,7 +491,8 @@ fn preview(ui: &mut Ui, panel: &mut PartsPanel) -> bool {
             .or_else(|| Some(loaded?.footprint.clone()))
             .unwrap_or_default();
         let fits = loaded.map_or(&[][..], |x| &x.fits);
-        if let Some(f) = chooser(ui, &mut panel.chooser, &row.id, &now, fits) {
+        let prefix = loaded.map_or("", |x| &x.part.prefix);
+        if let Some(f) = chooser(ui, &mut panel.chooser, (&row.id, prefix), &now, fits) {
             panel.footprint = Some(f);
         }
         let datasheet = loaded.map_or(String::new(), |x| x.datasheet.clone());
@@ -526,6 +526,7 @@ pub(crate) fn scene(part: &Part) -> Project {
     let mut fields = part.fields.clone();
     fields.retain(|k, _| k.eq_ignore_ascii_case("value"));
     let symbol = Symbol {
+        unit: 0,
         part: PartId(0),
         designator: format!("{}?", part.prefix),
         at: Pt::default(),

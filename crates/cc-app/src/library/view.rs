@@ -63,14 +63,18 @@ fn browse(l: &mut Library, p: &Project, id: &str) {
     }
 }
 fn keys(ui: &egui::Ui, s: &mut AppState) {
-    if ui.ctx().text_edit_focused() {
+    if ui.ctx().text_edit_focused() || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
     let hit = |k| ui.input(|i| i.key_pressed(k) && !i.modifiers.any());
     if hit(Key::Escape) {
-        s.library.corner = None;
-        s.library.tool = Tool::Select;
-        s.library.sel = None;
+        // One step back at a time, as in the schematic.
+        let l = &mut s.library;
+        if l.corner.take().is_none() && l.tool == Tool::Select {
+            l.sel = None;
+        } else if l.corner.is_none() {
+            l.tool = Tool::Select;
+        }
     }
     if hit(Key::Delete) || hit(Key::Backspace) {
         apply(s, "part.delete");
@@ -100,22 +104,9 @@ fn problem_rows(ui: &mut egui::Ui, problems: &[Finding]) {
 }
 fn left(ui: &mut egui::Ui, s: &mut AppState, p: &Project, problems: &[Finding]) {
     let mut tab = usize::from(s.library.installed);
-    egui::Frame::NONE
-        .inner_margin(egui::Margin::symmetric(Tokens::PAD as i8, 8))
-        .show(ui, |ui| {
-            // The label column of a form row is not wanted here.
-            let width = ui.available_width();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (i, name) in ["Project", "Installed"].into_iter().enumerate() {
-                    let size = egui::vec2((width - 4.0) / 2.0, Tokens::CONTROL);
-                    let b = egui::Button::selectable(tab == i, name).min_size(size);
-                    if ui.add(b).clicked() {
-                        tab = i;
-                    }
-                }
-            });
-        });
+    if dock::tabs(ui, &["Project", "Installed"], &mut tab) && tab == 1 {
+        dock::focus_filter(ui.ctx());
+    }
     s.library.installed = tab == 1;
     let rest = ui.available_rect_before_wrap();
     let checks = if s.library.findings {
@@ -237,9 +228,9 @@ fn middle(ui: &mut egui::Ui, s: &mut AppState, p: &Project) {
         }
     }
     let zoom = [
-        ("zoom_out", "zoom_out", "Zoom out"),
-        ("zoom_in", "zoom_in", "Zoom in"),
         ("fit", "fit", "Fit (F)"),
+        ("zoom_in", "zoom_in", "Zoom in"),
+        ("zoom_out", "zoom_out", "Zoom out"),
     ];
     let l = &mut s.library;
     let factor = match cc_ui::shell::nav_bar(ui, rect, &zoom).as_deref() {
