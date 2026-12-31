@@ -360,7 +360,7 @@ pub fn about(
                 ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                 ui.label(dim(
                     ui,
-                    "Free software under the MIT or the Apache 2.0 licence.",
+                    "Free software under the MIT or the Apache 2.0 license.",
                 ));
             });
         });
@@ -377,7 +377,7 @@ pub fn about(
         let source = "github.com/ayazinteractive/CircuitCraft";
         forms::info_row(ui, "Source", source);
         forms::heading(ui, t("Built with these open source crates"));
-        forms::search_field(ui, t("Filter crates and licences"), filter);
+        forms::search_field(ui, t("Filter crates and licenses"), filter);
         let words = filter.to_lowercase();
         list(ui, 220.0, |ui| {
             let found = LICENCES
@@ -395,7 +395,7 @@ pub fn about(
         });
         ui.label(dim(
             ui,
-            "The texts of the licences are in THIRD-PARTY.txt, which comes with the program.",
+            "The texts of the licenses are in THIRD-PARTY.txt, which comes with the program.",
         ));
     })
 }

@@ -99,9 +99,10 @@ The file and terminal tools of the agent itself do not pass CircuitCraft's permi
 6. Altium's own files (`.SchDoc`, `.PcbDoc`, `.SchLib`, `.PcbLib`) are not read; go through KiCad's importer.
 7. No harnesses, rigid-flex, embedded parts, live stock and prices, or signal integrity.
 8. Channels differ only through a variant, and a channel cannot be turned into a sheet of its own.
-9. A via is always covered with solder mask; tenting cannot be chosen for one via.
-10. LAPLACE and FREQ sources fail in ngspice itself; model cards with XSPICE parts are refused on purpose. No sweep over two
+9. Unsaved drafts in the part editor are not in the recovery copies.
+10. A via is always covered with solder mask; tenting cannot be chosen for one via.
+11. LAPLACE and FREQ sources fail in ngspice itself; model cards with XSPICE parts are refused on purpose. No sweep over two
     parameters.
-11. The autorouter lays a differential pair on one layer only, and before all other nets.
-12. KiCad judges a whole track where we judge the part inside a stricter area, so it can report a few places more.
-13. Colliding bodies in the 3D view are found by geometry only; overhang is measured from the box around the board.
+12. The autorouter lays a differential pair on one layer only, and before all other nets.
+13. KiCad judges a whole track where we judge the part inside a stricter area, so it can report a few places more.
+14. Colliding bodies in the 3D view are found by geometry only; overhang is measured from the box around the board.

@@ -795,7 +795,9 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
                     info_row(ui, "Toe, heel, side", &format!("{toe}, {heel}, {side} mm"));
                 }
                 info_row(ui, "Courtyard", &format!("{} mm around", w.excess()));
-                ui.weak("Pad sizes follow IPC-7351B. Compare them with the datasheet.");
+                ui.weak(
+                    "Pad sizes are calculated as in IPC-7351. Compare them with the datasheet.",
+                );
             }
             Err(e) => dock::note(ui, Tone::Error, e),
         }

@@ -59,10 +59,10 @@ pub struct PartsPanel {
     asked: Option<find::Request>,
     search: Latest<Vec<Row>>,
     pub(crate) selected: Option<Row>,
-    /// Favourite and recent parts, as last read or changed.
+    /// Favorite and recent parts, as last read or changed.
     marks: Option<Marks>,
-    /// Only favourites are listed.
-    favourites: bool,
+    /// Only favorites are listed.
+    favorites: bool,
     /// The fields for package and pins are open.
     narrow: bool,
     /// Index into `PACKAGES`.
@@ -97,7 +97,7 @@ impl PartsPanel {
         }
         let mut marks = self.marks().clone();
         change(&mut marks);
-        // Losing a favourite is no reason to stop somebody at work.
+        // Losing a favorite is no reason to stop somebody at work.
         let _ = file.map(|f| marks.save(&f));
         self.marks = Some(marks);
         self.asked = None;
@@ -128,7 +128,7 @@ impl PartsPanel {
         self.selected = row;
     }
     fn update(&mut self, ctx: &egui::Context, s: &AppState, scope: Scope) {
-        let only = self.favourites.then(|| self.marks().favourites.clone());
+        let only = self.favorites.then(|| self.marks().favorites.clone());
         let request = find::Request {
             query: self.whole_query(),
             family: self.family,
@@ -269,14 +269,8 @@ pub(crate) fn list(ui: &mut Ui, panel: &mut PartsPanel, s: &AppState, scope: Sco
                     panel.family = (panel.family != Some(f)).then_some(f);
                 }
             }
-            if chip(
-                ui,
-                &tk,
-                "Favourites",
-                "Only favourite parts",
-                panel.favourites,
-            ) {
-                panel.favourites = !panel.favourites;
+            if chip(ui, &tk, "Favorites", "Only favorite parts", panel.favorites) {
+                panel.favorites = !panel.favorites;
             }
             let open = panel.narrow || panel.narrowed();
             if chip(
@@ -313,15 +307,15 @@ pub(crate) fn list(ui: &mut Ui, panel: &mut PartsPanel, s: &AppState, scope: Sco
         } else {
             format!("No part matches \"{}\".", panel.query.trim())
         };
-        let hint = if panel.favourites && panel.marks().favourites.is_empty() {
-            "There are no favourites yet. Select a part and choose Favourite below it.".into()
+        let hint = if panel.favorites && panel.marks().favorites.is_empty() {
+            "There are no favorites yet. Select a part and choose Favorite below it.".into()
         } else {
             hint
         };
         if dock::empty(ui, &hint, Some("Clear the search")) {
             panel.query.clear();
             panel.pins.clear();
-            (panel.family, panel.package, panel.favourites) = (None, 0, false);
+            (panel.family, panel.package, panel.favorites) = (None, 0, false);
         }
     } else {
         let height = (ui.available_height() - note).max(ROW);
@@ -582,9 +576,9 @@ fn preview(ui: &mut Ui, panel: &mut PartsPanel) -> bool {
         let datasheet = loaded.map_or(String::new(), |x| x.datasheet.clone());
         ui.horizontal(|ui| {
             place = forms::push_button(ui, "Place", true);
-            let on = panel.marks().favourites.contains(&row.id);
-            let hint = "Keep this part among the favourites";
-            if chip(ui, &tk, "Favourite", hint, on) {
+            let on = panel.marks().favorites.contains(&row.id);
+            let hint = "Keep this part among the favorites";
+            if chip(ui, &tk, "Favorite", hint, on) {
                 panel.mark(|m| m.toggle(&row.id));
             }
             if web(&datasheet) {
@@ -733,7 +727,7 @@ impl Body {
         }
     }
 }
-/// None in tests: they must not touch the user's favourites.
+/// None in tests: they must not touch the user's favorites.
 fn marks_file() -> Option<std::path::PathBuf> {
     cc_library::marks_file().filter(|_| !cfg!(test))
 }

@@ -874,7 +874,11 @@ fn permission(ui: &mut egui::Ui, chat: &mut Chat) {
         } else {
             String::new()
         };
-        ui.label(format!("{} asks for your permission{more}", chat.name()));
+        let mut text = format!("{} asks for your permission{more}", chat.name());
+        if let Some(first) = text.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        ui.label(text);
         if p.changed {
             let text = "This request changed while it was shown. Read it again.";
             cc_ui::dock::note(ui, cc_ui::shell::Tone::Warning, text);

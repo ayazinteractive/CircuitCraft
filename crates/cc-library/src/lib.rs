@@ -586,7 +586,7 @@ fn build(folders: &Folders, cancel: &Cancel) -> Result<Index, String> {
     let cache = cache_file().ok_or("No folder for cached data; set HOME and restart")?;
     Index::open(folders, &cache, cancel)
 }
-/// The file with the user's favourite and recent parts. `None` if there is no home folder.
+/// The file with the user's favorite and recent parts. `None` if there is no home folder.
 pub fn marks_file() -> Option<PathBuf> {
     let env = |name| std::env::var_os(name).map(PathBuf::from);
     let home = std::env::home_dir;

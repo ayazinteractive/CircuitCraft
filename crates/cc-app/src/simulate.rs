@@ -274,7 +274,7 @@ impl Sim {
     }
 }
 
-const NO_AC: &str = "Every AC result is zero, because no source has an AC value. Set the value of one source to DC 0 AC 1.";
+const NO_AC: &str = "Every AC result is zero, because no source has an AC value. Give one source an AC amplitude, usually 1, under Source value.";
 fn floats(v: &Value) -> Vec<f64> {
     let item = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
     v.as_array()

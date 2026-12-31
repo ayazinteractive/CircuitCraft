@@ -98,7 +98,8 @@ pub(crate) fn usual(id: &str, start: &str, pins: u32) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Marks {
-    pub favourites: Vec<String>,
+    #[serde(alias = "favourites")]
+    pub favorites: Vec<String>,
     /// Newest first.
     pub recent: Vec<String>,
 }
@@ -118,10 +119,10 @@ impl Marks {
         self.recent.truncate(RECENT);
     }
     pub fn toggle(&mut self, id: &str) {
-        let before = self.favourites.len();
-        self.favourites.retain(|x| x != id);
-        if self.favourites.len() == before {
-            self.favourites.push(id.into());
+        let before = self.favorites.len();
+        self.favorites.retain(|x| x != id);
+        if self.favorites.len() == before {
+            self.favorites.push(id.into());
         }
     }
 }
@@ -175,7 +176,7 @@ mod tests {
         m.save(&file).unwrap();
         let m = Marks::load(&file);
         assert_eq!(
-            (m.recent.len(), &m.recent[..3], m.favourites),
+            (m.recent.len(), &m.recent[..3], m.favorites),
             (
                 24,
                 &["28", "29", "27"].map(String::from)[..],
