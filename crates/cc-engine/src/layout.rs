@@ -21,7 +21,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: None,
         effect: Effect::Edit,
         input: concat!(
-            r#"{"type":"object","description":"Moves board items as one group and then turns its parts around the middle of the group. Tracks and vias on the pads follow, at 45 and 90 degrees; tracks: false leaves them where they are. The reply names pads that lost a track (left_behind), clearance faults of the moved copper (clashes) and parts whose courtyards overlap (overlaps)","properties":{"items":"#,
+            r#"{"type":"object","description":"Moves board items as one group and then turns its parts around the middle of the group. Tracks and vias on the pads follow, at 45 and 90 degrees; tracks: false leaves them where they are. The reply names pads that lost a track (left_behind), nets that lost a connection (opened), clearance faults of the moved copper (clashes) and parts whose courtyards overlap (overlaps)","properties":{"items":"#,
             schema!(items),
             r#","by":"#,
             schema!(pt),
@@ -84,6 +84,10 @@ pub fn follow(id: &str, old: &Arc<Project>, next: &mut Arc<Project>, out: &mut V
             if !left.is_empty() {
                 out["left_behind"] = json!(left);
             }
+            let open = opened(old, next);
+            if !open.is_empty() {
+                out["opened"] = json!(open);
+            }
         }
         "board.update_from_schematic" => {
             let was = old.board.as_ref();
@@ -119,6 +123,52 @@ pub fn default_limits() -> Limits {
 }
 fn board_groups(p: &Project) -> Vec<Vec<FootprintId>> {
     groups::groups(p).into_iter().map(|g| g.parts).collect()
+}
+/// Nets that have more open connections than before. The net under everything above: it should never find one.
+fn opened(old: &Project, new: &Project) -> Vec<NetName> {
+    let (Some(a), Some(b)) = (&old.board, &new.board) else {
+        return Vec::new();
+    };
+    let mut nets: BTreeSet<&NetName> = BTreeSet::new();
+    for (x, y) in [(a, b), (b, a)] {
+        let tracks = x.tracks.iter().filter(|(i, t)| y.tracks.get(i) != Some(t));
+        nets.extend(tracks.filter_map(|(_, t)| t.net.as_ref()));
+        let vias = x.vias.iter().filter(|(i, v)| y.vias.get(i) != Some(v));
+        nets.extend(vias.filter_map(|(_, v)| v.net.as_ref()));
+    }
+    let moved = |id: &FootprintId, f: &Placed| {
+        let g = b.footprints.get(id);
+        g.is_some_and(|g| (f.at, f.rot, f.back) != (g.at, g.rot, g.back))
+    };
+    let parts = a.footprints.iter().filter(|(i, f)| moved(i, f));
+    nets.extend(parts.flat_map(|(_, f)| f.nets.values()));
+    // Copper areas are poured again after a move, so they count neither before nor after.
+    let open = |b: &Board| {
+        let own = |n: &Option<NetName>| n.as_ref().is_some_and(|n| nets.contains(n));
+        let some = Board {
+            tracks: (b.tracks.iter().filter(|t| own(&t.1.net)))
+                .map(|(i, t)| (*i, t.clone()))
+                .collect(),
+            vias: (b.vias.iter().filter(|v| own(&v.1.net)))
+                .map(|(i, v)| (*i, v.clone()))
+                .collect(),
+            footprints: (b.footprints.iter())
+                .filter(|(_, f)| f.nets.values().any(|n| nets.contains(n)))
+                .map(|(i, f)| (*i, f.clone()))
+                .collect(),
+            ..Default::default()
+        };
+        let mut count: std::collections::BTreeMap<NetName, usize> = Default::default();
+        for (n, ..) in cc_net::ratsnest(&some) {
+            *count.entry(n).or_default() += 1;
+        }
+        count
+    };
+    let was = open(a);
+    let now = open(b).into_iter();
+    now.filter(|(n, k)| nets.contains(n) && *k > was.get(n).copied().unwrap_or(0))
+        .map(|x| x.0)
+        .collect()
 }
 /// Tracks follow the parts that differ between the two projects. Returns the pads that lost one.
 fn bring(old: &Project, next: &mut Arc<Project>) -> Res<BTreeSet<String>> {
@@ -228,7 +278,13 @@ fn shift_parts(next: &mut Arc<Project>, q: ShiftP) -> Res<Value> {
     clashes.retain(|f| !far(f) || f.at.is_some_and(|q| near_board(b, q)));
     clashes.dedup();
     clashes.truncate(50);
-    Ok(json!({"left_behind": left, "clashes": clashes, "overlaps": overlaps(b, &on.footprints)}))
+    let mut out =
+        json!({"left_behind": left, "clashes": clashes, "overlaps": overlaps(b, &on.footprints)});
+    let open = opened(&old, next);
+    if !open.is_empty() {
+        out["opened"] = json!(open);
+    }
+    Ok(out)
 }
 fn near_board(b: &Board, q: Pt) -> bool {
     edges(b)

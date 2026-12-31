@@ -41,6 +41,9 @@ pub fn tell(s: &mut AppState, v: &Value) {
                 names[..n.min(4)].join(", ")
             ),
         });
+    } else if let Some(open) = v["opened"].as_array() {
+        let nets: Vec<_> = open.iter().filter_map(Value::as_str).collect();
+        s.notice = Some(format!("A connection was cut: {}", nets.join(", ")));
     }
 }
 /// Moves and turns the items as one group. true: done.

@@ -2,6 +2,7 @@
 use super::{Window, action, copper_layers, ground, length_row, local, mm, parts, rules, stale};
 use crate::state::AppState;
 use cc_canvas::board::{self, Event, Piece, Slide};
+use cc_canvas::net_label;
 use cc_look::Tokens;
 use cc_model::*;
 use cc_ui::{dock, forms, shell::Tone};
@@ -25,7 +26,7 @@ const TOOLS: [(&str, &str, &str); 18] = [
     (
         "pair",
         "Differential pair",
-        "Click a pad of each net, then draw the centre line. A double click ends it.\nSpace: other bend   Backspace: back",
+        "Click a pad of each net, then draw the center line. A double click ends it.\nSpace: other bend   Backspace: back",
     ),
     (
         "tune",
@@ -76,7 +77,7 @@ const TOOLS: [(&str, &str, &str); 18] = [
     (
         "circle",
         "Circle",
-        "Click the centre, then a point on the circle.",
+        "Click the center, then a point on the circle.",
     ),
     ("text", "Text", "Click where the middle of the text goes."),
     ("hole", "Mounting hole", "Click where the hole goes."),
@@ -303,6 +304,17 @@ fn piece_command(s: &AppState, q: &Piece, push: bool) -> (String, Value) {
     p["width"] = json!(q.width);
     (if push { id } else { "route.track".into() }, p)
 }
+/// Runs the commands, and takes them back if a net lost a connection by them; that net is the error.
+fn batch_uncut(s: &mut AppState, cmds: &[(String, Value)]) -> Option<Result<Vec<Value>, NetName>> {
+    let before = s.session.clone();
+    let v = s.batch(cmds)?;
+    let boards = (before.project().board.as_ref()).zip(s.session.project().board.as_ref());
+    let Some(net) = boards.and_then(|(old, new)| Slide::cut(old, new)) else {
+        return Some(Ok(v));
+    };
+    s.session = before;
+    Some(Err(net))
+}
 /// Draws the track. The connection it takes the place of goes away in the same step.
 fn finish_track(s: &mut AppState, layer: LayerId, net: Option<NetName>, path: Vec<Pt>) {
     let p = s.session.project().clone();
@@ -319,10 +331,25 @@ fn finish_track(s: &mut AppState, layer: LayerId, net: Option<NetName>, path: Ve
         cmds.extend(rest.iter().map(|q| piece_command(s, q, false)));
     }
     cmds.push(track_command(s, layer, &net, &path));
-    if s.batch(&cmds).is_none() {
+    let mut kept = false;
+    let done = if old.is_some() {
+        let r = batch_uncut(s, &cmds);
+        kept = matches!(r, Some(Err(_)));
+        r.is_some()
+    } else {
+        s.batch(&cmds).is_some()
+    };
+    let done = if kept {
+        s.batch(&cmds[cmds.len() - 1..]).is_some()
+    } else {
+        done
+    };
+    if !done {
         // The corners stay, so the last one can be placed somewhere else.
         s.board.draft = path[..path.len() - 1].to_vec();
         local(|l| l.tools.leg = leg);
+    } else if kept {
+        s.notice = Some("The old track stays: other copper is connected through it".into());
     } else if old.is_some() {
         s.notice = Some("The new track replaced the old one".into());
     }
@@ -339,7 +366,17 @@ fn slide(s: &mut AppState, q: Slide) {
         cmds.push(("edit.move".into(), p));
     }
     cmds.extend(q.pieces.iter().map(|x| piece_command(s, x, true)));
-    let Some(v) = s.batch(&cmds) else { return };
+    let v = match batch_uncut(s, &cmds) {
+        Some(Ok(v)) => v,
+        Some(Err(net)) => {
+            let net = net_label(&net);
+            s.notice = Some(format!(
+                "Not moved: it would cut a connection of net {net}. Drag less far, or move the copper around it first."
+            ));
+            return;
+        }
+        None => return,
+    };
     let new: Vec<_> = v.iter().flat_map(made).collect();
     let b = s.session.project().board.as_ref();
     if let Some((b, (x, y))) = b.zip(q.main) {
@@ -519,7 +556,7 @@ pub fn net_row(ui: &mut Ui, label: &str, value: &mut Option<NetName>) -> bool {
     if let Some(n) = value.as_ref().filter(|n| !nets.contains(n)) {
         nets.push(n.clone());
     }
-    let names: Vec<_> = nets.iter().map(|n| n.0.as_str()).collect();
+    let names: Vec<_> = nets.iter().map(net_label).collect();
     let mut i = nets
         .iter()
         .position(|n| Some(n) == value.as_ref())
@@ -556,7 +593,7 @@ pub fn options(ui: &mut Ui, s: &mut AppState, b: &Board) {
     dock::empty(ui, help, None);
     let mut o = local(|l| std::mem::take(&mut l.tools));
     let mut run = None;
-    dock::section(ui, "Options", |ui| match tool.as_str() {
+    dock::rows(ui, |ui| match tool.as_str() {
         "track" => {
             let mut w = Some(s.board.width).filter(|w| w.0 > 0);
             if length_row(ui, "Width", &mut w) {
@@ -584,7 +621,7 @@ pub fn options(ui: &mut Ui, s: &mut AppState, b: &Board) {
         "pair" => pair(ui, s),
         "tune" => run = tune_form(ui, s, &mut o),
         "via" => {
-            let net = s.board.hover_net.as_ref().map_or("—", |n| &n.0);
+            let net = s.board.hover_net.as_ref().map_or("—", net_label);
             forms::info_row(ui, "Net", net);
             forms::info_row(ui, "Size", "from the design rules");
         }
@@ -754,7 +791,7 @@ fn pair(ui: &mut Ui, s: &mut AppState) {
         forms::choice_row(ui, "Pair rule", &names, &mut sel);
     }
     for (i, label) in ["Net 1", "Net 2"].into_iter().enumerate() {
-        let net = s.board.nets.get(i).map_or("—", |n| n.0.as_str());
+        let net = s.board.nets.get(i).map_or("—", net_label);
         forms::info_row(ui, label, net);
     }
     forms::info_row(ui, "Width, gap", "from the design rules");
@@ -777,11 +814,11 @@ fn tune_form(ui: &mut Ui, s: &AppState, o: &mut Options) -> Option<&'static str>
         return None;
     };
     let b = s.session.project().board.as_ref()?;
-    forms::info_row(ui, "Net", &net.0);
+    forms::info_row(ui, "Net", net_label(&net));
     forms::info_row(
         ui,
         "Length now",
-        &mm(super::properties::net_length(b, &net)),
+        &super::length(super::properties::net_length(b, &net)),
     );
     let mut v = Some(o.target).filter(|v| v.0 > 0);
     if length_row(ui, "Target", &mut v) {
@@ -884,5 +921,140 @@ pub fn popup(ctx: &egui::Context, s: &mut AppState) {
         });
     if close || area.response.clicked_elsewhere() {
         close_popup();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::hand::Hand;
+    use super::*;
+    use cc_engine::Session;
+    use egui::Key;
+    fn board_of(s: &AppState) -> &Board {
+        s.session.project().board.as_ref().unwrap()
+    }
+    /// One track of net A with a branch in the middle, on an empty board.
+    fn tee() -> AppState {
+        let mut p = samples::divider();
+        let b = p.board.as_mut().unwrap();
+        (b.footprints, b.tracks, b.vias) = Default::default();
+        let mut s = AppState::new(Session::new(p));
+        for (l, a, z) in [
+            (F_CU, (5.0, 5.0), (25.0, 5.0)),
+            (B_CU, (15.0, 5.0), (15.0, 15.0)),
+        ] {
+            let path = [Pt::mm(a.0, a.1), Pt::mm(z.0, z.1)];
+            s.run(
+                "route.track",
+                json!({"layer": l, "net": "A", "path": path, "width": 200_000}),
+            )
+            .unwrap();
+        }
+        s
+    }
+    #[test]
+    fn a_via_splits_the_track_it_is_set_on() {
+        let mut s = tee();
+        s.run("route.via", json!({"at": Pt::mm(15.0, 5.0), "net": "A"}))
+            .unwrap();
+        let b = board_of(&s);
+        // The back track ends there already.
+        assert_eq!((b.tracks.len(), cc_net::ratsnest(b).len()), (3, 0));
+        let ends =
+            |t: &Track| matches!(t.seg, Seg::Line { a, b } if [a, b].contains(&Pt::mm(15.0, 5.0)));
+        assert!(b.tracks.values().all(ends));
+        // Another net and a locked track stay whole.
+        s.run("route.via", json!({"at": Pt::mm(10.0, 5.0), "net": "B"}))
+            .unwrap();
+        assert_eq!(board_of(&s).tracks.len(), 3);
+    }
+    #[test]
+    fn a_drag_that_cuts_is_refused_in_words() {
+        let mut s = tee();
+        s.run("route.via", json!({"at": Pt::mm(15.0, 5.0), "net": "A"}))
+            .unwrap();
+        let before = s.session.project().clone();
+        let id = *board_of(&s).vias.keys().next().unwrap();
+        s.notice = None;
+        // Only the via, without its tracks.
+        let q = Slide {
+            via: Some((id, Pt::mm(0.0, 4.0))),
+            ..Default::default()
+        };
+        apply(&mut s, Event::Slide(q));
+        assert!(s.notice.as_ref().unwrap().contains("connection of net A"));
+        assert!(Arc::ptr_eq(&before, s.session.project()));
+    }
+    #[test]
+    fn random_drags_by_hand_keep_every_connection() {
+        let mut seed = 5u64;
+        let mut r = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut h = Hand::pcb(AppState::new(Session::new(samples::divider())));
+        h.settle();
+        h.s.run("route.auto", json!({})).unwrap();
+        for at in [Pt::mm(8.0, 6.0), Pt::mm(20.0, 12.0)] {
+            // A via on the middle of whatever track is the nearest.
+            let far = |t: &Track| match t.seg {
+                Seg::Line { a, b } => cc_geom::dist_pt_seg(at, a, b),
+                Seg::Arc { .. } => f64::MAX,
+            };
+            let t = h
+                .board()
+                .tracks
+                .values()
+                .min_by(|x, y| far(x).total_cmp(&far(y)));
+            let t = t.unwrap().clone();
+            let Seg::Line { a, b } = t.seg else { continue };
+            let mid = Pt::new((a.x.0 + b.x.0) / 2, (a.y.0 + b.y.0) / 2);
+            h.s.run("route.via", json!({"at": mid, "net": t.net}))
+                .unwrap();
+        }
+        h.settle();
+        let (mut moved, mut said) = (0, 0);
+        for i in 0..300 {
+            h.s.prefs.push = i % 2 == 0;
+            let b = h.board().clone();
+            let open = cc_net::ratsnest(&b).len();
+            let tracks: Vec<_> = b.tracks.values().collect();
+            let from = if r(4) == 0 {
+                b.vias
+                    .values()
+                    .nth(r(b.vias.len() as u64) as usize)
+                    .unwrap()
+                    .at
+            } else {
+                let Seg::Line { a, b } = tracks[r(tracks.len() as u64) as usize].seg else {
+                    continue;
+                };
+                Pt::new((a.x.0 + b.x.0) / 2, (a.y.0 + b.y.0) / 2)
+            };
+            let (x, y) = (from.x.to_mm(), from.y.to_mm());
+            let by = |v: u64| (v as f64 - 10.0) / 4.0;
+            let to = (x + by(r(21)), y + by(r(21)));
+            h.key(Key::Escape);
+            (h.s.board.selected, h.s.notice) = Default::default();
+            h.said.clear();
+            h.drag((x, y), to);
+            if h.board().footprints != b.footprints {
+                // The pointer was on a part.
+                h.s.run("edit.undo", json!({})).unwrap();
+                continue;
+            }
+            let now = h.board();
+            let same = now.tracks == b.tracks && now.vias == b.vias;
+            assert!(cc_net::ratsnest(now).len() <= open, "drag {i}: {}", h.said);
+            moved += usize::from(!same);
+            if same && !h.said.is_empty() {
+                said += 1;
+                println!("{}", h.said);
+            }
+        }
+        println!("{moved} moved, {said} refused in words");
+        assert!(moved > 100, "{moved} moved, {said} refused");
     }
 }

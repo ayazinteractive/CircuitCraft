@@ -151,6 +151,7 @@ fn random_moves_never_cut_a_connection() {
                 let q = json!({"items": items, "by": by, "quarter_turns": if round % 3 == 1 { dice(&mut n) % 4 } else { 0 }});
                 let v = s.execute("board.shift", &q).unwrap();
                 assert_eq!(v["left_behind"], json!([]), "round {round}");
+                assert!(v["opened"].is_null(), "round {round}: {v}");
                 let b = board_of(&s);
                 assert!(
                     open(b) <= was,
@@ -522,4 +523,13 @@ fn one_step_of_a_drag() {
         let v = copy.execute("board.shift", &q);
         eprintln!("{:?} {}", t.elapsed(), v.is_ok());
     }
+}
+
+#[test]
+fn a_move_without_its_tracks_says_what_it_cut() {
+    let mut s = routed();
+    let id = *board_of(&s).footprints.keys().next().unwrap();
+    let q = json!({"items": [Item::Footprint(id)], "by": Pt::mm(3.0, 3.0), "tracks": false});
+    let v = s.execute("board.shift", &q).unwrap();
+    assert!(!v["opened"].as_array().unwrap().is_empty(), "{v}");
 }
