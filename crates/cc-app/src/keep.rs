@@ -389,6 +389,7 @@ pub fn real(path: &Path) -> PathBuf {
 pub struct Claim {
     place: Option<PathBuf>,
     /// None if no lock file can be made: the project can still be used.
+    #[cfg_attr(not(unix), expect(dead_code, reason = "it is held, not read"))]
     lock: Option<Arc<File>>,
 }
 impl Claim {
@@ -433,7 +434,15 @@ impl Claims {
             .as_deref()
             .and_then(Path::parent)
             .map(fs::create_dir_all);
-        let lock = place.as_ref().and_then(|p| File::create(p).ok());
+        // Without emptying it: Windows refuses that for a locked file.
+        let open = |p: &PathBuf| {
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
+        };
+        let lock = place.as_ref().and_then(|p| open(p).ok());
         // A program that is just being started holds our locks too until it runs, so one that was let go may look taken.
         let taken = |f: &File| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock));
         let mut tries = 20;

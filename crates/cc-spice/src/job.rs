@@ -30,6 +30,7 @@ impl Folder {
     pub fn new() -> io::Result<Self> {
         let name = format!("{PREFIX}{}", String::from(SheetId::new()));
         let path = std::env::temp_dir().join(name);
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut private = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
