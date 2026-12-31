@@ -25,7 +25,7 @@ pub(crate) type Island = Vec<(Pt, Vec<usize>)>;
 pub(crate) fn islands(shapes: &[Shape], fills: &[Fill], net: &NetName) -> Vec<Island> {
     let (own, group, _) = groups(shapes, fills, net);
     let mut all: BTreeMap<usize, Island> = BTreeMap::new();
-    for (s, g) in own.iter().zip(&group).filter(|x| x.0.pad) {
+    for (s, g) in own.iter().zip(&group).filter(|x| x.0.goal) {
         let at = s.anchors.iter().map(|a| (*a, s.layers.clone()));
         all.entry(*g).or_default().extend(at);
     }
@@ -59,7 +59,7 @@ impl Router<'_, '_> {
             shapes.extend(wires);
             let open = islands(&shapes, &fills, net.name);
             let pads = |keep: &dyn Fn(Pt) -> bool| -> Island {
-                let pads = shapes.iter().filter(|s| s.pad);
+                let pads = shapes.iter().filter(|s| s.goal);
                 let at = pads.flat_map(|s| s.anchors.iter().map(|a| (*a, s.layers.clone())));
                 at.filter(|a| keep(a.0)).collect()
             };
@@ -291,7 +291,7 @@ impl Router<'_, '_> {
         let (_, i, near) = best?;
         let (size, drill) = class.rules.via[g.ctx[i]];
         Some(format!(
-            "no via fits beside the pad: a {}/{} via must stay {} (centre) from {}, the best place has {}",
+            "no via fits beside the pad: a {}/{} via must stay {} (center) from {}, the best place has {}",
             mm(size.0 as f64),
             mm(drill.0 as f64),
             mm(near.need),

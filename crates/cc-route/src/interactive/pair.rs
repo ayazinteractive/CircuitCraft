@@ -195,6 +195,7 @@ fn fans(p: &Project, a: Side, b: Side, path: &[Pt]) -> Result<(Vec<Pt>, Vec<Pt>)
     let [a, b] = sides.map(|s| simplify(&s.1));
     Ok((a, b))
 }
+/// The pad or via of the track's net next to `o`.
 fn pad_near(p: &Project, t: &Track, o: Pt) -> Option<Pt> {
     let b = p.board.as_ref()?;
     let mut best: Option<(f64, Pt)> = None;
@@ -215,6 +216,13 @@ fn pad_near(p: &Project, t: &Track, o: Pt) -> Option<Pt> {
             if d <= REACH && best.is_none_or(|x| d < x.0) {
                 best = Some((d, at));
             }
+        }
+    }
+    for v in b.vias.values().filter(|v| v.net == t.net) {
+        let d = dist(v.at, o);
+        let here = (v.from.min(v.to)..=v.from.max(v.to)).contains(&t.layer);
+        if here && d <= REACH && best.is_none_or(|x| d < x.0) {
+            best = Some((d, v.at));
         }
     }
     best.map(|x| x.1)

@@ -569,6 +569,7 @@ impl Shove {
             from: lo,
             to: hi,
             locked: false,
+            finish: Default::default(),
         };
         j.held = s.under(Copper::Via(&probe)).into_iter().find(|i| match i {
             Item::Pad(f, n) => s.pad_net(f, n) == net.as_ref(),

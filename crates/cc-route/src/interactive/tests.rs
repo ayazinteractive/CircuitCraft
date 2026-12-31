@@ -96,6 +96,7 @@ fn via(p: &mut Project, n: &str, at: Pt) {
         from: F_CU,
         to: B_CU,
         locked: false,
+        finish: Default::default(),
     };
     b.vias.insert(id, v);
 }

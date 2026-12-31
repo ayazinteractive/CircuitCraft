@@ -41,14 +41,22 @@ pub fn pair(
 }
 /// Adds meanders to the net's unlocked tracks until it is `target` long.
 pub fn tune(p: &Project, net: &NetName, target: Nm) -> Result<Edit, String> {
-    tune::tune(p, net, target)
+    tune::tune(p, net, target, &Cancel::default())
+}
+pub(crate) fn tune_until(
+    p: &Project,
+    net: &NetName,
+    target: Nm,
+    c: &Cancel,
+) -> Result<Edit, String> {
+    tune::tune(p, net, target, c)
 }
 /// Total track length of the net.
 pub fn net_length(b: &Board, net: &NetName) -> Nm {
     let own = b.tracks.values().filter(|t| t.net.as_ref() == Some(net));
     Nm(own.map(|t| length(&t.seg)).sum::<f64>().round() as i64)
 }
-fn length(s: &Seg) -> f64 {
+pub(crate) fn length(s: &Seg) -> f64 {
     let (a, m, b) = match s {
         Seg::Line { a, b } => return dist(*a, *b),
         Seg::Arc { a, mid, b } => (*a, *mid, *b),
@@ -105,6 +113,7 @@ pub(crate) fn strip(p: &Project) -> Result<Project, String> {
                 .collect(),
             drawings: edges.map(|(k, d)| (*k, d.clone())).collect(),
             dimensions: Vec::new(),
+            finish: Default::default(),
         }),
         classes: p.classes.clone(),
         rules: p.rules.clone(),

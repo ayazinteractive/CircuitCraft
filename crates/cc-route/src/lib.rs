@@ -3,7 +3,10 @@ use cc_drc::{Drc, art, bare_hole, drilled};
 use cc_geom::{cross, dist, dist_pt_seg, dist_seg_seg, in_ring, ops, place};
 mod auto;
 use auto::why;
+mod escape;
+mod improve;
 pub mod interactive;
+mod lengths;
 mod pairs;
 use cc_model::*;
 use std::cmp::Reverse;
@@ -19,6 +22,14 @@ pub struct RouteRequest {
     pub seed: u64,
     pub via_cost: u32,
     pub max_passes: u32,
+    /// Only pads inside this ring are joined, with each other; empty for the whole board.
+    pub area: Vec<Pt>,
+    /// Vias may stand in the surface pads of their own net. They need filled and capped holes.
+    pub via_in_pad: bool,
+    /// Lays finished nets again where that takes fewer vias or less track; nothing else is routed.
+    pub improve: bool,
+    /// When nets stay open, takes up unlocked tracks of other nets and lays them again.
+    pub rip: bool,
 }
 impl Default for RouteRequest {
     fn default() -> Self {
@@ -27,6 +38,10 @@ impl Default for RouteRequest {
             seed: 1,
             via_cost: 10,
             max_passes: 20,
+            area: Vec::new(),
+            via_in_pad: false,
+            improve: false,
+            rip: false,
         }
     }
 }
@@ -34,11 +49,15 @@ impl Default for RouteRequest {
 pub struct RouteResult {
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
+    /// Copper that the result replaces.
+    pub removed: (Vec<TrackId>, Vec<ViaId>),
     pub failed: Vec<(NetName, String)>,
     /// The pins behind `failed`; what could be routed of these nets is in `tracks` and `vias`.
     pub open: Vec<OpenPin>,
     /// What the user must know about pairs and lengths.
     pub messages: Vec<String>,
+    /// How many pairs were laid as pairs.
+    pairs: usize,
 }
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct OpenPin {
@@ -50,6 +69,8 @@ pub struct OpenPin {
 
 /// Grid steps, finest first; large boards and many net classes take a coarser one.
 const CELLS: [i64; 4] = [100_000, 125_000, 200_000, 250_000];
+/// More runs in another order when only a few nets are left open.
+const RETRIES: usize = 4;
 const MAX_NODES: i64 = 8_000_000;
 /// Limit on nodes times net classes, for memory; the coarsest grid may take three times as much.
 const MAX_CELLS: i64 = 20_000_000;
@@ -88,6 +109,8 @@ struct Shape {
     /// Exact connection points; empty for obstacle shapes.
     anchors: Vec<Pt>,
     pad: bool,
+    /// A pad that is to be joined to the others of its net.
+    goal: bool,
 }
 impl Shape {
     fn edges(&self) -> impl Iterator<Item = (Pt, Pt)> + '_ {
@@ -260,6 +283,7 @@ fn board_shapes(b: &Board, cu: &[LayerId]) -> Vec<Shape> {
                     vec![world(Pt::default())]
                 },
                 pad: !npth,
+                goal: !npth,
             });
         }
     }
@@ -293,6 +317,7 @@ fn board_shapes(b: &Board, cu: &[LayerId]) -> Vec<Shape> {
             kind: Kind::Keepout,
             anchors: vec![],
             pad: false,
+            goal: false,
         });
     }
     for a in art(b) {
@@ -307,6 +332,7 @@ fn board_shapes(b: &Board, cu: &[LayerId]) -> Vec<Shape> {
             kind: Kind::Copper,
             anchors: vec![],
             pad: false,
+            goal: false,
         };
         if a.closed || a.pts.len() == 1 {
             out.push(part(a.pts));
@@ -322,6 +348,7 @@ fn board_shapes(b: &Board, cu: &[LayerId]) -> Vec<Shape> {
         kind: Kind::Copper,
         anchors: vec![],
         pad: false,
+        goal: false,
     }));
     out
 }
@@ -334,6 +361,7 @@ fn hole(pts: Vec<Pt>, r: f64, layers: Vec<usize>) -> Shape {
         kind: Kind::Hole,
         anchors: vec![],
         pad: false,
+        goal: false,
     }
 }
 fn track_shape(a: Pt, b: Pt, layer: usize, t: &Track) -> Shape {
@@ -345,6 +373,7 @@ fn track_shape(a: Pt, b: Pt, layer: usize, t: &Track) -> Shape {
         kind: Kind::Copper,
         anchors: vec![a, b],
         pad: false,
+        goal: false,
     }
 }
 /// Copper and hole of the via.
@@ -358,6 +387,7 @@ fn via_shapes(v: &Via, cu: &[LayerId]) -> [Shape; 2] {
         kind: Kind::Copper,
         anchors: vec![v.at],
         pad: false,
+        goal: false,
     };
     [copper, hole(vec![v.at], v.drill.0 as f64 / 2.0, vec![])]
 }
@@ -422,24 +452,65 @@ impl Fill {
                 }))
     }
 }
-fn fills(b: &Board, cu: &[LayerId]) -> Vec<Fill> {
-    let zones = b
-        .zones
-        .values()
-        .filter(|z| !z.keepout && z.filled_at.is_some());
+fn fills(b: &Board, cu: &[LayerId], drc: &Drc) -> Vec<Fill> {
+    let zones = (b.zones.values()).filter(|z| !z.keepout && z.filled_at.is_some());
     let mut out = Vec::new();
+    let mut shapes: Option<Vec<Shape>> = None;
     for z in zones {
-        for (l, polys) in &z.fill {
-            if let (Some(net), Some(layer)) = (&z.net, cu.iter().position(|c| c == l)) {
-                out.extend(polys.iter().map(|p| Fill {
-                    net: net.clone(),
-                    layer,
-                    poly: p.clone(),
-                }));
-            }
+        let Some(net) = &z.net else { continue };
+        for l in &z.layers {
+            let Some(layer) = cu.iter().position(|c| c == l) else {
+                continue;
+            };
+            let polys = z.fill.get(l).filter(|p| !p.is_empty()).cloned();
+            // A plane that no copper of its net reaches is poured empty. It fills up with the first via.
+            let polys = polys.unwrap_or_else(|| {
+                let shapes = shapes.get_or_insert_with(|| board_shapes(b, cu));
+                to_be_poured(b, z, *l, layer, shapes, drc)
+            });
+            out.extend(polys.into_iter().map(|poly| Fill {
+                net: net.clone(),
+                layer,
+                poly,
+            }));
         }
     }
     out
+}
+/// About what the zone will pour on the layer once its net gets there.
+fn to_be_poured(
+    b: &Board,
+    z: &Zone,
+    id: LayerId,
+    layer: usize,
+    shapes: &[Shape],
+    drc: &Drc,
+) -> Vec<Poly> {
+    let bare = |outer: Vec<Pt>| Poly {
+        outer,
+        holes: vec![],
+    };
+    let first = |o: &&Zone| {
+        o.layers.contains(&id) && (o.keepout || (o.net != z.net && o.priority >= z.priority))
+    };
+    let others = b.zones.values().filter(first);
+    let mut cut: Vec<Poly> = others.map(|o| bare(o.outline.clone())).collect();
+    let foreign = |s: &&Shape| {
+        s.layers.contains(&layer) && (s.net.is_none() || s.net != z.net) && s.kind != Kind::Keepout
+    };
+    cut.extend(shapes.iter().filter(foreign).filter_map(|s| {
+        let (lo, hi) = bounds(s)?;
+        let need = drc.need(z.net.as_ref(), s.net.as_ref(), lo).0 as f64;
+        let r = Nm((s.r + need + 10_000.0) as i64);
+        let at = |x, y| Pt { x, y };
+        Some(bare(vec![
+            at(lo.x - r, lo.y - r),
+            at(hi.x + r, lo.y - r),
+            at(hi.x + r, hi.y + r),
+            at(lo.x - r, hi.y + r),
+        ]))
+    }));
+    ops::difference(&[bare(z.outline.clone())], &cut)
 }
 /// Takes new copper of other nets out of the fills, a little more than pouring again will.
 fn cut_fills(fills: &mut Vec<Fill>, new: &[Shape], drc: &Drc) {
@@ -529,7 +600,7 @@ fn groups<'a>(
     (own, group, on)
 }
 fn pad_groups(own: &[&Shape], group: &[usize]) -> BTreeSet<usize> {
-    let pads = own.iter().zip(group).filter(|x| x.0.pad);
+    let pads = own.iter().zip(group).filter(|x| x.0.goal);
     pads.map(|x| *x.1).collect()
 }
 
@@ -798,6 +869,51 @@ type Outcome<'a> = (
     BTreeMap<(NetName, Pt), String>,
 );
 
+/// Copper layers of the board, from the front to the back.
+fn copper_layers(b: &Board) -> Vec<LayerId> {
+    let cu = b.layers.iter().filter(|l| l.kind == LayerKind::Copper);
+    let all: BTreeSet<LayerId> = cu.map(|l| l.id).filter(|l| *l <= B_CU).collect();
+    all.into_iter().collect()
+}
+/// Connections that are open when `new` joins the board without `gone`; the pours make way for the new copper.
+fn count_open(
+    p: &Project,
+    gone: &(Vec<TrackId>, Vec<ViaId>),
+    new: (&[Track], &[Via]),
+    c: &Cancel,
+) -> usize {
+    let Some(mut b) = p.board.clone() else {
+        return 0;
+    };
+    let cu = copper_layers(&b);
+    gone.0.iter().for_each(|id| drop(b.tracks.remove(id)));
+    gone.1.iter().for_each(|id| drop(b.vias.remove(id)));
+    let mut poured = fills(&b, &cu, &Drc::new(p));
+    let only = Board {
+        layers: b.layers.clone(),
+        tracks: (0..).map(TrackId).zip(new.0.iter().cloned()).collect(),
+        vias: (0..).map(ViaId).zip(new.1.iter().cloned()).collect(),
+        ..Default::default()
+    };
+    let new = board_shapes(&only, &cu);
+    cut_fills(&mut poured, &new, &Drc::new(p));
+    let mut all = board_shapes(&b, &cu);
+    all.extend(new);
+    let nets: BTreeSet<&NetName> = b
+        .footprints
+        .values()
+        .flat_map(|f| f.nets.values())
+        .collect();
+    let open = |n: &&NetName| {
+        if c.is_cancelled() {
+            return 0;
+        }
+        let (own, group, _) = groups(&all, &poured, n);
+        pad_groups(&own, &group).len().saturating_sub(1)
+    };
+    nets.iter().map(open).sum()
+}
+
 /// The first of the grids that the board and its net classes fit on.
 fn pick_grid(
     p: &Project,
@@ -826,9 +942,118 @@ fn pick_grid(
     grid
 }
 
+/// Routes, with pairs and lengths as asked for.
+fn finish(p: &Project, r: &RouteRequest, progress: &mut dyn FnMut(f32), c: &Cancel) -> RouteResult {
+    let mut res = attempt(p, r, &Plan::default(), &mut |v| progress(v * 0.9), c);
+    if res.pairs > 0 && !res.open.is_empty() && !c.is_cancelled() {
+        res = around_pairs(p, r, res, c);
+    }
+    if !c.is_cancelled() {
+        lengths::tune_all(p, &mut res, c);
+    }
+    res
+}
+/// The nets that the request asks for.
+fn scope<'a>(p: &'a Project, r: &'a RouteRequest) -> impl Iterator<Item = &'a NetName> {
+    let all = p.board.iter().flat_map(|b| b.footprints.values());
+    all.flat_map(|f| f.nets.values())
+        .filter(|n| match &r.scope {
+            RouteScope::All => true,
+            RouteScope::Nets(want) => want.contains(n),
+        })
+}
+/// How one attempt treats the differential pairs.
+#[derive(Default)]
+struct Plan {
+    /// Copper that the pairs leave room for. It is not laid.
+    avoid: interactive::Edit,
+    /// Why no pair is laid as a pair.
+    apart: Option<String>,
+}
+
 pub fn autoroute(
     p: &Project,
     r: &RouteRequest,
+    progress: &mut dyn FnMut(f32),
+    c: &Cancel,
+) -> RouteResult {
+    // A teardrop goes with its track, so it joins nothing: the caller makes them again.
+    let teardrop = |z: &Zone| z.priority >= cc_drc::TEARDROP;
+    let mut bare = None;
+    if p.board.iter().any(|b| b.zones.values().any(teardrop)) {
+        let mut q = p.clone();
+        let zones = q.board.iter_mut().map(|b| &mut b.zones);
+        zones.for_each(|all| all.retain(|_, z| !teardrop(z)));
+        bare = Some(q);
+    }
+    let p = bare.as_ref().unwrap_or(p);
+    if r.improve {
+        return improve::improve(p, r, progress, c);
+    }
+    let mut res = finish(p, r, progress, c);
+    if r.rip && !res.open.is_empty() && !c.is_cancelled() {
+        res = improve::again(p, r, res, c);
+    }
+    if c.is_cancelled() {
+        res.tracks.clear();
+        res.vias.clear();
+        res.removed = Default::default();
+        if res.failed.is_empty() {
+            let nets: BTreeSet<&NetName> = scope(p, r).collect();
+            let nets = nets.into_iter().map(|n| (n.clone(), "cancelled".into()));
+            res.failed.extend(nets);
+        }
+    }
+    progress(1.0);
+    res
+}
+/// The pairs were laid first and may block other nets. Lays them again beside the ways that those nets need, and as
+/// single tracks if that does not help.
+fn around_pairs(p: &Project, r: &RouteRequest, first: RouteResult, c: &Cancel) -> RouteResult {
+    let run = |plan: &Plan| attempt(p, r, plan, &mut |_| {}, c);
+    let apart = "as a pair they would leave other nets open".to_string();
+    let plain = run(&Plan {
+        apart: Some(apart),
+        ..Default::default()
+    });
+    let mut best = first;
+    if c.is_cancelled() || plain.open.len() >= best.open.len() {
+        return best;
+    }
+    let mut nets: BTreeSet<NetName> = best.open.iter().map(|o| o.net.clone()).collect();
+    for _ in 0..3 {
+        let on = |n: &Option<NetName>| n.as_ref().is_some_and(|n| nets.contains(n));
+        let avoid = interactive::Edit {
+            tracks: plain
+                .tracks
+                .iter()
+                .filter(|t| on(&t.net))
+                .cloned()
+                .collect(),
+            vias: plain.vias.iter().filter(|v| on(&v.net)).cloned().collect(),
+            ..Default::default()
+        };
+        let next = run(&Plan {
+            avoid,
+            ..Default::default()
+        });
+        if c.is_cancelled() {
+            return next;
+        }
+        nets.extend(next.open.iter().map(|o| o.net.clone()));
+        if next.open.len() < best.open.len() {
+            best = next;
+        }
+        if best.open.len() <= plain.open.len() {
+            return best;
+        }
+    }
+    plain
+}
+fn attempt(
+    p: &Project,
+    r: &RouteRequest,
+    plan: &Plan,
     progress: &mut dyn FnMut(f32),
     c: &Cancel,
 ) -> RouteResult {
@@ -838,6 +1063,9 @@ pub fn autoroute(
     for f in p.board.iter().flat_map(|b| b.footprints.values()) {
         for pad in &f.footprint.pads {
             let at = place(pad.at, f.at, f.rot, f.back);
+            if !r.area.is_empty() && !in_ring(at, &r.area) {
+                continue;
+            }
             names
                 .entry(at)
                 .or_insert_with(|| format!("{}.{}", f.designator, pad.number));
@@ -861,27 +1089,58 @@ pub fn autoroute(
     let Some(board) = &p.board else {
         return res;
     };
-    let mut cu: Vec<LayerId> = board
-        .layers
-        .iter()
-        .filter(|l| l.kind == LayerKind::Copper && l.id <= B_CU)
-        .map(|l| l.id)
-        .collect();
-    cu.sort();
-    cu.dedup();
-    let mut poured = fills(board, &cu);
+    let cu = copper_layers(board);
+    let mut poured = fills(board, &cu, &Drc::new(p));
     let mut with_pairs = p.clone();
     for (a, b) in pairs::find(p, &pins) {
-        let both = pins.contains_key(&a) && pins.contains_key(&b);
-        let laid = if both {
-            pairs::lay(&mut with_pairs, (&a, &b), &cu, c)
-        } else {
-            Err("only one of them is to be routed".into())
+        let count = |n: &NetName| {
+            let all = board.footprints.values().flat_map(|f| {
+                let on = f.footprint.pads.iter();
+                on.filter(|p| f.nets.get(&p.number) == Some(n))
+            });
+            (pins.get(n).map_or(0, Vec::len), all.count())
+        };
+        let shapes = board_shapes(board, &cu);
+        if [&a, &b]
+            .iter()
+            .all(|n| why::islands(&shapes, &poured, n).is_empty())
+        {
+            continue;
+        }
+        let laid = match &plan.apart {
+            Some(why) => Err(why.clone()),
+            _ if [&a, &b].iter().any(|n| count(n).0 != count(n).1) => {
+                Err("only one of them, or a part of them, is to be routed".into())
+            }
+            _ => {
+                let (nets, avoid) = ((&a, &b), &plan.avoid);
+                let whole = pairs::lay(&mut with_pairs, nets, &cu, avoid, c);
+                whole.or_else(|why| {
+                    let has = |t: &Track| t.net.as_ref().is_some_and(|n| *n == a || *n == b);
+                    if board.tracks.values().any(has) || c.is_cancelled() {
+                        return Err(why);
+                    }
+                    match pairs::loose(&mut with_pairs, nets, &cu, avoid, c) {
+                        Ok((tracks, vias, note)) => {
+                            res.messages.push(note);
+                            Ok((tracks, vias))
+                        }
+                        Err(more) => {
+                            let fits = pairs::widest(&with_pairs, nets, &cu, c);
+                            let fits = fits.map(|f| format!("; {f}")).unwrap_or_default();
+                            Err(format!(
+                                "{why}; with single tracks at the ends: {more}{fits}"
+                            ))
+                        }
+                    }
+                })
+            }
         };
         match laid {
-            Ok((tracks, note)) => {
-                res.messages.extend(note);
+            Ok((tracks, vias)) => {
+                res.pairs += 1;
                 res.tracks.extend(tracks);
+                res.vias.extend(vias);
             }
             Err(why) => {
                 let (a, b) = (&a.0, &b.0);
@@ -895,37 +1154,53 @@ pub fn autoroute(
         return res;
     };
     let drc = Drc::new(p);
-    let base = board_shapes(board, &cu);
+    let mut base = board_shapes(board, &cu);
+    if !r.area.is_empty() {
+        for s in &mut base {
+            s.goal &= s.anchors.iter().any(|a| in_ring(*a, &r.area));
+        }
+    }
     if !res.tracks.is_empty() {
         let at = |t: &Track| cu.iter().position(|l| *l == t.layer);
         let one = |t: &Track| Some((flatten(&t.seg), at(t)?));
         let new = res.tracks.iter().filter_map(|t| Some((one(t)?, t)));
-        let new: Vec<Shape> = new
+        let mut new: Vec<Shape> = new
             .map(|((s, l), t)| track_shape(s[0], s[1], l, t))
             .collect();
+        new.extend(res.vias.iter().flat_map(|v| via_shapes(v, &cu)));
         cut_fills(&mut poured, &new, &drc);
     }
     // Nets with a pour last, short nets first; the seed shifts the order a little.
-    let mut order: Vec<&NetName> = pins.keys().collect();
-    order.sort_by_cached_key(|n| {
-        let len = pins[*n].iter().map(|q| dist(pins[*n][0], *q) as u64).max();
-        let mix = n.0.bytes().fold(r.seed ^ 0xcbf2_9ce4_8422_2325, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    let order_by = |seed: u64| {
+        let mut order: Vec<&NetName> = pins.keys().collect();
+        order.sort_by_cached_key(|n| {
+            let len = pins[*n].iter().map(|q| dist(pins[*n][0], *q) as u64).max();
+            let mix = n.0.bytes().fold(seed ^ 0xcbf2_9ce4_8422_2325, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+            });
+            let len = len.map(|l| l / 100 * (100 + mix % 30));
+            (poured.iter().any(|f| f.net == **n), len, mix)
         });
-        let len = len.map(|l| l / 100 * (100 + mix % 30));
-        (poured.iter().any(|f| f.net == **n), len, mix)
-    });
+        order
+    };
 
     // Without fine-pitch parts a coarse grid is as good and much quicker; the fine one is there for what it misses.
-    let tries: &[usize] = if auto::fine_pads(p, &|_, _| auto::FINE_PITCH).is_empty() {
-        &[2, 0]
+    let mut fine = CELLS.to_vec();
+    if let Some(cell) = escape::cell(board) {
+        fine.insert(0, cell);
+    }
+    let mut tries: Vec<(&[i64], u64)> = if auto::fine_pads(p, &|_, _| auto::FINE_PITCH).is_empty() {
+        vec![(&CELLS[2..], r.seed), (&CELLS, r.seed)]
     } else {
-        &[0]
+        vec![(&fine, r.seed)]
     };
+    let planned = tries.len();
     let mut best: Option<((usize, usize), Outcome)> = None;
-    let mut last = 0;
-    for (k, from) in tries.iter().enumerate() {
-        let g = match pick_grid(p, board, &cu, &CELLS[*from..], &drc, &order, c) {
+    let mut last = (0, r.seed);
+    let (mut k, mut told) = (0, 0.0);
+    while let Some(&(cells, seed)) = tries.get(k) {
+        let order = order_by(seed);
+        let g = match pick_grid(p, board, &cu, cells, &drc, &order, c) {
             Ok(g) => g,
             Err(e) => {
                 for (net, at) in pins {
@@ -939,21 +1214,36 @@ pub fn autoroute(
                     res.failed.push((net, e.clone()));
                 }
                 res.tracks.clear();
+                res.vias.clear();
                 return res;
             }
         };
-        if g.cell == last {
+        if (g.cell, seed) == last {
             break;
         }
-        last = g.cell;
-        let mut router =
-            auto::Router::new(p, &g, &drc, (&base, &poured), &order, r.via_cost.max(1), c);
-        let share = 1.0 / tries.len() as f32;
-        router.run(r.max_passes.max(1), &mut |v| {
-            progress((k as f32 + v) * share)
-        });
+        last = (g.cell, seed);
+        k += 1;
+        let mut router = auto::Router::new(
+            p,
+            &g,
+            &drc,
+            (&base, &poured),
+            &order,
+            (r.via_cost.max(1), r.via_in_pad),
+            c,
+        );
+        let share = if k <= planned {
+            0.9 / planned as f32
+        } else {
+            (1.0 - told) / 2.0
+        };
+        router.run(r.max_passes.max(1), &mut |v| progress(told + v * share));
+        told += share;
         let clean = router.nets.iter().all(auto::Net::whole) || c.is_cancelled();
         let score = router.score();
+        if k == tries.len() && k < planned + RETRIES && router.close() {
+            tries.push((cells, seed.wrapping_add(1)));
+        }
         if best.as_ref().is_none_or(|b| score < b.0) {
             let why = router.explain(&names);
             let done = (router.nets.into_iter()).filter_map(|n| Some((n.name, n.wire?)));
@@ -992,7 +1282,10 @@ pub fn autoroute(
             }
         }
     }
-    let mut found = Drc::new(&trial).check(c);
+    let mut found = match c.is_cancelled() {
+        true => Vec::new(),
+        false => Drc::new(&trial).check(c),
+    };
     // The search checks the short ends on the pads against fixed copper only: two wide ends side by side can meet.
     for _ in 0..3 {
         let mut narrowed = false;
@@ -1029,13 +1322,16 @@ pub fn autoroute(
         let nets = pins.into_keys().map(|n| (n, "cancelled".into()));
         res.failed.extend(nets);
         res.tracks.clear();
+        res.vias.clear();
         return res;
     }
     let mut dropped: BTreeMap<&NetName, (BTreeSet<usize>, String)> = BTreeMap::new();
     let mut bad = Vec::new();
     for f in found {
         if pairs::RULES.contains(&f.code.as_str()) {
-            res.messages.push(f.message);
+            // `lengths` comes later.
+            res.messages
+                .extend((f.code != "length").then_some(f.message));
             continue;
         }
         let ours: BTreeSet<(&NetName, usize)> = f
@@ -1432,6 +1728,7 @@ mod tests {
             from: F_CU,
             to: LayerId(1),
             locked: false,
+            finish: Default::default(),
         };
         p.board.as_mut().unwrap().vias.insert(ViaId(1), via);
         let (a, b) = (NetName("A".into()), NetName("B".into()));
@@ -1449,7 +1746,7 @@ mod tests {
             let g = Grid::new(&p, b, TWO.to_vec(), 250_000, &c).unwrap();
             let (drc, shapes) = (Drc::new(&p), board_shapes(b, &g.cu));
             let rules = NetRules::new(&g, &drc, Some(&a));
-            let s = auto::Router::new(&p, &g, &drc, (&shapes, &[]), &[&a], 10, &c);
+            let s = auto::Router::new(&p, &g, &drc, (&shapes, &[]), &[&a], (10, false), &c);
             let clean = |r: RouteResult| apply(&p, &r).1.is_empty();
             for i in (0..g.plane()).step_by(3) {
                 let (size, drill) = rules.via[g.ctx[i]];
@@ -1461,6 +1758,7 @@ mod tests {
                     from: F_CU,
                     to: B_CU,
                     locked: false,
+                    finish: Default::default(),
                 };
                 let ok = clean(RouteResult {
                     vias: vec![v],

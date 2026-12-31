@@ -35,7 +35,7 @@ fn shape((a, b): (Pt, Pt), u: &Bump, h: f64, pitch: f64) -> Vec<Pt> {
         .collect()
 }
 
-pub fn tune(p: &Project, net: &NetName, target: Nm) -> Result<Edit, String> {
+pub fn tune(p: &Project, net: &NetName, target: Nm, c: &Cancel) -> Result<Edit, String> {
     let bare = strip(p)?;
     let board = bare.board.as_ref().ok_or("The project has no board")?;
     let now = net_length(board, net).0 as f64;
@@ -68,10 +68,13 @@ pub fn tune(p: &Project, net: &NetName, target: Nm) -> Result<Edit, String> {
             if got >= need {
                 break;
             }
+            if c.is_cancelled() {
+                return Err("cancelled".into());
+            }
             let clear = drc.limits_for(Some(net), t.layer, ends.0).clearance;
             let w = t.width.0 as f64;
             let pitch = (w + (2.0 * w).max(clear.unwrap_or_default().0 as f64)).max(200_000.0);
-            let bumps = fill(&bare, &drc, (id, t, ends), pitch, tall, need - got);
+            let bumps = fill(&bare, &drc, (id, t, ends), pitch, (tall, need - got), c);
             got += bumps.iter().map(|u| gain(u.cap, pitch / 4.0)).sum::<f64>();
             if bumps.is_empty() {
                 continue;
@@ -142,8 +145,8 @@ fn fill(
     drc: &Drc,
     (id, t, ends): (TrackId, &Track, (Pt, Pt)),
     pitch: f64,
-    tall: f64,
-    need: f64,
+    (tall, need): (f64, f64),
+    c: &Cancel,
 ) -> Vec<Bump> {
     let (l, w) = (dist(ends.0, ends.1), t.width.0 as f64);
     let foot = pitch * 0.75;
@@ -177,7 +180,7 @@ fn fill(
     let (mut at, mut got) = (w + foot, 0.0);
     // shortcut: at most 1000 places per segment, raise it for boards longer than half a metre
     for _ in 0..1000 {
-        if at + foot + w > l || got >= need {
+        if at + foot + w > l || got >= need || c.is_cancelled() {
             break;
         }
         if let Some(s) = stops.iter().find(|s| (**s - at).abs() < foot + w) {
