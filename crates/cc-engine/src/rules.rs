@@ -90,7 +90,8 @@ fn check_nets<'a>(field: &str, nets: impl IntoIterator<Item = &'a NetName>) -> R
     Ok(())
 }
 /// Nets that no pin and no pad has: allowed, since the net may come later, but never silent.
-fn reply(p: &Project, id: Value, nets: &[&NetName]) -> Value {
+/// Nor is a net that has the same one in other channels, which these limits do not reach.
+fn reply(p: &Project, id: Value, nets: &[&NetName], scopes: &[Vec<NetName>]) -> Value {
     let drawn = cc_net::extract(p).0;
     let pads = p.board.iter().flat_map(|b| b.footprints.values());
     let known: BTreeSet<&NetName> = drawn
@@ -102,6 +103,10 @@ fn reply(p: &Project, id: Value, nets: &[&NetName]) -> Value {
     let mut out = json!({ "id": id });
     if !unknown.is_empty() {
         out["unknown_nets"] = json!(unknown);
+    }
+    let others = cc_net::other_channels(p, scopes);
+    if !others.is_empty() {
+        out["not_in_other_channels"] = json!(others);
     }
     out
 }
@@ -141,7 +146,22 @@ pub fn set_rule(next: &mut Arc<Project>, q: RuleSet) -> Res<Value> {
         Scope::Pair(a, b) => vec![a, b],
         Scope::All | Scope::Area(_) => Vec::new(),
     };
-    let out = reply(next, json!(id), &nets);
+    let own: Vec<NetName> = nets.iter().map(|n| (*n).clone()).collect();
+    let mut scopes = vec![own];
+    // The other channels may have rules of their own with these limits.
+    let like = next
+        .rules
+        .iter()
+        .filter(|(k, r)| **k != id && r.limits == rule.limits);
+    scopes.extend(like.filter_map(|(_, r)| match &r.scope {
+        Scope::Net(n) => Some(vec![n.clone()]),
+        Scope::Pair(a, b) => Some(vec![a.clone(), b.clone()]),
+        Scope::All | Scope::Area(_) => None,
+    }));
+    if nets.is_empty() {
+        scopes.clear();
+    }
+    let out = reply(next, json!(id), &nets, &scopes);
     Arc::make_mut(next).rules.insert(id, rule);
     Ok(out)
 }
@@ -157,12 +177,18 @@ pub fn set_class(next: &mut Arc<Project>, q: ClassSet) -> Res<Value> {
     // The default id is 0, not a new one.
     #[allow(clippy::unwrap_or_default)]
     let id = q.id.unwrap_or_else(ClassId::new);
+    // An imported value that only new copper gets stays one until it is changed.
+    let old = next.classes.get(&id);
     let class = NetClass {
+        soft_width: old.is_some_and(|c| c.soft_width && c.limits.width == q.limits.width),
+        soft_via: old.is_some_and(|c| c.soft_via && c.limits.via == q.limits.via),
         name,
         nets: q.nets,
         limits: q.limits,
     };
-    let out = reply(next, json!(id), &class.nets.iter().collect::<Vec<_>>());
+    let scopes: Vec<_> = class.nets.iter().map(|n| vec![n.clone()]).collect();
+    let nets: Vec<_> = class.nets.iter().collect();
+    let out = reply(next, json!(id), &nets, &scopes);
     Arc::make_mut(next).classes.insert(id, class);
     Ok(out)
 }

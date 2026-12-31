@@ -1,8 +1,8 @@
-use crate::{Dsu, extract};
+use crate::{Dsu, extract, peers};
 use cc_geom::{dist, dist_seg_seg, in_ring, place};
 use cc_model::*;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Piece of copper: thickened lines or a fill.
 struct Copper<'a> {
@@ -551,11 +551,12 @@ pub fn update_board(p: &mut Project) -> Vec<String> {
     let leads = drawn.leads();
     let lead = |id: SymbolId| leads.get(&id).copied().unwrap_or(id);
     let mut pins: HashMap<SymbolId, BTreeMap<String, NetName>> = HashMap::new();
-    for net in extract(&drawn).0 {
-        for (_, r) in net.pins {
+    let nets = extract(&drawn).0;
+    for net in &nets {
+        for (_, r) in &net.pins {
             pins.entry(lead(r.symbol))
                 .or_default()
-                .insert(r.pin, net.name.clone());
+                .insert(r.pin.clone(), net.name.clone());
         }
     }
     let mut want: BTreeMap<SymbolId, (String, Footprint)> = BTreeMap::new();
@@ -574,6 +575,26 @@ pub fn update_board(p: &mut Project) -> Vec<String> {
         .iter()
         .flat_map(|(id, f)| f.nets.iter().map(|(k, n)| ((*id, k.clone()), n.clone())))
         .collect();
+    // Parts of a channel that is gone: what is drawn is still there, "R1" for "R1_CH3".
+    let inside = p.sheets.iter().filter(|x| *x.0 != p.root);
+    let inside: HashSet<&str> = inside
+        .flat_map(|(_, s)| s.symbols.values().map(|y| y.designator.as_str()))
+        .collect();
+    let (mut stay, mut gone) = (BTreeSet::new(), BTreeSet::new());
+    for f in board.footprints.values() {
+        let ends = f.designator.match_indices('_').map(|x| x.0);
+        let lost = f.symbol.is_some_and(|s| !leads.contains_key(&s))
+            && ends.map(|i| &f.designator[..i]).any(|d| inside.contains(d));
+        let set = if lost { &mut gone } else { &mut stay };
+        set.extend(f.nets.values().cloned());
+    }
+    // A name someone wrote may still be there without them; an automatic one is another net now.
+    let named: HashSet<&NetName> = nets.iter().map(|n| &n.name).collect();
+    let auto = |n: &NetName| {
+        let digits = n.0.strip_prefix('N').unwrap_or_default();
+        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+    };
+    gone.retain(|n| !stay.contains(n) && (auto(n) || !named.contains(n)));
     let mut taken = HashSet::new();
     board.footprints.retain(|_, f| {
         f.symbol = f.symbol.map(lead);
@@ -653,6 +674,14 @@ pub fn update_board(p: &mut Project) -> Vec<String> {
         y += h + GAP;
         col = col.max(w);
     }
+    peers::forget(p, &gone, &mut log);
     relabel(p, &before, &mut log);
+    let kept = p.board.iter().flat_map(|b| &b.footprints);
+    let kept: BTreeSet<NetName> = kept
+        .flat_map(|(id, f)| f.nets.iter().map(move |(pad, n)| ((*id, pad.clone()), n)))
+        .filter(|x| before.contains_key(&x.0))
+        .map(|x| x.1.clone())
+        .collect();
+    peers::follow(p, &nets, &kept, &mut log);
     log
 }

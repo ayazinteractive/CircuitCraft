@@ -63,6 +63,37 @@ pub(crate) fn named_channel(p: &Project, name: &str, field: &str) -> Option<Comm
     let (u, symbol) = p.drawn(id)?;
     Some(only_drawn(p, &u, symbol, field))
 }
+/// Analyses name their source by designator, which numbering and channels change: V1 becomes V1_CH1.
+pub(crate) fn sources_follow(id: &str, old: &Project, next: &mut Arc<Project>) {
+    // Another project has other symbols.
+    if id.starts_with("project.") || next.analyses.is_empty() || next.sheets == old.sheets {
+        return;
+    }
+    let (was, is) = (old.expanded(), next.expanded());
+    let names: BTreeMap<SymbolId, &str> = is.symbols().map(|(k, y)| (k, &*y.designator)).collect();
+    let mut analyses = next.analyses.clone();
+    for a in analyses.values_mut() {
+        let (Analysis::DcSweep { source, .. }
+        | Analysis::Noise { source, .. }
+        | Analysis::TransferFunction { source, .. }) = a
+        else {
+            continue;
+        };
+        let own = was
+            .symbols()
+            .filter(|x| x.1.designator.eq_ignore_ascii_case(source));
+        let new: BTreeSet<&str> = own.filter_map(|x| names.get(&x.0).copied()).collect();
+        // Of two parts with one name nobody knows which was meant.
+        if let (1, Some(new)) = (new.len(), new.first())
+            && !new.eq_ignore_ascii_case(source)
+        {
+            *source = (*new).to_owned();
+        }
+    }
+    if analyses != next.analyses {
+        Arc::make_mut(next).analyses = analyses;
+    }
+}
 /// After a deletion: no channel may lose its drawing.
 pub(crate) fn none_left_behind(p: &Project) -> Res<()> {
     let lost = |s: &&Sheet| s.same_as.is_some_and(|of| !p.sheets.contains_key(&of));

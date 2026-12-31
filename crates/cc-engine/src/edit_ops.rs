@@ -432,13 +432,11 @@ fn annotate(next: &mut Arc<Project>, q: Annotate) -> Res<Value> {
         }
     }
     let mut names = Names::default();
-    let mut old: HashMap<&str, usize> = HashMap::new();
     let mut fill = Vec::new();
     // Components that may still have free units: one of their symbols, their name and the units they have.
     let mut room: Vec<(&Symbol, String, Vec<u8>)> = Vec::new();
     for g in &groups {
         let y = g[0].2;
-        *old.entry(&y.designator).or_default() += 1;
         let part = p.parts.get(&y.part);
         // A name without a number, such as "J_USB", was given by hand.
         let numbered = y.designator.ends_with(|c: char| c.is_ascii_digit());
@@ -487,11 +485,7 @@ fn annotate(next: &mut Arc<Project>, q: Annotate) -> Res<Value> {
             }
         };
         if y.designator != name {
-            changes.push((
-                y.designator.clone(),
-                name.clone(),
-                old[y.designator.as_str()] == 1,
-            ));
+            changes.push([y.designator.clone(), name.clone()]);
         }
         plan.extend(g.iter().map(|x| (x.0, x.1, name.clone())));
     }
@@ -500,18 +494,5 @@ fn annotate(next: &mut Arc<Project>, q: Annotate) -> Res<Value> {
             y.designator = new;
         }
     }
-    // A sweep names its source by designator.
-    for a in p.analyses.values_mut() {
-        if let Analysis::DcSweep { source, .. }
-        | Analysis::Noise { source, .. }
-        | Analysis::TransferFunction { source, .. } = a
-            && let Some(c) = changes
-                .iter()
-                .find(|c| c.2 && c.0.eq_ignore_ascii_case(source))
-        {
-            source.clone_from(&c.1);
-        }
-    }
-    let changes: Vec<_> = changes.into_iter().map(|c| [c.0, c.1]).collect();
     Ok(json!({"changes": changes}))
 }

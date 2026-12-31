@@ -469,3 +469,221 @@ fn the_layout_of_one_channel_is_copied_to_the_others() {
         assert!(text.contains(word), "{text}");
     }
 }
+
+/// A sheet CH in one channel: R1 and R2 with the net HV between them and LV behind; on the board.
+fn high_voltage() -> (Session, Value) {
+    let mut s = Session::new(Project::default());
+    ok(&mut s, "project.new", json!({}));
+    let q = json!({"name": "CH", "at": at(20, 20)});
+    let sheet = ok(&mut s, "schematic.sheet_add", q)["id"].clone();
+    for (d, x) in [("R1", 0), ("R2", 20)] {
+        let q = json!({"part": "R", "designator": d, "at": at(x, 0), "sheet": sheet});
+        ok(&mut s, "schematic.place", q);
+    }
+    net(&mut s, "HV", &["R1.2".into(), "R2.1".into()]);
+    net(&mut s, "LV", &["R2.2".into()]);
+    (s, sheet)
+}
+fn count(s: &mut Session, sheet: &Value, n: u16) -> Vec<String> {
+    let q = json!({"sheet": sheet, "channels": n});
+    ok(s, "schematic.sheet_set", q);
+    let out = ok(s, "board.update_from_schematic", json!({}));
+    serde_json::from_value(out["changes"].clone()).unwrap()
+}
+fn held(s: &Session) -> Vec<Vec<&str>> {
+    let classes = s.project().classes.values();
+    classes
+        .map(|c| c.nets.iter().map(|n| n.0.as_str()).collect())
+        .collect()
+}
+fn scopes(s: &Session) -> BTreeSet<Vec<String>> {
+    let rules = s.project().rules.values();
+    rules
+        .map(|r| match &r.scope {
+            Scope::Net(n) => vec![n.0.clone()],
+            Scope::Pair(a, b) => vec![a.0.clone(), b.0.clone()],
+            _ => vec![],
+        })
+        .collect()
+}
+#[test]
+fn classes_and_rules_hold_in_every_channel() {
+    let (mut s, sheet) = high_voltage();
+    count(&mut s, &sheet, 1);
+    let limits = json!({"clearance": 3_000_000});
+    let class = json!({"name": "HV", "nets": ["CH/HV"], "limits": limits});
+    ok(&mut s, "class.set", class);
+    let rule = |name: &str, scope: Value| json!({"name": name, "scope": scope, "limits": limits});
+    ok(&mut s, "rule.set", rule("one", json!({"Net": "CH/HV"})));
+    let two = json!({"Pair": ["CH/HV", "CH/LV"]});
+    ok(&mut s, "rule.set", rule("two", two));
+    let want = |n: u16| -> BTreeSet<Vec<String>> {
+        let one = |k: u16| vec![format!("CH{k}/HV")];
+        let two = |k: u16| vec![format!("CH{k}/HV"), format!("CH{k}/LV")];
+        (1..=n).flat_map(|k| [one(k), two(k)]).collect()
+    };
+    // More, fewer and more again.
+    for n in [3, 5, 2, 4] {
+        let log = count(&mut s, &sheet, n);
+        let all: Vec<String> = (1..=n).map(|k| format!("CH{k}/HV")).collect();
+        assert_eq!(held(&s), [all], "{n}: {log:?}");
+        assert_eq!(scopes(&s), want(n), "{n}: {log:?}");
+        assert_eq!(s.project().rules.len(), 2 * usize::from(n));
+        assert!(log.iter().any(|l| l.contains("Net class HV")), "{log:?}");
+        assert!(log.iter().any(|l| l.contains("Rule ")), "{log:?}");
+        assert!(count(&mut s, &sheet, n).is_empty(), "nothing is left to do");
+    }
+    count(&mut s, &sheet, 1);
+    assert_eq!(held(&s), [["CH/HV"]]);
+    assert_eq!(s.project().rules.len(), 2);
+
+    // What was given to one channel only stays there, and the reply says so.
+    count(&mut s, &sheet, 3);
+    let q = json!({"name": "Odd", "nets": ["CH1/LV"], "limits": limits});
+    let out = ok(&mut s, "class.set", q);
+    let others = json!([["CH2/LV"], ["CH3/LV"]]);
+    assert_eq!(out["not_in_other_channels"], others);
+    count(&mut s, &sheet, 4);
+    assert!(held(&s).contains(&vec!["CH1/LV"]), "{:?}", held(&s));
+}
+#[test]
+fn a_class_from_before_the_first_board_reaches_every_channel() {
+    let (mut s, sheet) = high_voltage();
+    let q = json!({"name": "HV", "nets": ["CH/HV"], "limits": {"clearance": 3_000_000}});
+    ok(&mut s, "class.set", q);
+    count(&mut s, &sheet, 3);
+    assert_eq!(held(&s), [["CH1/HV", "CH2/HV", "CH3/HV"]]);
+}
+#[test]
+fn nets_without_a_name_and_nested_channels_keep_their_class() {
+    let (mut s, sheet) = high_voltage();
+    let q = json!({"name": "SUB", "at": at(80, 80), "parent": sheet});
+    let sub = ok(&mut s, "schematic.sheet_add", q)["id"].clone();
+    for (d, x) in [("R3", 0), ("R4", 20)] {
+        let q = json!({"part": "R", "designator": d, "at": at(x, 0), "sheet": sub});
+        ok(&mut s, "schematic.place", q);
+    }
+    let q = json!({"from": "R3.2", "to": "R4.1"});
+    ok(&mut s, "schematic.connect", q);
+    count(&mut s, &sheet, 1);
+    let of = |s: &Session, d: &str| -> NetName {
+        let all = s.project().board.as_ref().unwrap().footprints.values();
+        let f = all
+            .into_iter()
+            .find(|f| f.designator.starts_with(d))
+            .unwrap();
+        f.nets["2"].clone()
+    };
+    let q = json!({"name": "HV", "nets": [of(&s, "R3")], "limits": {"clearance": 3_000_000}});
+    ok(&mut s, "class.set", q);
+    let mine = |s: &Session| -> BTreeSet<NetName> {
+        let all = s.project().board.as_ref().unwrap().footprints.values();
+        let all = all.filter(|f| f.designator.starts_with("R3"));
+        all.map(|f| f.nets["2"].clone()).collect()
+    };
+    for (channels, subs) in [(2, 1), (2, 3), (3, 3), (3, 2), (1, 2)] {
+        ok(
+            &mut s,
+            "schematic.sheet_set",
+            json!({"sheet": sub, "channels": subs}),
+        );
+        count(&mut s, &sheet, channels);
+        let nets = &s.project().classes.values().next().unwrap().nets;
+        let nets: BTreeSet<NetName> = nets.iter().cloned().collect();
+        assert_eq!(nets.len(), usize::from(channels * subs));
+        assert_eq!(nets, mine(&s), "{channels} x {subs}");
+    }
+}
+#[test]
+fn stored_analyses_follow_their_source() {
+    let (mut s, sheet) = high_voltage();
+    let place = |s: &mut Session, d: &str, y: i64| {
+        let q = json!({"part": "V", "designator": d, "at": at(0, y), "sheet": sheet});
+        ok(s, "schematic.place", q);
+    };
+    place(&mut s, "V1", 80);
+    place(&mut s, "V2", 40);
+    let mut p = (**s.project()).clone();
+    let output = "0".to_owned();
+    let sweep = |source: &str| Analysis::DcSweep {
+        source: source.into(),
+        from: 0.0,
+        to: 1.0,
+        step: 0.5,
+    };
+    let noise = Analysis::Noise {
+        output: output.clone(),
+        source: "V1".into(),
+        points_per_decade: 1,
+        from_hz: 1.0,
+        to_hz: 2.0,
+    };
+    let source = "V1".to_owned();
+    let gain = Analysis::TransferFunction { output, source };
+    p.analyses = (1..)
+        .map(AnalysisId)
+        .zip([sweep("v1"), noise, gain])
+        .collect();
+    let mut s = Session::new(p);
+    let sources = |s: &Session| -> Vec<String> {
+        let all = s.project().analyses.values();
+        all.map(|a| match a {
+            Analysis::DcSweep { source, .. }
+            | Analysis::Noise { source, .. }
+            | Analysis::TransferFunction { source, .. } => source.clone(),
+            _ => String::new(),
+        })
+        .collect()
+    };
+    count(&mut s, &sheet, 2);
+    assert_eq!(sources(&s), ["V1_CH1"; 3]);
+    let mut p = (**s.project()).clone();
+    p.analyses.insert(AnalysisId(1), sweep("V1_CH2"));
+    let mut s = Session::new(p);
+    ok(&mut s, "schematic.annotate", json!({"scope": "all"}));
+    assert_eq!(sources(&s), ["V2_CH2", "V2_CH1", "V2_CH1"]);
+}
+#[test]
+fn parts_without_a_number_stay_apart_in_a_channel() {
+    let (s, sheet) = high_voltage();
+    let mut p = (**s.project()).clone();
+    for part in p.parts.values_mut() {
+        part.units = vec![PartUnit::default(), PartUnit::default()];
+    }
+    for (n, y) in (1..).zip(p.sheets.values_mut().flat_map(|s| s.symbols.values_mut())) {
+        (y.unit, y.designator) = (n, "R?".into());
+    }
+    let mut s = Session::new(p);
+    count(&mut s, &sheet, 2);
+    let b = s.project().board.as_ref().unwrap();
+    let open = b.footprints.values().filter(|f| f.designator == "R?");
+    assert_eq!(open.count(), 4);
+}
+#[test]
+fn a_name_has_an_end() {
+    let (mut s, sheet) = high_voltage();
+    let long = "x".repeat(MAX_NAME + 1);
+    for (id, q) in [
+        ("schematic.sheet_set", json!({"sheet": sheet, "name": long})),
+        ("schematic.net", json!({"name": long, "pins": ["R1.1"]})),
+        (
+            "schematic.set_field",
+            json!({"id": "R1", "key": "designator", "value": long}),
+        ),
+    ] {
+        let message = no(&mut s, id, q);
+        assert!(message.contains("longer than"), "{id}: {message}");
+    }
+}
+#[test]
+fn a_repeated_port_has_one_net_in_each_channel_and_a_shared_one_has_none() {
+    let (mut s, _) = channels();
+    ok(&mut s, "board.update_from_schematic", json!({}));
+    let mut others = |net: &str| {
+        let q = json!({"name": net, "nets": [net], "limits": {"clearance": 1_000_000}});
+        ok(&mut s, "class.set", q)["not_in_other_channels"].clone()
+    };
+    assert_eq!(others("IN1"), json!([["IN2"], ["IN3"], ["IN4"]]));
+    assert_eq!(others("VPS"), Value::Null);
+    assert_eq!(others("0"), Value::Null);
+}

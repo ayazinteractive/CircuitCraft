@@ -15,6 +15,9 @@ use crate::*;
 pub const MAX_REPEAT: u16 = 64;
 const MAX_USES: usize = 1000;
 const MAX_ITEMS: usize = 500_000;
+const MAX_TEXT: usize = 100_000_000;
+/// In characters, for sheets and nets: every channel repeats them, in its own name and behind each designator.
+pub const MAX_NAME: usize = 256;
 
 /// One use of a sheet.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,7 +65,9 @@ impl Use {
         s.name.clone_from(&self.name);
         s.children.clear();
         if !self.suffix.is_empty() {
-            for y in s.symbols.values_mut() {
+            // "U?" is still to be numbered. With a channel behind it, it would look like a name.
+            let named = |y: &&mut Symbol| !matches!(y.designator.trim(), d if d.is_empty() || d.ends_with('?'));
+            for y in s.symbols.values_mut().filter(named) {
                 y.designator.push_str(&self.suffix);
             }
         }
@@ -82,6 +87,41 @@ impl Use {
         s.shapes = shapes.map(|(k, d)| (self.shape(k), d)).collect();
         s
     }
+}
+/// What one more use of a sheet costs: its things with all their points, and the bytes of its texts.
+fn cost(s: &Sheet) -> (usize, usize) {
+    let marks = s.junctions.len() + s.no_connects.len();
+    let mut n = s.symbols.len() + s.wires.len() + s.shapes.len() + s.children.len() + marks;
+    let mut text = 0;
+    for y in s.symbols.values() {
+        n += y.fields.len();
+        text += y.designator.len() + y.spice_override.as_ref().map_or(0, String::len);
+        text += y
+            .fields
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>();
+    }
+    for w in s.wires.values() {
+        n += w.path.len();
+        let ends = [&w.from, &w.to].into_iter().flatten();
+        text += ends.map(|e| e.pin.len()).sum::<usize>();
+        text += w.net_name.as_ref().map_or(0, String::len);
+    }
+    for c in &s.children {
+        n += c.ports.len();
+        text += c.ports.iter().map(|x| x.0.len()).sum::<usize>();
+    }
+    for d in s.shapes.values() {
+        match &d.kind {
+            DrawingKind::Poly(p) => {
+                n += p.outer.len() + p.holes.iter().map(|h| h.len() + 1).sum::<usize>();
+            }
+            DrawingKind::Text { text: t, .. } => text += t.len(),
+            DrawingKind::Seg(_) | DrawingKind::Circle { .. } => {}
+        }
+    }
+    (n, text)
 }
 impl Project {
     /// The sheet that holds the drawing of this one: itself, unless it is another use of a sheet.
@@ -123,29 +163,46 @@ impl Project {
                 number: 0,
             })
             .collect();
-        let (mut next, mut items) = (0, 0);
+        let (mut next, mut items, mut text) = (0, 0, 0);
+        let mut costs: BTreeMap<SheetId, (usize, usize)> = BTreeMap::new();
+        // Of every use, the place in `out` of the one it is on.
+        let mut above: Vec<Option<usize>> = vec![None; out.len()];
         // "CH 2" and the second channel of "CH" must not both make a U1_CH2.
         let mut taken: BTreeSet<String> = out.iter().map(|u| u.name.to_lowercase()).collect();
         let mut suffixes: BTreeSet<(SheetId, String)> = BTreeSet::new();
         while let Some(here) = out.get(next).cloned() {
+            let at = next;
             next += 1;
             let Some(sheet) = self.sheets.get(&here.drawing) else {
                 continue;
             };
-            items += sheet.symbols.len() + sheet.wires.len() + sheet.shapes.len();
-            if items > MAX_ITEMS {
-                return Err("the channels hold more than 500000 parts and wires");
+            // Without a suffix it is the only use, which the project holds anyway.
+            if !here.suffix.is_empty() {
+                let one = *costs.entry(here.drawing).or_insert_with(|| cost(sheet));
+                items += one.0;
+                text += one.1 + here.suffix.len() * sheet.symbols.len();
             }
+            if items > MAX_ITEMS {
+                return Err("the channels hold more than 500000 parts, wires, points and marks");
+            }
+            if text > MAX_TEXT {
+                return Err("the channels hold more than 100 MB of text");
+            }
+            let way: BTreeSet<SheetId> =
+                std::iter::successors(Some(at), |i| above.get(*i).copied().flatten())
+                    .filter_map(|i| out.get(i).map(|u| u.drawing))
+                    .collect();
             for (i, c) in sheet.children.iter().enumerate() {
                 let drawing = self.drawing(c.sheet);
                 let Some(child) = self.sheets.get(&c.sheet) else {
                     continue;
                 };
+                if way.contains(&drawing) {
+                    return Err("a sheet contains itself");
+                }
                 for n in 1..=c.repeat.max(1) {
                     if out.len() >= MAX_USES {
-                        return Err(
-                            "a sheet contains itself, or the channels make more than 1000 sheets",
-                        );
+                        return Err("the channels make more than 1000 sheets");
                     }
                     let own = if n == 1 {
                         c.sheet.0
@@ -179,6 +236,7 @@ impl Project {
                     }
                     taken.insert(name.to_lowercase());
                     suffixes.insert((drawing, suffix.to_lowercase()));
+                    above.push(Some(at));
                     out.push(Use {
                         id: SheetId(here.of(own)),
                         drawing,
@@ -265,6 +323,13 @@ impl Project {
             }
         }
         if self.has_channels() {
+            let long = |s: &&Sheet| s.name.chars().nth(MAX_NAME).is_some();
+            if let Some(s) = self.sheets.values().find(long) {
+                let start: String = s.name.chars().take(40).collect();
+                return Err(format!(
+                    "sheet {start}...: its name is longer than {MAX_NAME} characters"
+                ));
+            }
             self.walk()?;
         }
         Ok(())

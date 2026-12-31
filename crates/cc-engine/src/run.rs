@@ -492,6 +492,7 @@ pub(crate) fn check_designator(p: &Project, d: &str, field: &str) -> Res<()> {
     if d.trim().is_empty() {
         return Err(bad(field, "Designator must not be empty"));
     }
+    sheets::one_line(field, d)?;
     if designator_used(p, d) {
         return Err(bad(
             field,
@@ -1384,12 +1385,14 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             let q: WriteP = parse(v)?;
             let dir = access.check(&q.path)?;
             let files = cc_fab::gerbers(next).map_err(failed)?;
+            let state = outputs::State::of(next, &cc_drc::Drc::new(next), access)?;
             let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
             let files = files
                 .into_iter()
                 .map(|(name, bytes)| (dir.join(name), bytes));
             outputs::write_all(&files.collect::<Vec<_>>(), q.overwrite)?;
             out = json!({"files": names});
+            state.tell(&mut out);
         }
         "export.kicad_pcb" => out = outputs::kicad(parse(v)?, next, access)?,
         _ => {

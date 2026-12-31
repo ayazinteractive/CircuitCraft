@@ -2,7 +2,7 @@
 use crate::{Net, finding, hidden_net, is_ground, is_port, pin_at};
 use cc_model::*;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// The pin type matrix. Nets with one pin are reported as floating instead.
 /// `lead`: the symbol that stands for the component.
@@ -223,6 +223,7 @@ fn flat_erc(p: &Project) -> Vec<Finding> {
         pin_types(p, &lead, net, &mut out);
     }
     units(p, &mut out);
+    let placed: HashSet<_> = p.symbols().map(|x| (x.1.group(), x.1.unit)).collect();
     let mut seen: BTreeMap<&str, Vec<(Item, Pt)>> = BTreeMap::new();
     for (&sid, sheet) in &p.sheets {
         for (&id, s) in &sheet.symbols {
@@ -240,8 +241,7 @@ fn flat_erc(p: &Project) -> Vec<Finding> {
                 .push((Item::Symbol(sid, id), s.at));
             let mut hidden: Vec<String> = Vec::new();
             for pin in part.pins.iter().filter(|x| hidden_net(part, x).is_some()) {
-                let mut own = p.symbols().filter(|x| x.1.group() == s.group());
-                if s.unit > 0 && pin.unit > 0 && !own.any(|x| x.1.unit == pin.unit) {
+                if s.unit > 0 && pin.unit > 0 && !placed.contains(&(s.group(), pin.unit)) {
                     continue;
                 }
                 hidden.push(format!("{} ({})", pin.number, pin.name));

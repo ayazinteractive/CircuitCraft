@@ -2,14 +2,16 @@
 mod board;
 mod bus;
 mod erc;
+mod peers;
 pub use board::{ratsnest, update_board};
 pub use bus::bus_members;
 use bus::{Bus, Lines};
 use cc_geom::{place, strictly_inside};
 use cc_model::*;
 pub use erc::erc;
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+pub use peers::other_channels;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Net {
@@ -137,7 +139,7 @@ fn tree(p: &Project, findings: &mut Vec<Finding>) -> Tree {
                     ));
                     continue;
                 };
-                if let Entry::Vacant(e) = t.depth.entry(c.sheet) {
+                if let btree_map::Entry::Vacant(e) = t.depth.entry(c.sheet) {
                     e.insert(depth + 1);
                     parent.insert(c.sheet, id);
                     t.refs.insert((id, i));
@@ -243,30 +245,39 @@ fn at_the_drawing(p: &Project, all: Vec<Finding>) -> Vec<Finding> {
     }
     let uses = p.uses();
     let of: HashMap<SheetId, &Use> = uses.iter().map(|u| (u.id, u)).collect();
-    let mut symbols: HashMap<SymbolId, SymbolId> = HashMap::new();
-    let mut wires: HashMap<WireId, WireId> = HashMap::new();
+    let mut symbols: HashMap<SymbolId, (SymbolId, SheetId)> = HashMap::new();
+    let mut wires: HashMap<WireId, (WireId, SheetId)> = HashMap::new();
     for u in &uses {
         let Some(s) = p.sheets.get(&u.drawing) else {
             continue;
         };
-        symbols.extend(s.symbols.keys().map(|k| (u.symbol(*k), *k)));
-        wires.extend(s.wires.keys().map(|k| (u.wire(*k), *k)));
+        symbols.extend(s.symbols.keys().map(|k| (u.symbol(*k), (*k, u.id))));
+        wires.extend(s.wires.keys().map(|k| (u.wire(*k), (*k, u.id))));
     }
     let drawing = |id: SheetId| of.get(&id).map_or(id, |u| u.drawing);
     let mut out: Vec<(Finding, usize)> = Vec::new();
+    // What reads alike in several uses is one fault; twice in one use are two.
+    type Said = (String, Option<Pt>, Vec<Item>, String);
+    let mut same: HashMap<(Said, usize), usize> = HashMap::new();
+    let mut times: HashMap<(SheetId, Said), usize> = HashMap::new();
     for mut f in all {
         let mut places = Vec::new();
+        let mut message = f.message.clone();
+        let mut here: Option<SheetId> = None;
         for i in &mut f.subjects {
             match i {
                 Item::Symbol(s, id) => {
-                    *id = symbols.get(id).copied().unwrap_or(*id);
-                    *s = drawing(*s);
+                    let (own, u) = symbols.get(id).copied().unwrap_or((*id, *s));
+                    here = here.or(Some(u));
+                    (*s, *id) = (drawing(*s), own);
                 }
                 Item::Wire(s, id) => {
-                    *id = wires.get(id).copied().unwrap_or(*id);
-                    *s = drawing(*s);
+                    let (own, u) = wires.get(id).copied().unwrap_or((*id, *s));
+                    here = here.or(Some(u));
+                    (*s, *id) = (drawing(*s), own);
                 }
                 Item::Sheet(up, child) => {
+                    here = here.or(Some(*child));
                     let parent = drawing(*up);
                     let place = of.get(child).and_then(|u| u.parent);
                     let boxes = p.sheets.get(&parent).map(|s| &s.children);
@@ -274,17 +285,30 @@ fn at_the_drawing(p: &Project, all: Vec<Finding>) -> Vec<Finding> {
                     *child = own.map_or(*child, |c| c.sheet);
                     *up = parent;
                 }
+                Item::Net(n) => {
+                    message = message.replace(&n.0, "");
+                    continue;
+                }
                 _ => continue,
             }
             places.push(i.clone());
         }
-        let same = |x: &&mut (Finding, usize)| {
-            let there = x.0.subjects.iter().filter(|i| !matches!(i, Item::Net(_)));
-            x.0.code == f.code && x.0.at == f.at && !places.is_empty() && there.eq(&places)
+        let Some(here) = here else {
+            out.push((f, 1));
+            continue;
         };
-        match out.iter_mut().find(same) {
-            Some(x) => x.1 += 1,
-            None => out.push((f, 1)),
+        if let Some(u) = of.get(&here).filter(|u| !u.suffix.is_empty()) {
+            message = message.replace(&u.name, "").replace(&u.suffix, "");
+        }
+        let said = (f.code.clone(), f.at, places, message);
+        let nth = times.entry((here, said.clone())).or_default();
+        *nth += 1;
+        match same.entry((said, *nth)) {
+            Entry::Occupied(e) => out[*e.get()].1 += 1,
+            Entry::Vacant(e) => {
+                e.insert(out.len());
+                out.push((f, 1));
+            }
         }
     }
     let more = |(mut f, n): (Finding, usize)| {

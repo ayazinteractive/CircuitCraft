@@ -17,6 +17,8 @@ Designer in [ALTIUM.md](ALTIUM.md); where names differ from [CONTRACTS.md](CONTR
   channels. `Project::resolved()` writes every use out; parts are called `U1_CH2`, nets `CH2/FB`. A port `Repeat(IN)` is
   the bus `IN[1..n]`. The rules are at the top of `crates/cc-model/src/channels.rs`.
 - A port joins the wires of that name inside the child to whatever touches the port outside.
+- Net classes and rules name board nets. When a drawing gets more channels, a class or rule that held in all of them
+  reaches the new ones with the next board update; one given to some channels only stays that way.
 - Net labels are local to their sheet; ground and power ports are global. A net named only inside a child is called
   `<sheet>/<label>`; otherwise the parent's name wins.
 - Net name priority: `wire.net_name` > power port > "N001"… (deterministic).

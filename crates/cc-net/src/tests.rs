@@ -180,6 +180,9 @@ fn copper_follows_renamed_nets() {
     p.classes.insert(
         ClassId(1),
         NetClass {
+            soft_width: false,
+            soft_via: false,
+
             name: "x".into(),
             nets: vec![name("in")],
             limits: Limits::default(),
@@ -994,4 +997,73 @@ fn channels_without_an_end_are_refused() {
     let mut drawn = p;
     drawn.sheets.get_mut(&SheetId(3)).unwrap().paper = "A4".into();
     assert!(drawn.check_channels().is_err());
+}
+#[test]
+fn different_faults_of_one_symbol_are_all_said() {
+    let mut p = channels(2);
+    let amp = PartUnit::default();
+    let part = Part {
+        name: "DUAL".into(),
+        units: vec![amp.clone(), amp.clone(), amp],
+        ..samples::divider().parts.into_values().next().unwrap()
+    };
+    p.parts.insert(PartId(9), part);
+    let y = Symbol {
+        part: PartId(9),
+        designator: "U1".into(),
+        unit: 1,
+        ..samples::divider().symbols().next().unwrap().1.clone()
+    };
+    let ch = p.sheets.get_mut(&SheetId(2)).unwrap();
+    ch.symbols.insert(SymbolId(7), y);
+    let all = erc(&p).into_iter().filter(|f| f.code == "unit-missing");
+    let all: Vec<String> = all.map(|f| f.message).collect();
+    let want =
+        ["B", "C"].map(|u| format!("U1_CH1 unit {u} is not placed (and in 1 more channels)"));
+    assert_eq!(all, want);
+}
+#[test]
+fn a_design_that_would_not_end_or_fit_is_refused_at_once() {
+    // CH shows itself again, 64 times, under a long name.
+    let mut p = channels(64);
+    let again = Sheet {
+        name: "x".repeat(200),
+        same_as: Some(SheetId(2)),
+        ..Default::default()
+    };
+    p.sheets.insert(SheetId(3), again);
+    let mut inside = p.clone();
+    child(&mut inside, 2, 3, &[]);
+    assert_eq!(
+        inside.check_channels(),
+        Err("a sheet contains itself".into())
+    );
+    p.sheets.get_mut(&SheetId(3)).unwrap().name = "x".repeat(300);
+    assert!(p.check_channels().unwrap_err().contains("longer than"));
+
+    type Edit = fn(&mut Sheet);
+    let edits: [Edit; 5] = [
+        |s| s.junctions = vec![Pt::default(); 10_000],
+        |s| s.no_connects = vec![Pt::default(); 10_000],
+        |s| s.wires.values_mut().next().unwrap().path = vec![Pt::default(); 10_000],
+        |s| s.wires.values_mut().next().unwrap().net_name = Some("x".repeat(2_000_000)),
+        |s| {
+            let port = |n: usize| (format!("P{n}"), Pt::default());
+            s.children.push(SheetRef {
+                sheet: SheetId(4),
+                at: Pt::default(),
+                size: Pt::new(1, 1),
+                ports: (0..10_000).map(port).collect(),
+                repeat: 0,
+                channel: None,
+            });
+        },
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let mut p = channels(64);
+        add_sheet(&mut p, 4, "Sub", vec![]);
+        edit(p.sheets.get_mut(&SheetId(2)).unwrap());
+        let e = p.check_channels().expect_err(&i.to_string());
+        assert!(e.contains("the channels hold more than"), "{i}: {e}");
+    }
 }

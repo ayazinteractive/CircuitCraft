@@ -20,6 +20,10 @@ pub fn one_line(field: &str, name: &str) -> Res<()> {
     if name.chars().any(char::is_control) {
         return Err(bad(field, "A name must be a single line of text"));
     }
+    if name.chars().nth(MAX_NAME).is_some() {
+        let message = format!("A name must not be longer than {MAX_NAME} characters");
+        return Err(bad(field, message));
+    }
     Ok(())
 }
 pub fn no_slash(field: &str, name: &str) -> Res<()> {

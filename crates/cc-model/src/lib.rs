@@ -2,7 +2,7 @@
 mod arc;
 mod channels;
 pub use arc::{Circle, arc_of, flatten};
-pub use channels::{MAX_REPEAT, Use};
+pub use channels::{MAX_NAME, MAX_REPEAT, Use};
 pub mod io;
 mod measure;
 pub use measure::{Measure, Measurement};
@@ -427,6 +427,22 @@ pub struct NetClass {
     pub name: String,
     pub nets: Vec<NetName>,
     pub limits: Limits,
+    /// The width is only what new tracks get, as in KiCad; what is allowed comes from the areas and the board.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_width: bool,
+    /// The same for the via.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_via: bool,
+}
+impl NetClass {
+    /// The limits that copper is checked with.
+    pub fn firm(&self) -> Limits {
+        Limits {
+            width: self.limits.width.filter(|_| !self.soft_width),
+            via: self.limits.via.filter(|_| !self.soft_via),
+            ..self.limits.clone()
+        }
+    }
 }
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

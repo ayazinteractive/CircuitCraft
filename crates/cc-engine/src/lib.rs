@@ -117,6 +117,7 @@ impl Session {
         }
         let mut next = self.project.clone();
         let mut out = run::run(id, params, &mut next, self.revision + 1, access)?;
+        channels::sources_follow(id, &self.project, &mut next);
         layout::follow(id, &self.project, &mut next, &mut out)?;
         layout::redraw(&self.project, &mut next, &mut out);
         // These leave fresh fills behind.

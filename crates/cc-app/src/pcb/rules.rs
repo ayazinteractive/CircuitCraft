@@ -210,6 +210,19 @@ impl Draft {
     }
 }
 
+/// What a saved rule or class does not reach, if anything.
+pub(super) fn reach(v: &Value) -> Option<String> {
+    let names = |key: &str| {
+        let all = v[key].as_array().into_iter().flatten();
+        let all: Vec<&str> = all.filter_map(Value::as_str).collect();
+        (!all.is_empty()).then(|| all.join(", "))
+    };
+    let unknown = names("unknown_nets").map(|n| format!("No pin has these nets: {n}."));
+    let others = names("not_in_other_channels")
+        .map(|n| format!("It does not hold for the same net in other channels: {n}."));
+    let parts: Vec<String> = unknown.into_iter().chain(others).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
 fn save(s: &mut AppState, d: &mut Draft) -> bool {
     let (id, params) = match d.command() {
         Ok(c) => c,
@@ -221,6 +234,9 @@ fn save(s: &mut AppState, d: &mut Draft) -> bool {
     let Some(v) = s.run(id, params) else {
         return false;
     };
+    if let Some(text) = reach(&v) {
+        s.warn(text);
+    }
     let new = v["id"].as_str().map(String::from);
     let t = match d.target {
         Target::Rule(old) => Target::Rule(new.and_then(|n| n.try_into().ok()).or(old)),
@@ -518,6 +534,16 @@ mod tests {
     use super::*;
     fn net(n: &str) -> NetName {
         NetName(n.into())
+    }
+    #[test]
+    fn a_rule_says_what_it_does_not_reach() {
+        assert_eq!(super::reach(&json!({"id": "1"})), None);
+        let v = json!({"unknown_nets": ["X"], "not_in_other_channels": ["CH2/HV", "CH3/HV"]});
+        let text = super::reach(&v).unwrap();
+        assert!(
+            text.contains('X') && text.contains("CH2/HV, CH3/HV"),
+            "{text}"
+        );
     }
     #[test]
     fn stored_rule_survives_an_edit_unchanged() {
