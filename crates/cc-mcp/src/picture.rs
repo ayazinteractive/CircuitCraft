@@ -4,7 +4,7 @@ use cc_engine::CommandError;
 use resvg::{tiny_skia, usvg};
 use serde_json::{Value, json};
 
-const SIZE: u64 = 1200;
+pub const SIZE: u64 = 1200;
 
 /// Splits the tool's arguments into those of `view.svg` and the longer side of the image in pixels.
 pub fn split(args: &Value) -> Outcome<(Value, u64)> {

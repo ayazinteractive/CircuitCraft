@@ -2,12 +2,13 @@
 //! The app runs the commands through its own permission gate; this module only carries them.
 use crate::{Host, MAX_MESSAGE, Outcome};
 use cc_engine::CommandError;
+use cc_model::Cancel;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 /// Environment variable that carries the token, so it never shows on the command line.
@@ -41,6 +42,8 @@ fn read_line(r: &mut impl BufRead) -> io::Result<Option<Value>> {
 pub struct Request {
     pub commands: Vec<(String, Value)>,
     pub batch: bool,
+    /// Cancelled when the agent no longer wants the answer or is gone.
+    pub cancel: Cancel,
     reply: Sender<Outcome<Vec<Value>>>,
 }
 impl Request {
@@ -123,20 +126,37 @@ fn serve(stream: TcpStream, token: &str, tx: &Sender<Request>, wake: &dyn Fn()) 
     writeln!(out, "{}", json!({"ok": true}))?;
     input.get_ref().set_read_timeout(None)?;
     while let Some(v) = read_line(&mut input)? {
+        if v["cancel"] == true {
+            // It crossed with the answer.
+            continue;
+        }
         let result = serde_json::from_value(v["commands"].clone())
             .map_err(|e| fault("invalid_params", e.to_string()))
             .and_then(|commands| {
                 let (reply, answer) = channel();
                 let batch = v["batch"] == true;
                 let closed = || fault("closed", "The app dropped the request without answering; check that it is still open and try again");
-                tx.send(Request {
+                let cancel = Cancel::default();
+                let request = Request {
                     commands,
                     batch,
+                    cancel: cancel.clone(),
                     reply,
-                })
-                .map_err(|_| closed())?;
+                };
+                tx.send(request).map_err(|_| closed())?;
                 wake();
-                answer.recv().map_err(|_| closed())?
+                loop {
+                    match answer.recv_timeout(Duration::from_millis(20)) {
+                        Ok(r) => return r,
+                        Err(RecvTimeoutError::Disconnected) => return Err(closed()),
+                        Err(RecvTimeoutError::Timeout) => {
+                            if !cancel.is_cancelled() && unwanted(&mut input) {
+                                cancel.cancel();
+                                wake();
+                            }
+                        }
+                    }
+                }
             });
         let line = match result {
             Ok(v) => json!({"ok": v}),
@@ -147,10 +167,29 @@ fn serve(stream: TcpStream, token: &str, tx: &Sender<Request>, wake: &dyn Fn()) 
     Ok(())
 }
 
+/// Did the agent cancel the call that runs, or go away? Never waits.
+fn unwanted(input: &mut BufReader<TcpStream>) -> bool {
+    if input.buffer().is_empty() {
+        let stream = input.get_ref();
+        let quiet = stream
+            .set_nonblocking(true)
+            .and_then(|()| stream.peek(&mut [0]));
+        let _ = stream.set_nonblocking(false);
+        match quiet {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+            Ok(1..) => {}
+            _ => return true,
+        }
+    }
+    // The only thing an agent says while it waits.
+    !matches!(read_line(input), Ok(Some(v)) if v["cancel"] != true)
+}
+
 /// The side that sends commands to the running app.
 pub struct Remote {
     input: BufReader<TcpStream>,
     out: TcpStream,
+    cancel: Cancel,
 }
 impl Remote {
     pub fn connect(addr: &str, token: &str) -> Result<Self, String> {
@@ -165,18 +204,50 @@ impl Remote {
             writeln!(out, "{}", json!({"token": token}))?;
             let mut input = BufReader::new(out.try_clone()?);
             match read_line(&mut input)? {
-                Some(v) if v["ok"] == true => Ok(Remote { input, out }),
+                Some(v) if v["ok"] == true => Ok(Remote {
+                    input,
+                    out,
+                    cancel: Cancel::default(),
+                }),
                 _ => Err(io::Error::other("the app rejected the token")),
             }
         };
         open().map_err(|e| format!("Could not connect to CircuitCraft: {e}. Check that the app is open and the address and token are current"))
     }
+    /// The next line from the app. Passes a cancellation on and still waits, for the app always answers.
+    fn wait(&mut self) -> io::Result<Value> {
+        let mut told = false;
+        let mut buf = Vec::new();
+        self.out.set_read_timeout(Some(Duration::from_millis(50)))?;
+        loop {
+            let room = (MAX_MESSAGE.saturating_sub(buf.len())) as u64;
+            let got = self.input.by_ref().take(room).read_until(b'\n', &mut buf);
+            match got {
+                Ok(_) if buf.last() == Some(&b'\n') => {
+                    return serde_json::from_slice(&buf).map_err(io::Error::other);
+                }
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "the app closed the connection; reopen it and reconnect",
+                    ));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+            if !told && self.cancel.is_cancelled() {
+                writeln!(self.out, "{}", json!({"cancel": true}))?;
+                told = true;
+            }
+        }
+    }
     fn send(&mut self, cmds: &[(String, Value)], batch: bool) -> Outcome<Vec<Value>> {
         let mut ask = || -> io::Result<Value> {
             writeln!(self.out, "{}", json!({"commands": cmds, "batch": batch}))?;
-            read_line(&mut self.input)?.ok_or_else(|| {
-                io::Error::other("the app closed the connection; reopen it and reconnect")
-            })
+            self.wait()
         };
         let mut v = ask().map_err(|e| fault("disconnected", e.to_string()))?;
         if let Value::Array(a) = v["ok"].take() {
@@ -198,6 +269,9 @@ impl Host for Remote {
     }
     fn batch(&mut self, cmds: &[(String, Value)]) -> Outcome<Vec<Value>> {
         self.send(cmds, true)
+    }
+    fn stop_with(&mut self, cancel: Cancel) {
+        self.cancel = cancel;
     }
 }
 
@@ -235,5 +309,88 @@ mod tests {
         assert_eq!(ok, Ok(json!(7)));
         assert_eq!(no.unwrap_err().code, "refused");
         assert_eq!(closed.unwrap_err().code, "closed");
+    }
+    fn next(server: &Server) -> Request {
+        loop {
+            if let Some(r) = server.try_recv() {
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn gone(r: &Request) {
+        let began = std::time::Instant::now();
+        while !r.cancel.is_cancelled() {
+            assert!(began.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[test]
+    fn a_call_ends_with_whoever_asked_for_it() {
+        let server = Server::start(|| {}).unwrap();
+        let (addr, token) = (server.addr().to_string(), server.token().to_owned());
+        let mut r = Remote::connect(&addr, &token).unwrap();
+        let cancel = Cancel::default();
+        r.stop_with(cancel.clone());
+        let agent = std::thread::spawn(move || {
+            let first = r.execute("route.auto", &json!({}));
+            r.stop_with(Cancel::default());
+            // The connection is still in step after a cancellation.
+            (first, r.execute("net.list", &json!({})))
+        });
+        let job = next(&server);
+        assert!(!job.cancel.is_cancelled());
+        cancel.cancel();
+        gone(&job);
+        job.answer(Err(fault("cancelled", "Cancelled")));
+        let job = next(&server);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!job.cancel.is_cancelled());
+        job.answer(Ok(vec![json!(1)]));
+        let (first, second) = agent.join().unwrap();
+        assert_eq!(first.unwrap_err().code, "cancelled");
+        assert_eq!(second, Ok(json!(1)));
+        // An agent that is killed in the middle of a call.
+        let mut raw = TcpStream::connect(&addr).unwrap();
+        writeln!(
+            raw,
+            "{}\n{}",
+            json!({"token": token}),
+            json!({"commands": [["route.auto", {}]]})
+        )
+        .unwrap();
+        let job = next(&server);
+        drop(raw);
+        gone(&job);
+    }
+    #[test]
+    fn several_agents_get_their_own_answers() {
+        let server = Server::start(|| {}).unwrap();
+        let (addr, token) = (server.addr().to_string(), server.token().to_owned());
+        // One that never says anything does not hold up the others.
+        let _silent = TcpStream::connect(&addr).unwrap();
+        let agents: Vec<_> = (0..8)
+            .map(|n| {
+                let (addr, token) = (addr.clone(), token.clone());
+                std::thread::spawn(move || {
+                    let mut r = Remote::connect(&addr, &token).unwrap();
+                    (0..50).all(|i| {
+                        let v = json!({"n": n, "i": i});
+                        r.execute("x", &v) == Ok(v)
+                    })
+                })
+            })
+            .collect();
+        for _ in 0..400 {
+            let r = next(&server);
+            let v = r.commands[0].1.clone();
+            r.answer(Ok(vec![v]));
+        }
+        assert!(agents.into_iter().all(|a| a.join().unwrap()));
+        // After the app is gone, a call fails at once instead of waiting.
+        let mut late = Remote::connect(&addr, &token).unwrap();
+        drop(server);
+        assert_eq!(late.execute("x", &json!({})).unwrap_err().code, "closed");
+        assert!(Remote::connect(&addr, &token).is_err());
     }
 }
