@@ -228,6 +228,7 @@ fn special_pads_and_bodies() {
         back: false,
         locked: false,
         nets: BTreeMap::new(),
+        not_fitted: false,
     };
     b.footprints.insert(FootprintId(1), placed);
     let s = write_pcb(&Project {
@@ -384,6 +385,7 @@ fn writes_board() {
                 back,
                 locked: false,
                 nets: BTreeMap::from([("2".into(), NetName("A\"1".into()))]),
+                not_fitted: false,
             },
         );
     }
@@ -536,7 +538,9 @@ fn boards_of_several_versions() {
  (dimension (type aligned) (layer "User.1") (pts (xy 0 0) (xy 10 0)) (height 3) (style (thickness 0.1) (arrow_length 1) (extension_height 0.5) (extension_offset 0)) (gr_text "10 mm" (at 5 2) (layer "User.1") (effects (font (size 1 1)))))
  (strange 1))"#;
     let out = open_board(old).unwrap();
-    let b = out.project.board.unwrap();
+    let again = write_pcb(&out.project).unwrap();
+    assert!(again.contains("exclude_from_pos_files dnp"));
+    let b = out.project.board.as_ref().unwrap();
     let f = b.footprints.values().next().unwrap();
     assert_eq!(
         (f.designator.as_str(), f.back, f.rot),
@@ -592,8 +596,10 @@ fn boards_of_several_versions() {
             .any(|d| d.kind == bar && d.layer == LayerId(50))
     );
     let all = out.warnings.join("\n");
+    // Kept without a symbol.
+    assert!(f.not_fitted && cc_fab::pick_place_csv(&out.project).lines().count() == 1);
+    assert!(!all.contains("dnp"), "{all}");
     for word in [
-        "dnp",
         "zone_connect",
         "Nope",
         "vias, pads",
@@ -882,4 +888,98 @@ fn not_fitted_parts_are_marked_on_the_board() {
         said.contains("not fitted on the board") && !said.contains("attribute"),
         "{said}"
     );
+}
+
+#[test]
+fn rules_for_places_and_nets_come_back() {
+    let net = |n: &str| NetName(n.into());
+    let gap = |c: i64| Limits {
+        clearance: Some(Nm(c)),
+        ..Default::default()
+    };
+    let square =
+        |x: f64| [(x, 0.0), (x + 9.0, 0.0), (x + 9.0, 9.0), (x, 9.0)].map(|(x, y)| Pt::mm(x, y));
+    let mut p = open_board(
+        r#"(kicad_pcb (layers (0 "F.Cu" signal) (31 "B.Cu" signal)) (net 1 "/A") (net 2 "B") (net 3 "it's")
+ (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 1)) (segment (start 0 5) (end 1 5) (width 0.2) (layer "F.Cu") (net 2))
+ (segment (start 0 9) (end 1 9) (width 0.2) (layer "F.Cu") (net 3)))"#,
+    )
+    .unwrap()
+    .project;
+    let fine = Limits {
+        width: Some((Nm::mm(0.1), Nm::mm(0.15), Nm::mm(3.0))),
+        via: Some((Nm::mm(0.5), Nm::mm(0.25))),
+        annular: Some(Nm::mm(0.11)),
+        ..gap(100_000)
+    };
+    let pair = Limits {
+        pair_gap: Some(Nm::mm(0.15)),
+        ..gap(150_000)
+    };
+    let mut all = vec![
+        ("BGA \"x\"", Scope::Area(square(0.0).to_vec()), fine),
+        (
+            "High voltage",
+            Scope::Area(square(20.0).to_vec()),
+            gap(500_000),
+        ),
+        ("Clock", Scope::Net(net("it's")), gap(300_000)),
+        ("USB", Scope::Pair(net("/A"), net("B")), pair),
+    ];
+    for (name, scope, limits) in all.clone() {
+        let name = name.into();
+        let rule = Rule {
+            name,
+            scope,
+            limits,
+        };
+        p.rules.insert(RuleId::new(), rule);
+    }
+    let class = NetClass {
+        name: "Fine".into(),
+        nets: vec![net("B")],
+        limits: gap(180_000),
+    };
+    p.classes.insert(ClassId(1), class);
+    let base = Limits {
+        width: Some((Nm::mm(0.15), Nm::mm(0.25), Nm::mm(5.0))),
+        ..gap(200_000)
+    };
+    let (board, rules) = (write_pcb(&p).unwrap(), write_rules(&p, &base));
+    assert!(own_rules(&rules) && !own_rules(&rules.replace("0.5mm", "0.4mm")));
+    let pro = r#"{"net_settings": {"classes": [{"name": "Default", "clearance": 0.2}, {"name": "Fine", "clearance": 0.18}],
+ "netclass_patterns": [{"netclass": "Fine", "pattern": "B"}]}}"#;
+    let open = |rules: &str| {
+        open_files(&[
+            ("p.kicad_pro", pro),
+            ("p.kicad_pcb", &board),
+            ("p.kicad_dru", rules),
+        ])
+        .unwrap()
+    };
+    let back = open(&rules);
+    let said = back.warnings.join("\n");
+    assert!(!said.contains("rule"), "{said}\n{rules}");
+    assert!(back.project.board.unwrap().drawings.is_empty());
+    let mut found: Vec<_> = back.project.rules.into_values().collect();
+    let whole = found.iter().position(|r| r.scope == Scope::All).unwrap();
+    assert_eq!(found.remove(whole).limits, base);
+    all[0].0 = "BGA _x_";
+    all.sort_by_key(|r| r.0);
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    let found: Vec<_> = found
+        .iter()
+        .map(|r| (r.name.as_str(), r.scope.clone(), r.limits.clone()))
+        .collect();
+    assert_eq!(found, all);
+    // Without the rules the areas are only drawings; what has no counterpart is told.
+    let other = open(
+        "(version 1)\n# (rule no)\n(rule edge (constraint edge_clearance (min 1mm)))\n(rule top (layer outer) (constraint clearance (min 1mm)))\n(rule odd (condition \"A.Width > 1mm\") (constraint clearance (min 1mm)))\n(rule gone (condition \"A.NetName == 'Q*'\") (constraint clearance (min 1mm)))",
+    );
+    assert!(!other.project.board.unwrap().drawings.is_empty());
+    assert_eq!(other.project.rules.len(), 1);
+    let said = other.warnings.join("\n");
+    for word in [": edge", ": top", ": odd", ": gone", "drawn as lines"] {
+        assert!(said.contains(word), "{word} is missing in {said}");
+    }
 }

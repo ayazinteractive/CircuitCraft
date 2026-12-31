@@ -12,12 +12,14 @@ mod art;
 mod courtyard;
 pub mod impedance;
 mod nets;
+mod print;
 mod teardrop;
 mod thermal;
 use area::{Area, Solid, strictest};
 pub use art::{Art, art};
 pub use cc_fab::common::{bare_hole, drilled};
 pub use nets::{PAIR_FANOUT, PAIR_GAP_TOLERANCE, PAIR_UNCOUPLED};
+pub use print::{SILK_HEIGHT, SILK_PEN};
 pub use teardrop::TEARDROP;
 pub use thermal::THERMAL_GAP;
 
@@ -247,6 +249,7 @@ fn merge(hi: &Limits, lo: &Limits) -> Limits {
         annular: hi.annular.or(lo.annular),
         pair_gap: hi.pair_gap.or(lo.pair_gap),
         length: hi.length.or(lo.length),
+        mask: hi.mask.or(lo.mask),
     }
 }
 fn finding(code: &str, message: String, at: Pt, subjects: Vec<Item>) -> Finding {
@@ -426,6 +429,7 @@ impl Drc {
                 annular: Some(Nm(130_000)),
                 pair_gap: Some(Nm(200_000)),
                 length: None,
+                mask: Some(Nm(100_000)),
             },
         );
         let reach = nets
@@ -685,6 +689,10 @@ impl Drc {
         one(a).max(one(b))
     }
 
+    /// The limits outside every area, net and class, with the defaults filled in.
+    pub fn board_limits(&self) -> &Limits {
+        &self.base
+    }
     /// Every field is set on return (with defaults); `length` has no default. Where areas overlap, the strictest holds.
     pub fn limits_for(&self, net: Option<&NetName>, _layer: LayerId, at: Pt) -> Limits {
         let own = net.and_then(|n| self.nets.get(n)).cloned();
@@ -720,6 +728,7 @@ impl Drc {
         courtyard::check(b, cancel, &mut out);
         self.check_pairs(cancel, &mut out);
         self.check_lengths(b, &mut out);
+        self.check_print(b, cancel, &mut out);
         if cancel.is_cancelled() {
             return out;
         }
@@ -1155,6 +1164,7 @@ mod tests {
                 back,
                 locked: false,
                 nets: [("1".to_string(), NetName("B".into()))].into(),
+                not_fitted: false,
             };
             p.board
                 .as_mut()
@@ -1277,6 +1287,7 @@ mod tests {
             back: false,
             locked: false,
             nets: [("1".to_string(), NetName("B".into()))].into(),
+            not_fitted: false,
         }
     }
     fn pad(shape: PadShape, size: Pt, drill: Option<Drill>) -> Pad {

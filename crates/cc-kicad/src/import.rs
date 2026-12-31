@@ -1,6 +1,6 @@
 //! Opens a KiCad project: schematic, board and the rules of the project file.
 use crate::sexp::S;
-use crate::{pcb, sch};
+use crate::{dru, pcb, sch};
 use cc_model::*;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -221,12 +221,23 @@ pub fn import(path: &Path, host: &Host) -> Result<Import, String> {
             "",
         );
     }
+    let areas = board.as_mut().map(|b| std::mem::take(&mut b.areas));
+    let areas = areas.unwrap_or_default();
     project.board = board.map(|b| b.board);
-    rules(&mut project, &settings, &nets, &raw, &flags, &mut log);
-    if (host.read)(&path.with_extension("kicad_dru"))
-        .is_ok_and(|t| t.is_some_and(|t| t.contains("(rule")))
-    {
-        log.note("custom design rules (.kicad_dru) are not imported", "");
+    let names = rules(&mut project, &settings, &nets, &raw, &flags, &mut log);
+    let used = match read("kicad_dru") {
+        Ok(Some(t)) => dru::read_rules(&t, &mut project, &areas, &names, &mut log),
+        Ok(None) => BTreeSet::new(),
+        Err(e) => {
+            log.note("custom rules (.kicad_dru) cannot be read", &e);
+            BTreeSet::new()
+        }
+    };
+    if let Some(b) = &mut project.board {
+        let left = areas.into_iter().enumerate();
+        for (_, a) in left.filter(|(i, a)| a.free && !used.contains(i)) {
+            pcb::unused_area(b, a.ring, &mut log);
+        }
     }
     for other in ["kicad_pcb", "kicad_sch"] {
         if kind != "kicad_pro" && kind != other && read(other).is_ok_and(|t| t.is_some()) {
@@ -281,15 +292,15 @@ fn link(b: &mut pcb::Read, p: &Project, symbols: &HashMap<String, SymbolId>, log
     }
 }
 
-/// The model keeps "not fitted" on the symbol.
-fn not_fitted(b: &pcb::Read, p: &mut Project, log: &mut Log) {
-    for f in b.absent.iter().filter_map(|id| b.board.footprints.get(id)) {
+/// "Not fitted" is kept on the symbol; a part without one keeps it itself.
+fn not_fitted(b: &mut pcb::Read, p: &mut Project, log: &mut Log) {
+    for id in &b.absent {
+        let Some(f) = b.board.footprints.get_mut(id) else {
+            continue;
+        };
         let mut all = p.sheets.values_mut().flat_map(|s| &mut s.symbols);
         match all.find(|(id, _)| Some(**id) == f.symbol) {
-            None => log.note(
-                "part marked as not fitted (dnp) has no symbol to keep that, it counts as fitted",
-                &f.designator,
-            ),
+            None => f.not_fitted = true,
             Some((_, y)) if y.fields.get("dnp").is_some_and(|v| v == "yes") => {}
             Some((_, y)) => {
                 y.fields.insert("dnp".into(), "yes".into());
@@ -398,7 +409,7 @@ fn rename(b: &mut Board, nets: &[NetPins], log: &mut Log) -> BTreeMap<String, Ve
 }
 
 /// `*` and `?` as in file names.
-fn matches(pattern: &str, text: &str) -> bool {
+pub(crate) fn matches(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     // reach[i]: the pattern so far fits the first i characters.
     let mut reach = vec![false; t.len() + 1];
@@ -416,7 +427,7 @@ fn matches(pattern: &str, text: &str) -> bool {
     }
     reach.last() == Some(&true)
 }
-/// Net classes and board rules of the project file.
+/// Net classes and board rules of the project file. Returns every name each net goes by.
 fn rules(
     p: &mut Project,
     settings: &Value,
@@ -424,7 +435,7 @@ fn rules(
     raw: &BTreeMap<String, Vec<String>>,
     flags: &[(SheetId, Pt, String)],
     log: &mut Log,
-) {
+) -> BTreeMap<String, Vec<String>> {
     let mm = |v: &Value| v.as_f64().filter(|v| *v > 0.0 && *v < 1e4).map(Nm::mm);
     let board = &settings["board"]["design_settings"]["rules"];
     let least = |k: &str| mm(&board[k]);
@@ -543,6 +554,7 @@ fn rules(
             annular: None,
             pair_gap: get("diff_pair_gap"),
             length: None,
+            mask: None,
         }
     };
     let mut classes = Vec::new();
@@ -611,6 +623,7 @@ fn rules(
             "",
         );
     }
+    names
 }
 #[cfg(test)]
 mod tests {

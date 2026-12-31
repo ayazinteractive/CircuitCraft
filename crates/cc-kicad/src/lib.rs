@@ -1,4 +1,5 @@
 //! KiCad formats; written only from published documentation.
+mod dru;
 mod footprint;
 mod import;
 mod pcb;
@@ -8,6 +9,7 @@ mod symbol;
 use cc_fab::common;
 use cc_model::*;
 use common::bridged;
+pub use dru::{own_rules, write_rules};
 pub use footprint::{pad_count, parse_footprint};
 pub use import::{Host, Import, NetPins, import};
 use sexp::S;
@@ -48,6 +50,8 @@ const TECH: [&str; 27] = [
 ];
 /// Zones from this priority on are teardrops; the same number as `cc_drc::TEARDROP`, which this crate cannot see.
 const TEARDROP: u32 = 1_000_000;
+/// A rule area that bans nothing.
+const ZONE_FREE: &str = "(keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints allowed))";
 fn layer_name(l: LayerId) -> Result<String, String> {
     match l.0 {
         0 => Ok("F.Cu".into()),
@@ -390,7 +394,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
             .filter(|l| l.kind == LayerKind::Copper)
             .map(|l| l.id),
     );
-    for l in copper.into_iter().chain((32..59).map(LayerId)) {
+    for l in copper.iter().copied().chain((32..59).map(LayerId)) {
         let kind = if l.0 < 32 { "signal" } else { "user" };
         let _ = writeln!(o, "({} {} {kind})", l.0, q(&layer_name(l)?));
     }
@@ -404,7 +408,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
     let absent = cc_fab::not_fitted(p);
     for (id, at) in common::designators(b) {
         if let Some(f) = b.footprints.get(&id) {
-            let fitted = f.symbol.is_none_or(|s| !absent.contains(&s));
+            let fitted = cc_fab::is_fitted(f, &absent);
             footprint(&mut o, f, at, &nets, value(p, f), fitted)?;
         }
     }
@@ -485,6 +489,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
             pts(&z.outline)
         );
     }
+    o += &dru::write_areas(p, &copper)?;
     o.push_str(")\n");
     Ok(o)
 }

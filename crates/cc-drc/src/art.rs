@@ -14,6 +14,8 @@ pub struct Art {
     pub pts: Vec<Pt>,
     pub closed: bool,
     pub r: f64,
+    /// A stroke of a letter.
+    pub text: bool,
 }
 impl Art {
     pub(crate) fn shape(&self) -> Shape {
@@ -45,16 +47,35 @@ fn pieces(d: &Drawing) -> Vec<(Vec<Pt>, bool, f64)> {
             } else {
                 height.0 / 100 * 15
             };
-            cc_fab::font::strokes(text, *at, *height, *rot, d.layer == B_CU)
-                .iter()
-                .map(|s| (flatten(s), false, pen(width)))
-                .collect()
+            cc_fab::font::strokes(
+                text,
+                *at,
+                *height,
+                *rot,
+                [B_CU, B_SILK, B_MASK].contains(&d.layer),
+            )
+            .iter()
+            .map(|s| (flatten(s), false, pen(width)))
+            .collect()
         }
+    }
+}
+/// The outer layer on which a drawing or a pad ends up when its part is on the back.
+pub(crate) fn other_side(l: LayerId, back: bool) -> LayerId {
+    match l {
+        F_CU if back => B_CU,
+        B_CU if back => F_CU,
+        F_MASK | B_MASK | F_SILK | B_SILK if back => LayerId(l.0 ^ 1),
+        _ => l,
     }
 }
 /// All drawn copper of the board.
 pub fn art(b: &Board) -> Vec<Art> {
-    let make = |item: &Item, layer| {
+    art_on(b, |l| l <= B_CU)
+}
+/// Everything that is drawn on some of the layers.
+pub(crate) fn art_on(b: &Board, on: impl Fn(LayerId) -> bool) -> Vec<Art> {
+    let make = |item: &Item, layer, text| {
         let item = item.clone();
         move |(pts, closed, r)| Art {
             item: item.clone(),
@@ -63,12 +84,14 @@ pub fn art(b: &Board) -> Vec<Art> {
             pts,
             closed,
             r,
+            text,
         }
     };
     let mut out = Vec::new();
-    for (id, d) in b.drawings.iter().filter(|(_, d)| d.layer <= B_CU) {
+    for (id, d) in b.drawings.iter().filter(|(_, d)| on(d.layer)) {
         let item = Item::BoardShape(*id);
-        out.extend(pieces(d).into_iter().map(make(&item, d.layer)));
+        let text = matches!(d.kind, DrawingKind::Text { .. });
+        out.extend(pieces(d).into_iter().map(make(&item, d.layer, text)));
     }
     let mut copper: Vec<LayerId> = b
         .layers
@@ -80,11 +103,11 @@ pub fn art(b: &Board) -> Vec<Art> {
     copper.dedup();
     for (id, f) in &b.footprints {
         let mut own: Vec<Art> = Vec::new();
-        for d in f.footprint.drawings.iter().filter(|d| d.layer <= B_CU) {
+        for d in f.footprint.drawings.iter().filter(|d| on(d.layer)) {
             // On the back the copper layers swap from the outside in.
             let layer = match copper.iter().position(|l| *l == d.layer) {
                 Some(i) if f.back => copper[copper.len() - 1 - i],
-                _ => d.layer,
+                _ => other_side(d.layer, f.back),
             };
             let mut d = Drawing { layer, ..d.clone() };
             let text = if let DrawingKind::Text { at, rot, .. } = &mut d.kind {
@@ -104,7 +127,7 @@ pub fn art(b: &Board) -> Vec<Art> {
                 points.for_each(|p| *p = place(*p, f.at, f.rot, f.back));
             }
             let item = Item::Footprint(*id);
-            own.extend(parts.into_iter().map(make(&item, layer)));
+            own.extend(parts.into_iter().map(make(&item, layer, text)));
         }
         join_pads(f, &mut own);
         out.extend(own);
@@ -247,6 +270,7 @@ mod tests {
             nets: [("1", "A"), ("2", "B")]
                 .map(|(k, n)| (k.to_string(), NetName(n.into())))
                 .into(),
+            not_fitted: false,
         }
     }
 

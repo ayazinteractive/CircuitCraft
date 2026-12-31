@@ -1,4 +1,5 @@
 //! Boards (`.kicad_pcb`).
+use crate::dru::Named;
 use crate::import::{Log, clean, expand};
 use crate::sexp::{self, S};
 use crate::{TEARDROP, angle, flip, footprint, hidden, layer_id, layer_ids, map_pts, points};
@@ -13,6 +14,8 @@ pub(crate) struct Read {
     /// Marked as not fitted.
     pub absent: Vec<FootprintId>,
     pub info: BTreeMap<String, String>,
+    /// For the custom rules.
+    pub areas: Vec<Named>,
 }
 /// Net numbers of formats before KiCad 10, which has only names.
 struct Nets<'a>(HashMap<&'a str, &'a str>);
@@ -58,6 +61,7 @@ pub(crate) fn read(
     let nets = Nets(root.all("net").map(|n| (n.arg(1), n.arg(2))).collect());
     let mut links = Vec::new();
     let mut absent = Vec::new();
+    let mut areas = Vec::new();
     let base = match root.get("setup") {
         Some(s) => footprint::margin(s, PadMargin::default())?,
         None => PadMargin::default(),
@@ -121,7 +125,7 @@ pub(crate) fn read(
                     log.rest("via", item, &all, "");
                     b.vias.insert(ViaId::new(), via);
                 }
-                "zone" => zone(item, &nets, &known, &mut b, log)?,
+                "zone" => zone(item, &nets, &known, &mut b, &mut areas, log)?,
                 "dimension" => dimension(item, &mut b)?,
                 "table" => {
                     for cell in item.get("cells").map_or(&[][..], S::items) {
@@ -181,6 +185,7 @@ pub(crate) fn read(
         links,
         absent,
         info: crate::sch::info(&root, vars, log),
+        areas,
     })
 }
 fn draw(b: &mut Board, mut d: Drawing) {
@@ -513,6 +518,7 @@ fn placed(s: &S, base: PadMargin, nets: &Nets, log: &mut Log) -> Result<(Placed,
         back,
         locked: locked(s),
         nets: found,
+        not_fitted: false,
     };
     Ok((placed, path))
 }
@@ -522,6 +528,7 @@ fn zone(
     nets: &Nets,
     known: &BTreeSet<LayerId>,
     b: &mut Board,
+    areas: &mut Vec<Named>,
     log: &mut Log,
 ) -> Result<(), String> {
     let net = match s.get("net_name").map(|n| n.arg(1)) {
@@ -575,29 +582,18 @@ fn zone(
     }
     layers.retain(|l| l.0 <= B_CU.0);
     let keepout = s.get("keepout");
+    let name = s.get("name").map_or("", |n| n.arg(1));
+    let mut free = false;
     if let Some(k) = keepout {
         let items = ["tracks", "vias", "pads", "copperpour"];
         let no = |n: &&str| k.get(n).is_some_and(|v| v.arg(1) == "not_allowed");
         let count = items.iter().filter(|n| no(n)).count();
-        if count == 0 {
-            log.note(
-                "rule area without a copper ban is drawn as lines only",
-                &whom,
-            );
-            for w in crate::ring(outline, false) {
-                let (layer, width) = (LayerId(40), Nm(100_000));
-                draw(
-                    b,
-                    Drawing {
-                        layer,
-                        width,
-                        kind: w,
-                    },
-                );
-            }
+        free = count == 0;
+        if free && name.is_empty() {
+            unused_area(b, outline, log);
             return Ok(());
         }
-        if count < items.len() {
+        if count > 0 && count < items.len() {
             let free: Vec<_> = items.iter().filter(|n| !no(n)).copied().collect();
             log.note(&format!("keepout now also bans {}", free.join(", ")), &whom);
         }
@@ -606,6 +602,17 @@ fn zone(
         {
             log.note("keepout no longer bans footprints", &whom);
         }
+    }
+    if !name.is_empty() {
+        areas.push(Named {
+            name: name.into(),
+            ring: outline.clone(),
+            free,
+            partly: known.iter().any(|l| l.0 <= B_CU.0 && !layers.contains(l)),
+        });
+    }
+    if free {
+        return Ok(());
     }
     let teardrop = s.get("attr").is_some_and(|a| a.get("teardrop").is_some());
     let priority: u32 = s
@@ -651,6 +658,15 @@ fn zone(
     };
     b.zones.insert(ZoneId::new(), zone);
     Ok(())
+}
+/// A rule area that no rule uses.
+pub(crate) fn unused_area(b: &mut Board, ring: Vec<Pt>, log: &mut Log) {
+    let what = "rule area without a copper ban is drawn as lines only";
+    log.note(what, "");
+    for kind in crate::ring(ring, false) {
+        let (layer, width) = (LayerId(40), Nm(100_000));
+        draw(b, Drawing { layer, width, kind });
+    }
 }
 fn text_box(s: &S, vars: &BTreeMap<String, String>, b: &mut Board) -> Result<(), String> {
     let ring = match s.get("pts") {

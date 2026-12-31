@@ -171,7 +171,7 @@ fn step(p: &Project, access: &Access, parts: bool, vias: bool) -> Res<cc_step::E
         name: cc_fab::title(p),
         parts,
         vias,
-        fitted: &|f| f.symbol.is_none_or(|s| !off.contains(&s)),
+        fitted: &|f| cc_fab::is_fitted(f, &off),
         locate: cc_library::model_file,
         cancel: &access.cancel,
     };
@@ -436,26 +436,106 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
         Err(e) if e.code == "cancelled" => return Err(e),
         Err(e) => left_out.push(format!("{name}: {}", e.message)),
     }
-    let pcb = cc_kicad::write_pcb(p).map_err(failed)?;
-    add(&format!("{}.kicad_pcb", file_name(p)), pcb.into_bytes());
-    let file = format!("{}.kicad_pro", file_name(p));
-    files.push((file.clone(), kicad_project(p, &drc, &file).into_bytes()));
+    for (kind, text) in kicad_files(p, &drc, &file_name(p))? {
+        files.push((format!("{}.{kind}", file_name(p)), text.into_bytes()));
+    }
+    if p.panel.is_some() {
+        match crate::panel::files(p, q.force) {
+            Ok((_, made)) => {
+                let made = made.into_iter().map(|(n, b)| (format!("panel/{n}"), b));
+                files.extend(made);
+            }
+            Err(e) if q.force => left_out.push(format!("panel: {}", e.message)),
+            Err(e) => return Err(e),
+        }
+    }
     let text = readme(p, &drc, &files, &left_out, &state)?;
     files.push(("README.txt".into(), text.into_bytes()));
     stop(access)?;
 
     let dir = access.check(&q.path)?;
-    let folders = ["gerber", "assembly", "docs", "fab"];
+    let folders = [
+        "gerber",
+        "assembly",
+        "docs",
+        "fab",
+        "panel/gerber",
+        "panel/assembly",
+        "panel/docs",
+    ];
     let mut out = write_folder(access, &dir, files, &folders, q.overwrite)?;
     out["left_out"] = json!(left_out);
     Ok(out)
 }
+/// The board for KiCad, and beside it the rules its check needs, by extension.
+fn kicad_files(p: &Project, drc: &cc_drc::Drc, stem: &str) -> Res<[(&'static str, String); 3]> {
+    Ok([
+        ("kicad_pcb", cc_kicad::write_pcb(p).map_err(failed)?),
+        (
+            "kicad_pro",
+            kicad_project(p, drc, &format!("{stem}.kicad_pro")),
+        ),
+        ("kicad_dru", cc_kicad::write_rules(p, drc.board_limits())),
+    ])
+}
+/// Did we write this file, and has neither KiCad nor anybody else changed it since?
+fn made_here(kind: &str, text: &str) -> bool {
+    if kind == "kicad_dru" {
+        return cc_kicad::own_rules(text);
+    }
+    // KiCad adds its own sections as soon as it saves the project.
+    let keys = |v: &Value| -> Vec<String> {
+        let all = v.as_object().into_iter().flatten();
+        all.map(|(k, _)| k.clone()).collect()
+    };
+    serde_json::from_str::<Value>(text).is_ok_and(|v| {
+        keys(&v) == ["board", "meta", "net_settings"] && keys(&v["board"]) == ["design_settings"]
+    })
+}
+pub(crate) fn kicad(q: PickP, p: &Project, access: &Access) -> Res<Value> {
+    board(p)?;
+    let path = access.check(&q.path)?;
+    if ["kicad_pro", "kicad_dru"]
+        .iter()
+        .any(|k| path.with_extension(k) == path)
+    {
+        return Err(bad(
+            "path",
+            "The board is a .kicad_pcb file; the others are written beside it",
+        ));
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let [(_, pcb), beside @ ..] = kicad_files(p, &cc_drc::Drc::new(p), &stem)?;
+    let (mut files, mut kept) = (Vec::new(), Vec::new());
+    for (kind, text) in beside {
+        let file = access.check(&path.with_extension(kind))?;
+        let free = file.symlink_metadata().is_err();
+        let ours = || std::fs::read_to_string(&file).is_ok_and(|t| made_here(kind, &t));
+        if free || q.overwrite || ours() {
+            files.push((file, text.into_bytes()));
+        } else {
+            kept.push(file);
+        }
+    }
+    write_all(&[(path.clone(), pcb.into_bytes())], q.overwrite)?;
+    write_all(&files, true)?;
+    let mut written = vec![path];
+    written.extend(files.into_iter().map(|f| f.0));
+    let mut out = json!({"files": written});
+    if !kept.is_empty() {
+        out["kept"] = json!(kept);
+        out["note"] = json!(
+            "The files in kept were not made here, or were changed since, so KiCad checks with the rules in them; pass overwrite: true to replace them"
+        );
+    }
+    Ok(out)
+}
 /// Our design rules for KiCad: without them its check uses its own limits and reports copper that keeps ours.
 fn kicad_project(p: &Project, drc: &cc_drc::Drc, file: &str) -> String {
-    let own = drc.limits_for(None, F_CU, Pt::default());
+    let own = drc.board_limits();
     let all: Vec<&Limits> = (p.rules.values().map(|r| &r.limits))
         .chain(p.classes.values().map(|c| &c.limits))
-        .chain([&own])
+        .chain([own])
         .collect();
     let least = |f: &dyn Fn(&Limits) -> Option<Nm>| all.iter().filter_map(|l| f(l)).min();
     let mm = |v: Option<Nm>| v.unwrap_or_default().to_mm();
@@ -485,7 +565,7 @@ fn kicad_project(p: &Project, drc: &cc_drc::Drc, file: &str) -> String {
             "diff_pair_width": mm(width),
         })
     };
-    let mut classes = vec![class("Default", &own, i32::MAX as usize)];
+    let mut classes = vec![class("Default", own, i32::MAX as usize)];
     let mut patterns = Vec::new();
     for (k, c) in p.classes.values().enumerate() {
         classes.push(class(&c.name, &c.limits, k));
@@ -501,6 +581,13 @@ fn kicad_project(p: &Project, drc: &cc_drc::Drc, file: &str) -> String {
 }
 fn about(name: &str) -> String {
     let layer = |rest: &str| rest.trim_end_matches(".gbr").replace('-', " ");
+    if let Some(inner) = name.strip_prefix("panel/") {
+        return match inner {
+            "gerber/v-score.gbr" => "Panel: lines to score, on both sides".into(),
+            "docs/panel.pdf" => "Panel: drawing with dimensions".into(),
+            _ => format!("Panel: {}", about(inner)),
+        };
+    }
     match name {
         n if n.starts_with("assembly/bom") && n.ends_with(".csv") => "Bill of materials for spreadsheets".into(),
         n if n.starts_with("assembly/bom") => "Bill of materials for reading and printing".into(),
@@ -521,6 +608,7 @@ fn about(name: &str) -> String {
         "gerber/drill-npth.drl" => "Holes without plating".into(),
         "gerber/drill-pth.drl" => "Plated holes through the whole board".into(),
         n if n.ends_with(".kicad_pcb") => "Board for KiCad 8 or later".into(),
+        n if n.ends_with(".kicad_dru") => "Rules for areas and single nets for KiCad".into(),
         n if n.ends_with(".kicad_pro") => "KiCad project with the design rules and net classes".into(),
         n => match n.strip_prefix("gerber/") {
             Some(l) if l.starts_with("copper-L") => {
@@ -709,6 +797,7 @@ mod tests {
             "assembly/bom.html",
             "docs/schematic.pdf",
             "divider.kicad_pcb",
+            "divider.kicad_dru",
             "fab/ipc-d-356a.ipc",
             "fab/ipc-2581.xml",
             "fab/odb.tgz",
@@ -726,6 +815,21 @@ mod tests {
         ] {
             assert!(readme.contains(text), "{text}\n{readme}");
         }
+        // A panel comes along in a folder of its own.
+        s.execute("panel.set", &json!({"rows": 2, "columns": 2}))
+            .unwrap();
+        let r = go(&mut s, json!({"overwrite": true})).unwrap();
+        let names = r["files"].to_string();
+        for f in [
+            "panel/gerber/copper-L1.gbr",
+            "panel/gerber/v-score.gbr",
+            "panel/docs/panel.pdf",
+        ] {
+            assert!(names.contains(f) && out.join(f).exists(), "{f}: {names}");
+        }
+        let readme = std::fs::read_to_string(out.join("README.txt")).unwrap();
+        assert!(readme.contains("Panel: Copper layer 1"), "{readme}");
+        s.execute("panel.remove", &json!({})).unwrap();
         // The title names the files; an open edge leaves out what cannot be written, and says so.
         let mut p = (**s.project()).clone();
         p.info.insert("title".into(), "Front/end".into());
@@ -955,6 +1059,100 @@ mod tests {
         assert_eq!(of("Fine")["track_width"], of("Default")["track_width"]);
         let want = json!([{"netclass": "Fine", "pattern": net}]);
         assert_eq!(v["net_settings"]["netclass_patterns"], want);
+    }
+    #[test]
+    fn the_board_for_kicad_brings_its_rules() {
+        let d = dir("kicad-one");
+        let mut s = routed();
+        s.execute("pour.fill", &json!({})).unwrap();
+        let path = d.0.join("b.kicad_pcb");
+        let beside = |k: &str| path.with_extension(k);
+        let v = json!({"path": path});
+        let r = s.execute("export.kicad_pcb", &v).unwrap();
+        assert_eq!(r["files"].as_array().unwrap().len(), 3);
+        assert!(r.get("kept").is_none());
+        // Our own files are replaced, the board only if asked.
+        assert_eq!(
+            s.execute("export.kicad_pcb", &v).unwrap_err().code,
+            "exists"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let r = s.execute("export.kicad_pcb", &v).unwrap();
+        assert!(r.get("kept").is_none());
+        // Changed by KiCad and by hand.
+        let pro = std::fs::read_to_string(beside("kicad_pro")).unwrap();
+        let mut theirs: Value = serde_json::from_str(&pro).unwrap();
+        theirs["erc"] = json!({});
+        std::fs::write(beside("kicad_pro"), theirs.to_string()).unwrap();
+        let dru = std::fs::read_to_string(beside("kicad_dru")).unwrap();
+        std::fs::write(beside("kicad_dru"), format!("{dru}# mine\n")).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let r = s.execute("export.kicad_pcb", &v).unwrap();
+        assert_eq!(r["kept"], json!([beside("kicad_pro"), beside("kicad_dru")]));
+        let kept = std::fs::read_to_string(beside("kicad_dru")).unwrap();
+        assert!(kept.ends_with("# mine\n"));
+        let v = json!({"path": path, "overwrite": true});
+        let r = s.execute("export.kicad_pcb", &v).unwrap();
+        assert!(r.get("kept").is_none());
+        assert_eq!(std::fs::read_to_string(beside("kicad_dru")).unwrap(), dru);
+        for wrong in ["kicad_pro", "kicad_dru"] {
+            let v = json!({"path": beside(wrong), "overwrite": true});
+            let e = s.execute("export.kicad_pcb", &v).unwrap_err();
+            assert_eq!(e.code, "invalid_params");
+        }
+        // The mask limit is one for the whole board.
+        for (scope, good) in [(json!("All"), true), (json!({"Net": "0"}), false)] {
+            let v = json!({"name": "Mask", "scope": scope, "limits": {"mask": 80000}});
+            assert_eq!(s.execute("rule.set", &v).is_ok(), good);
+        }
+    }
+    /// A looser area gives no false errors in KiCad, a stricter one is enforced there; both survive the way back.
+    #[test]
+    fn kicad_checks_the_areas() {
+        let program = "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli";
+        let d = dir("kicad-areas");
+        for (board, area) in [(200_000, 5_000_000), (5_000_000, 200_000)] {
+            let mut s = routed();
+            let ring = [(-5.0, -5.0), (200.0, -5.0), (200.0, 200.0), (-5.0, 200.0)];
+            let ring = ring.map(|(x, y)| Pt::mm(x, y));
+            for (name, scope, gap) in [
+                ("Board", json!("All"), board),
+                ("Dense", json!({"Area": ring}), area),
+            ] {
+                let v = json!({"name": name, "scope": scope, "limits": {"clearance": gap}});
+                s.execute("rule.set", &v).unwrap();
+            }
+            s.execute("pour.fill", &json!({})).unwrap();
+            let gaps = |s: &mut Session| {
+                let r = s.execute("drc.run", &json!({})).unwrap();
+                let all = r["findings"].as_array().unwrap().iter();
+                all.filter(|f| f["code"] == "clearance").count()
+            };
+            let ours = gaps(&mut s);
+            assert_eq!(ours > 0, area > board);
+            let path = d.0.join("b.kicad_pcb");
+            let v = json!({"path": path, "overwrite": true});
+            s.execute("export.kicad_pcb", &v).unwrap();
+            let mut back = Session::new(Project::default());
+            back.execute("project.import_kicad", &json!({"path": path}))
+                .unwrap();
+            assert_eq!(gaps(&mut back), ours);
+            if !Path::new(program).exists() {
+                println!("SKIPPED: kicad-cli is missing");
+                continue;
+            }
+            let report = d.0.join("r.json");
+            let done = std::process::Command::new(program)
+                .args(["pcb", "drc", "--format", "json", "-o"])
+                .args([&report, &path])
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+            let r: Value = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            let all = r["violations"].as_array().unwrap().iter();
+            let theirs = all.filter(|v| v["type"] == "clearance").count();
+            assert_eq!(theirs > 0, area > board, "{r}");
+        }
     }
     #[test]
     fn outputs_name_their_variant() {

@@ -1163,6 +1163,8 @@ fn page_items(
             }
         }
         w.sheet.children.push(SheetRef {
+            repeat: 0,
+            channel: None,
             sheet: pages[child].id,
             at,
             size,

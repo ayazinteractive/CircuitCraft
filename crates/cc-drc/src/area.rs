@@ -38,6 +38,7 @@ pub(crate) fn strictest(a: &Limits, b: &Limits) -> Limits {
         annular: a.annular.max(b.annular),
         pair_gap: a.pair_gap.or(b.pair_gap),
         length: a.length.or(b.length),
+        mask: a.mask.or(b.mask),
     }
 }
 
