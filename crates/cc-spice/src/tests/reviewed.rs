@@ -29,7 +29,12 @@ fn a_run_that_never_ends_is_stopped_before_it_fills_the_disk() {
         &Cancel::default(),
     )
     .unwrap_err();
-    assert!(e.contains("results") && e.contains("connect"), "{e}");
+    // ngspice for Windows sees by itself that the memory is too small.
+    let itself = cfg!(windows) && e.contains("memory required");
+    assert!(
+        itself || e.contains("results") && e.contains("connect"),
+        "{e}"
+    );
     assert!(started.elapsed() < Duration::from_secs(60));
     // Of a study not every run is tried.
     let p = samples::divider();

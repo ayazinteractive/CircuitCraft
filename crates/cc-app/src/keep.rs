@@ -436,12 +436,11 @@ impl Claims {
             .map(fs::create_dir_all);
         // Without emptying it: Windows refuses that for a locked file.
         let open = |p: &PathBuf| {
-            let mut o = File::options();
-            o.write(true).create(true).truncate(false);
-            // Read and write, but not delete: nobody can put another file in its place, which `holds` could not tell.
-            #[cfg(windows)]
-            std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 3);
-            o.open(p)
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
         };
         let lock = place.as_ref().and_then(|p| open(p).ok());
         // A program that is just being started holds our locks too until it runs, so one that was let go may look taken.
