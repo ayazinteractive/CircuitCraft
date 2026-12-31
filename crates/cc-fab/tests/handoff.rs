@@ -23,6 +23,7 @@ fn two() -> Project {
 }
 fn pad(n: &str, x: f64, y: f64, rot: i32, size: (f64, f64), shape: PadShape) -> Pad {
     Pad {
+        margin: Default::default(),
         number: n.into(),
         at: Pt::mm(x, y),
         rot: Angle(rot),

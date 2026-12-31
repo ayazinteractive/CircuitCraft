@@ -273,10 +273,9 @@ fn on_board(s: &AppState) -> Option<(FootprintId, Pt)> {
     let [id] = symbols(&s.schematic.selected)[..] else {
         return None;
     };
-    let board = s.session.project().board.as_ref()?;
-    let mut all = board.footprints.iter();
-    all.find(|(_, f)| f.symbol == Some(id))
-        .map(|(k, f)| (*k, f.at))
+    let p = s.session.project();
+    let id = p.footprint_of(id)?;
+    Some((id, p.board.as_ref()?.footprints.get(&id)?.at))
 }
 fn show_on_board(s: &mut AppState) {
     let Some((id, at)) = on_board(s) else {
@@ -341,6 +340,7 @@ fn set_tool(s: &mut AppState, tool: &str) {
     c.tool = tool.into();
     c.draft.clear();
     (c.ghost, c.ghost_part, c.ghost_sheet, c.source) = (None, None, None, None);
+    (c.ghost_unit, c.ghost_name, c.ghost_rest) = (0, None, false);
     c.name.clear();
 }
 /// Starts placing: `id` is a project part id, the name of a built-in part or "Library:Symbol".
@@ -365,11 +365,50 @@ fn pick(s: &mut AppState, id: &str, footprint: Option<String>) {
         Ok((key, part)) => {
             set_tool(s, "place");
             s.schematic.ghost = Some(key);
+            // The units come one after the other.
+            s.schematic.ghost_unit = part.unit_count().min(1);
             s.schematic.ghost_part = Some(part);
             s.schematic.ghost_rot = Angle(0);
             s.schematic.source = Some((id.into(), footprint));
         }
         Err(e) => s.notice = Some(e),
+    }
+}
+/// The units of the part that a component does not have yet.
+fn free_units(p: &Project, part: PartId, name: &str) -> Vec<u8> {
+    let count = p.parts.get(&part).map_or(0, Part::unit_count);
+    let own = p.symbols().filter(|x| x.1.group() == Some((part, name)));
+    let own: BTreeSet<u8> = own.map(|x| x.1.unit).collect();
+    (1..=count).filter(|u| !own.contains(u)).collect()
+}
+/// Starts placing the units a component still lacks.
+fn place_rest(s: &mut AppState, part: PartId, name: &str) {
+    let p = s.session.project().clone();
+    let Some(unit) = free_units(&p, part, name).first().copied() else {
+        return;
+    };
+    pick(s, &String::from(part), None);
+    s.schematic.ghost_unit = unit;
+    s.schematic.ghost_name = Some(name.into());
+    s.schematic.ghost_rest = true;
+}
+/// After a placement, an undo or a delete: which unit hangs at the pointer now.
+fn sync_ghost(s: &mut AppState) {
+    let c = &s.schematic;
+    let (Some(part), Some(name)) = (c.ghost, c.ghost_name.clone()) else {
+        return;
+    };
+    let p = s.session.project();
+    let free = free_units(p, part, &name);
+    let there = p.symbols().any(|x| x.1.group() == Some((part, &name)));
+    if there && free.contains(&c.ghost_unit) {
+        return;
+    }
+    match free.first().filter(|_| there) {
+        Some(unit) => s.schematic.ghost_unit = *unit,
+        None if s.schematic.ghost_rest => set_tool(s, "select"),
+        // The next one is a component of its own.
+        None => (s.schematic.ghost_unit, s.schematic.ghost_name) = (1, None),
     }
 }
 /// Puts the part at the pointer on the sheet: one undo step, whatever it takes.
@@ -396,12 +435,24 @@ fn place(s: &mut AppState, sheet: SheetId, part: PartId, at: Pt, rot: Angle) {
             s.schematic.source = None;
         }
     }
-    let q = json!({"part": id, "at": at, "rot": rot, "sheet": sheet});
+    let unit = s.schematic.ghost_unit;
+    let mut q = json!({"part": id, "at": at, "rot": rot, "sheet": sheet, "unit": unit});
+    if let Some(name) = &s.schematic.ghost_name {
+        q["designator"] = name.as_str().into();
+    }
     let placed = s.run("schematic.place", q);
+    if let Some(v) = placed.as_ref().filter(|_| unit > 0) {
+        // A part from the library or a file has the project's id only now.
+        let id = serde_json::from_value(v["id"].clone()).ok();
+        let y = s.session.project().symbols().find(|x| Some(x.0) == id);
+        s.schematic.ghost = y.map(|x| x.1.part).or(s.schematic.ghost);
+        s.schematic.ghost_name = v["designator"].as_str().map(Into::into);
+    }
     if let (Some(v), Some(f)) = (&placed, footprint) {
         let q = json!({"ids": [v["id"]], "footprint": f});
         s.run("schematic.set_footprint", q);
     }
+    sync_ghost(s);
     if s.session.undo_depth() > depth + 1 {
         s.session.squash(depth);
     }
@@ -630,7 +681,7 @@ fn keys(ui: &egui::Ui, s: &mut AppState, l: &mut Local) {
         action(s, "delete");
     }
     if take(Modifiers::NONE, Key::F) {
-        s.schematic.fitted = false;
+        (s.schematic.fitted, s.schematic.page) = (false, false);
     }
     if l.active && s.schematic.tool == "select" {
         let items = movable(&s.schematic.selected);
@@ -650,7 +701,7 @@ fn go_to(s: &mut AppState, id: SheetId) {
     s.schematic.sheet = id;
     s.schematic.selected.clear();
     s.schematic.draft.clear();
-    s.schematic.fitted = false;
+    (s.schematic.fitted, s.schematic.page) = (false, false);
 }
 fn number(v: Nm, mil: bool) -> String {
     if mil {
@@ -754,7 +805,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         }
         Some("unit") => l.mil = !l.mil,
         Some("grid") => s.prefs.schematic_grid = !s.prefs.schematic_grid,
-        Some("fit") => s.schematic.fitted = false,
+        Some("fit") => (s.schematic.fitted, s.schematic.page) = (false, false),
         // Variants are chosen and changed in the parts table.
         Some("variant") => set_tool(s, "table"),
         _ => {}
@@ -781,6 +832,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     });
     dock::right(ui, "schematic.right", |ui| props::show(ui, s, l, &derived));
 
+    sync_ghost(s);
     // The docks may have changed it, and a new paper is fitted only once.
     let p = shown(l, s.session.project());
     let canvas = ui.available_rect_before_wrap();

@@ -192,30 +192,6 @@ fn map_pts(k: &mut DrawingKind, f: impl Fn(Pt) -> Pt) {
     }
 }
 
-/// (left top, right bottom)
-fn bounds(k: &DrawingKind) -> Option<(Pt, Pt)> {
-    let mut all = Vec::new();
-    match k {
-        DrawingKind::Seg(Seg::Line { a, b }) => all.extend([*a, *b]),
-        DrawingKind::Seg(Seg::Arc { a, mid, b }) => all.extend([*a, *mid, *b]),
-        DrawingKind::Circle { c, r } => {
-            let r = Pt { x: *r, y: *r };
-            all.extend([*c - r, *c + r]);
-        }
-        DrawingKind::Text { at, .. } => all.push(*at),
-        DrawingKind::Poly(p) => all.extend(&p.outer),
-    }
-    Some((
-        Pt {
-            x: all.iter().map(|p| p.x).min()?,
-            y: all.iter().map(|p| p.y).min()?,
-        },
-        Pt {
-            x: all.iter().map(|p| p.x).max()?,
-            y: all.iter().map(|p| p.y).max()?,
-        },
-    ))
-}
 /// `(hide yes)`, or the bare word in older files; for texts it may stand in the effects.
 fn hidden(s: &S) -> bool {
     let own = |s: &S| {
@@ -619,9 +595,20 @@ fn footprint(
                     .map(|i| format!(" (net {i} {})", q(&n.0)))
             })
             .unwrap_or_default();
+        let m = p.margin;
+        let mut margin = String::new();
+        for (key, v) in [
+            ("solder_mask_margin", m.mask.to_mm()),
+            ("solder_paste_margin", m.paste.to_mm()),
+            ("solder_paste_margin_ratio", m.paste_ratio),
+        ] {
+            if v != 0.0 {
+                let _ = write!(margin, " ({key} {v})");
+            }
+        }
         let _ = writeln!(
             o,
-            "(pad {} {kind} {shape} (at {} {}) (size {}){drill} (layers {}){extra}{net})",
+            "(pad {} {kind} {shape} (at {} {}) (size {}){drill} (layers {}){extra}{margin}{net})",
             q(&p.number),
             xy(local(p.at)),
             deg(file_rot + turn(p.rot.0)),

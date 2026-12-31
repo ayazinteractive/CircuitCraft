@@ -67,7 +67,27 @@ pub(super) fn run(
     let double = resp.double_clicked();
     let mut by = None;
     let mut hint = Vec::new();
+    s.guides.clear();
     match s.tool.as_str() {
+        "place" => {
+            let part = s.selected.first().and_then(|i| locate(b, i));
+            if let Some((from, to)) = part.zip(at) {
+                let raw = to - from;
+                let off = in_line(b, s, raw, s.snap(to) - from);
+                by = Some(off);
+                s.cursor = Some(from + off);
+                if resp.clicked() {
+                    out.push(Event::Click(from + off));
+                }
+            }
+            let name = s.selected.first().and_then(|i| match i {
+                Item::Footprint(id) => Some(b.footprints.get(id)?.designator.as_str()),
+                _ => None,
+            });
+            hint.push(format!("Click to place {}", name.unwrap_or("the part")));
+            hint.push("R: rotate   F: flip   Esc: stop".into());
+            hint.extend(trouble(b, s));
+        }
         "track" => {
             if let Some((raw, to)) = click {
                 track(b, s, raw, to, double, tol, out);
@@ -220,7 +240,7 @@ fn pick(
     s.slide = None;
     match (&s.drag, at) {
         (Some(Drag::Move { from, anchor }), Some(c)) => {
-            by = Some(s.snap(*anchor + c - *from) - *anchor);
+            by = Some((c - *from, s.snap(*anchor + c - *from) - *anchor));
         }
         (Some(Drag::Slide { from, anchor, item }), Some(c)) => {
             let by = s.snap(*anchor + c - *from) - *anchor;
@@ -233,6 +253,7 @@ fn pick(
         }
         _ => {}
     }
+    let by = by.map(|(raw, by)| in_line(b, s, raw, by));
     if resp.drag_stopped_by(PointerButton::Primary) {
         match s.drag.take() {
             Some(Drag::Move { .. }) => {
@@ -276,7 +297,13 @@ fn pick(
         }
     }
     let Some(c) = at else { return by };
-    if resp.clicked() {
+    // Cmd+click shows the whole net, and everything else steps back.
+    if resp.clicked()
+        && ui.input(|i| i.modifiers.command)
+        && let Some(n) = net_at(b, c, tol, s)
+    {
+        select(s, Some(Item::Net(n)), out);
+    } else if resp.clicked() {
         let item = hit(b, c, tol, s).or_else(|| zone_at(b, c, s));
         match item {
             Some(i) if shift => match s.selected.iter().position(|x| *x == i) {
@@ -403,6 +430,72 @@ fn reach_layer(b: &Board, s: &mut State, at: Option<Pt>, tol: f64) {
         s.active = l.id;
     }
 }
+/// Why the parts being moved should not stay there.
+fn trouble(b: &Board, s: &State) -> Vec<String> {
+    let names: Vec<_> = (s.overlaps.iter())
+        .filter(|id| !s.selected.contains(&Item::Footprint(**id)))
+        .filter_map(|id| Some(b.footprints.get(id)?.designator.as_str()))
+        .take(3)
+        .collect();
+    let mut out = Vec::new();
+    if !names.is_empty() {
+        out.push(format!("Lies on {}", names.join(", ")));
+    }
+    out.extend(s.clashes.first().map(|f| f.message.clone()));
+    out
+}
+/// Puts the moved parts in line with a neighbour that is less than half a grid step away, and shows that line.
+fn in_line(b: &Board, s: &mut State, raw: Pt, by: Pt) -> Pt {
+    let own = |id: &FootprintId| s.selected.contains(&Item::Footprint(*id));
+    let picked = b.footprints.iter().filter(|x| own(x.0));
+    let boxes = picked.map(|x| fp_bounds(x.1));
+    let Some(me) = bounds(boxes.flat_map(|r| [r.0, r.1])) else {
+        return by;
+    };
+    let most = if s.grid.0 > 0 { s.grid.0 } else { super::GRID } / 2;
+    let others: Vec<_> = (b.footprints.iter())
+        .filter(|x| !own(x.0) && !x.1.footprint.pads.is_empty())
+        .map(|x| fp_bounds(x.1))
+        .collect();
+    let mut out = by;
+    let mut lines = Vec::new();
+    for flat in [true, false] {
+        // Along the axis, and across it.
+        let u = |p: Pt| if flat { p.x.0 } else { p.y.0 };
+        let v = |p: Pt| if flat { p.y.0 } else { p.x.0 };
+        let marks = |r: (Pt, Pt)| [u(r.0), (u(r.0) + u(r.1)) / 2, u(r.1)];
+        let mut best: Option<(i64, i64, i64, (Pt, Pt))> = None;
+        for o in &others {
+            // The nearest neighbour counts, up to 20 mm away.
+            let (lo, hi) = (v(me.0) + v(raw), v(me.1) + v(raw));
+            let far = (v(o.0) - hi).max(lo - v(o.1)).max(0);
+            if far > 20_000_000 {
+                continue;
+            }
+            for (mine, theirs) in marks(me).into_iter().zip(marks(*o)) {
+                let to = theirs - mine;
+                if (to - u(raw)).abs() <= most && best.is_none_or(|b| far < b.0) {
+                    best = Some((far, to, theirs, *o));
+                }
+            }
+        }
+        if let Some((_, to, at, o)) = best {
+            if flat {
+                out.x = Nm(to);
+            } else {
+                out.y = Nm(to);
+            }
+            lines.push((flat, at, o));
+        }
+    }
+    for (flat, at, o) in lines {
+        let v = |p: Pt| if flat { p.y.0 } else { p.x.0 };
+        let (lo, hi) = (v(me.0 + out).min(v(o.0)), v(me.1 + out).max(v(o.1)));
+        let point = |c: i64| if flat { Pt::new(at, c) } else { Pt::new(c, at) };
+        s.guides.push((point(lo - 500_000), point(hi + 500_000)));
+    }
+    out
+}
 fn drag_hint(b: &Board, s: &State, by: Option<Pt>) -> Vec<String> {
     let move_by = |by: Pt| format!("dx {}  dy {}", mm(by.x.0 as f64), mm(by.y.0 as f64));
     match (&s.drag, by, &s.slide) {
@@ -420,6 +513,7 @@ fn drag_hint(b: &Board, s: &State, by: Option<Pt>) -> Vec<String> {
                     q.y.to_mm()
                 ));
             }
+            out.extend(trouble(b, s));
             out
         }
         (.., Some(q)) => match q.via {

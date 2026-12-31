@@ -4,7 +4,7 @@ use crate::{Access, CommandError, board_ops, library, outputs, rules, sheets, tr
 use cc_model::*;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -103,7 +103,8 @@ params! {
     PathP { path: PathBuf }
     WriteP { path: PathBuf, #[serde(default)] overwrite: bool }
     Delete { items: Vec<Item> }
-    Place { part: String, at: Pt, rot: Option<Angle>, designator: Option<String>, value: Option<String>, sheet: Option<SheetId> }
+    Place { part: String, at: Pt, rot: Option<Angle>, designator: Option<String>, value: Option<String>, sheet: Option<SheetId>, #[serde(default)] unit: u8 }
+    SetUnit { id: SymbolId, unit: u8 }
     MoveSymbol { id: SymbolId, to: Pt }
     SymbolP { id: SymbolId }
     WireP { path: Vec<Pt>, net_name: Option<String>, sheet: Option<SheetId> }
@@ -213,7 +214,7 @@ pub(crate) fn pins(p: &Project, sheet: SheetId) -> Vec<(PinRef, Pt)> {
     };
     let mut out = Vec::new();
     for (id, sym) in &s.symbols {
-        for pin in p.parts.get(&sym.part).iter().flat_map(|x| &x.pins) {
+        for pin in p.shown_part(sym).iter().flat_map(|x| &x.pins) {
             let r = PinRef {
                 symbol: *id,
                 pin: pin.number.clone(),
@@ -434,7 +435,7 @@ fn find_pin(p: &Project, name: &str, field: &str) -> Res<(SheetId, PinRef, Pt)> 
         .ok_or_else(|| bad(field, "Pin must look like R1.1 (designator.pin)"))?;
     for (sheet, s) in &p.sheets {
         for (id, sym) in s.symbols.iter().filter(|(_, x)| x.designator == des) {
-            let part = p.parts.get(&sym.part).ok_or_else(|| missing("part"))?;
+            let part = p.shown_part(sym).ok_or_else(|| missing("part"))?;
             let found = part
                 .pins
                 .iter()
@@ -449,6 +450,17 @@ fn find_pin(p: &Project, name: &str, field: &str) -> Res<(SheetId, PinRef, Pt)> 
                 return Ok((*sheet, r, at));
             }
         }
+    }
+    // The pin may be on a unit that is not on any sheet.
+    let part = p.symbols().find(|x| x.1.designator == des);
+    let part = part.and_then(|x| p.parts.get(&x.1.part));
+    let open =
+        part.and_then(|x| Some((x, x.pins.iter().find(|y| y.number == pin || y.name == pin)?)));
+    if let Some((part, pin)) = open {
+        let unit = part.unit_title(pin.unit);
+        let message =
+            format!("{name} is on unit {unit}, which is not placed; place that unit first");
+        return Err(bad(field, message));
     }
     Err(CommandError {
         field: Some(field.into()),
@@ -472,6 +484,114 @@ pub(crate) fn check_designator(p: &Project, d: &str, field: &str) -> Res<()> {
         ));
     }
     Ok(())
+}
+/// All symbols of the components these symbols belong to: what is true for a component is true for each of its units.
+pub(crate) fn whole(p: &Project, ids: impl IntoIterator<Item = SymbolId>) -> BTreeSet<SymbolId> {
+    let leads = p.leads();
+    let ids: BTreeSet<SymbolId> = ids.into_iter().collect();
+    let wanted: BTreeSet<_> = ids.iter().filter_map(|id| leads.get(id)).collect();
+    let all = leads.iter().filter(|x| wanted.contains(x.1)).map(|x| *x.0);
+    // One that does not exist stays, so that the command can say so.
+    all.chain(ids.iter().copied()).collect()
+}
+/// May these units of `part` be called `d`? A name in use is fine if it is a component that lacks them.
+pub(crate) fn check_join(p: &Project, d: &str, part: PartId, units: &[u8], field: &str) -> Res<()> {
+    let own: Vec<&Symbol> = p
+        .symbols()
+        .map(|x| x.1)
+        .filter(|s| s.designator == d)
+        .collect();
+    let lacks = |s: &&Symbol| s.part == part && s.group().is_some() && !units.contains(&s.unit);
+    if own.is_empty() || units.contains(&0) || !own.iter().all(lacks) {
+        return check_designator(p, d, field);
+    }
+    Ok(())
+}
+/// Gives a component another name, or makes it part of the component that has that name.
+pub(crate) fn rename_component(p: &mut Project, id: SymbolId, d: &str, field: &str) -> Res<()> {
+    let own = p.component(id);
+    let units: Vec<&Symbol> = p
+        .symbols()
+        .filter(|x| own.contains(&x.0))
+        .map(|x| x.1)
+        .collect();
+    let Some(first) = units.first().filter(|s| s.designator != d) else {
+        return Ok(());
+    };
+    let numbers: Vec<u8> = units.iter().map(|s| s.unit).collect();
+    check_join(p, d, first.part, &numbers, field)?;
+    // One component has one set of fields: that of the one that is already there.
+    let there = p.symbols().find(|x| x.1.designator == d).map(|x| x.0);
+    each(p, &own, |s| s.designator = d.into());
+    if let Some(there) = there {
+        copy_component(p, there, &own);
+    }
+    Ok(())
+}
+pub(crate) fn each(p: &mut Project, ids: &[SymbolId], mut f: impl FnMut(&mut Symbol)) {
+    let all = p.sheets.values_mut().flat_map(|s| &mut s.symbols);
+    all.filter(|x| ids.contains(x.0)).for_each(|x| f(x.1));
+}
+/// Fields, model and variants of a new unit are those of its component.
+pub(crate) fn copy_component(p: &mut Project, from: SymbolId, to: &[SymbolId]) {
+    let Some((_, old)) = p.symbols().find(|x| x.0 == from) else {
+        return;
+    };
+    let old = old.clone();
+    each(p, to, |s| {
+        s.fields.clone_from(&old.fields);
+        s.spice_override.clone_from(&old.spice_override);
+    });
+    for v in p.variants.values_mut() {
+        let fields = v.fields.get(&from).cloned();
+        let absent = v.not_fitted.contains(&from);
+        for id in to {
+            match &fields {
+                Some(f) => v.fields.insert(*id, f.clone()),
+                None => v.fields.remove(id),
+            };
+            if absent {
+                v.not_fitted.insert(*id);
+            } else {
+                v.not_fitted.remove(id);
+            }
+        }
+    }
+}
+fn check_unit(part: &Part, unit: u8) -> Res<()> {
+    let n = part.unit_count();
+    if unit > n {
+        let has = if n == 0 {
+            "is in one piece".into()
+        } else {
+            format!("has {n} units")
+        };
+        return Err(bad("unit", format!("{} {has}", part.name)));
+    }
+    Ok(())
+}
+fn set_unit(next: &mut Arc<Project>, q: SetUnit) -> Res<Value> {
+    let own = next.component(q.id);
+    let sheet = sheet_of(next, q.id)?;
+    let s = &next.sheets[&sheet].symbols[&q.id];
+    let part = next.parts.get(&s.part).ok_or_else(|| missing("part"))?;
+    check_unit(part, q.unit)?;
+    if s.unit == q.unit {
+        return Ok(json!({}));
+    }
+    let taken = |x: (SymbolId, &Symbol)| own.contains(&x.0) && x.1.unit == q.unit;
+    if next.symbols().any(taken) {
+        let unit = part.unit_title(q.unit);
+        return Err(bad(
+            "unit",
+            format!("{} unit {unit} is already placed", s.designator),
+        ));
+    }
+    if q.unit == 0 && own.len() > 1 {
+        let message = "Delete the other units of this component first";
+        return Err(bad("unit", message));
+    }
+    edit_symbol(next, q.id, |s| s.unit = q.unit)
 }
 pub(crate) fn path_ok(path: &mut Vec<Pt>) -> Res<()> {
     path.dedup();
@@ -502,9 +622,12 @@ fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
             (id, part)
         }
     };
+    check_unit(&part, q.unit)?;
+    let mut sibling = None;
     let designator = match q.designator {
         Some(d) => {
-            check_designator(p, &d, "designator")?;
+            check_join(p, &d, pid, &[q.unit], "designator")?;
+            sibling = p.symbols().find(|x| x.1.designator == d).map(|x| x.0);
             d
         }
         None => (1u32..)
@@ -518,6 +641,7 @@ fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
     }
     let id = SymbolId::new();
     let symbol = Symbol {
+        unit: q.unit,
         part: pid,
         designator: designator.clone(),
         at: q.at,
@@ -527,6 +651,9 @@ fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
         spice_override: None,
     };
     sheet_mut(p, q.sheet)?.1.symbols.insert(id, symbol);
+    if let Some(from) = sibling {
+        copy_component(p, from, &[id]);
+    }
     Ok(json!({"id": id, "designator": designator}))
 }
 fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
@@ -537,6 +664,24 @@ fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
         .flat_map(|(id, s)| s.junctions.iter().chain(&s.no_connects).map(|q| (*id, *q)))
         .filter(|(id, q)| touched(p, *id, *q))
         .collect();
+    // The footprint stays with the units that are left.
+    let gone: BTreeSet<SymbolId> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Symbol(_, id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let links = p.board.iter().flat_map(|b| &b.footprints);
+    let links = links.filter_map(|(k, f)| Some((*k, f.symbol.filter(|s| gone.contains(s))?)));
+    let links: Vec<_> = links
+        .filter_map(|(k, s)| Some((k, p.component(s).into_iter().find(|x| !gone.contains(x))?)))
+        .collect();
+    for (k, s) in links {
+        if let Some(f) = p.board.as_mut().and_then(|b| b.footprints.get_mut(&k)) {
+            f.symbol = Some(s);
+        }
+    }
     for item in items {
         let gone = match &item {
             Item::Symbol(s, id) => p.sheets.get_mut(s).is_some_and(|s| {
@@ -692,11 +837,14 @@ fn nets(p: &Project) -> Value {
         .0
         .iter()
         .map(|n| {
-            let pins: Vec<String> = n
-                .pins
-                .iter()
-                .map(|(_, r)| format!("{}.{}", names.get(&r.symbol).unwrap_or(&"?"), r.pin))
-                .collect();
+            let mut pins: Vec<String> = Vec::new();
+            for (_, r) in &n.pins {
+                let name = format!("{}.{}", names.get(&r.symbol).unwrap_or(&"?"), r.pin);
+                // A pin that every unit shows is one pin.
+                if !pins.contains(&name) {
+                    pins.push(name);
+                }
+            }
             json!({"name": n.name, "pins": pins, "is_ground": n.is_ground, "wires": n.wires})
         })
         .collect()
@@ -716,7 +864,7 @@ fn inspect(p: &Project) -> Value {
                         .filter(|(r, _)| r.symbol == *k)
                         .map(|(r, at)| (r.pin.as_str(), *at))
                         .collect();
-                    json!({"id": k, "designator": y.designator,
+                    json!({"id": k, "designator": y.designator, "unit": y.unit,
                         "part": p.parts.get(&y.part).map(|x| &x.name), "at": y.at, "rot": y.rot,
                         "mirror": y.mirror, "fields": y.fields, "pins": pins})
                 })
@@ -740,6 +888,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         crate::outputs::run,
         crate::import::run,
         crate::variants::run,
+        crate::layout::run,
     ] {
         if let Some(r) = module(id, v, next, access) {
             return r;
@@ -808,6 +957,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             let q: SymbolP = parse(v)?;
             out = edit_symbol(next, q.id, |s| s.mirror = !s.mirror)?;
         }
+        "schematic.set_unit" => out = set_unit(next, parse(v)?)?,
         "schematic.wire" => {
             let mut q: WireP = parse(v)?;
             path_ok(&mut q.path)?;
@@ -877,21 +1027,18 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         "schematic.set_field" => {
             let mut q: SetField = parse(v)?;
             q.key = field_key(q.key);
-            let sheet = sheet_of(next, q.id)?;
+            sheet_of(next, q.id)?;
             let p = Arc::make_mut(next);
-            let same = p.sheets[&sheet].symbols[&q.id].designator == q.value;
-            if q.key == "designator" && !same {
-                check_designator(p, &q.value, "value")?;
-            }
             if q.key.is_empty() {
                 return Err(bad("key", "Field name must not be empty"));
             }
-            if let Some(s) = sheet_mut(p, Some(sheet))?.1.symbols.get_mut(&q.id) {
-                if q.key == "designator" {
-                    s.designator = q.value;
-                } else {
-                    s.fields.insert(q.key, q.value);
-                }
+            if q.key == "designator" {
+                rename_component(p, q.id, &q.value, "value")?;
+            } else {
+                let own = p.component(q.id);
+                each(p, &own, |s| {
+                    s.fields.insert(q.key.clone(), q.value.clone());
+                });
             }
         }
         "schematic.junction" => {

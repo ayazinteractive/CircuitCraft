@@ -36,6 +36,7 @@ fn board() -> Project {
         });
     }
     let pad = |n: usize, x, y, rot, size: (f64, f64), shape| Pad {
+        margin: Default::default(),
         number: n.to_string(),
         at: Pt::mm(x, y),
         rot: Angle(rot),

@@ -397,7 +397,10 @@ pub fn finish(s: &mut AppState, v: &Value, revision: u64) {
     // The engine leaves the log out of a good result, so what can be known is said here.
     let mut lines = d.log.join("\n");
     if d.log.is_empty() {
-        for y in s.session.project().sheets.values().flat_map(|q| &q.symbols) {
+        let leads = s.session.project().leads();
+        let all = s.session.project().sheets.values();
+        let all = all.flat_map(|q| &q.symbols);
+        for y in all.filter(|y| leads.get(y.0) == Some(y.0)) {
             let part = s.session.project().parts.get(&y.1.part);
             if part.is_some_and(|q| q.spice.is_none() && q.prefix != "#PWR") {
                 lines += &format!("{} has no simulation model, skipped\n", y.1.designator);
@@ -1124,6 +1127,7 @@ fn settings(ui: &mut Ui, f: &mut Form, p: &Project) {
                     .map(|y| y.designator.as_str())
                     .collect();
                 sources.sort_unstable();
+                sources.dedup();
                 if sources.is_empty() {
                     dock::note(ui, Tone::Warning, "The schematic has no source to sweep.");
                 } else {

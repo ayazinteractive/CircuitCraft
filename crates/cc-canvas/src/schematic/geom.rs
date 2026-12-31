@@ -17,10 +17,10 @@ pub(super) fn pins<'a>(p: &'a Project, sheet: &'a Sheet) -> impl Iterator<Item =
         .symbols
         .values()
         .flat_map(move |s| {
-            let part = p.parts.get(&s.part);
-            part.into_iter()
-                .flat_map(|q| &q.pins)
-                .map(move |n| place(n.at, s.at, s.rot, s.mirror))
+            let part = p.shown_part(s);
+            let pins = part.iter().flat_map(|q| &q.pins);
+            pins.map(|n| place(n.at, s.at, s.rot, s.mirror))
+                .collect::<Vec<_>>()
         })
         .chain(
             sheet
@@ -138,7 +138,10 @@ pub(super) fn bounds(v: impl IntoIterator<Item = Pt>) -> Option<Area> {
     })
 }
 pub(super) fn symbol_box(p: &Project, s: &Symbol) -> Area {
-    points_box(p.parts.get(&s.part).map(part_points).unwrap_or_default(), s)
+    points_box(
+        p.shown_part(s).map(|q| part_points(&q)).unwrap_or_default(),
+        s,
+    )
 }
 /// The box around points of the symbol's part, on the sheet.
 pub(super) fn points_box(v: Vec<Pt>, s: &Symbol) -> Area {
@@ -202,8 +205,9 @@ pub(super) fn moved(p: &Project, sheet: &Sheet, items: &BTreeSet<Item>, by: Pt) 
         }
     }
     for y in symbols.iter().filter_map(|id| sheet.symbols.get(id)) {
-        let pins = p.parts.get(&y.part).map_or(&[][..], |q| &q.pins);
-        tips.extend(pins.iter().map(|n| place(n.at, y.at, y.rot, y.mirror)));
+        let part = p.shown_part(y);
+        let pins = part.iter().flat_map(|q| &q.pins);
+        tips.extend(pins.map(|n| place(n.at, y.at, y.rot, y.mirror)));
     }
     for q in out.no_connects.iter_mut().filter(|q| tips.contains(q)) {
         *q = *q + by;
@@ -416,7 +420,13 @@ pub(super) fn joints(p: &Project, sheet: &Sheet) -> (Vec<Pt>, Vec<Pt>) {
     }
     let mut dots: Vec<Pt> = n.iter().filter(|x| *x.1 >= 3).map(|x| *x.0).collect();
     dots.extend(&sheet.junctions);
-    let marked: BTreeSet<&Pt> = sheet.no_connects.iter().collect();
+    let mut marked: BTreeSet<Pt> = sheet.no_connects.iter().copied().collect();
+    // Nothing shows that a hidden pin is there, so nothing says that it is open.
+    for y in sheet.symbols.values() {
+        let part = p.shown_part(y);
+        let hidden = part.iter().flat_map(|q| &q.pins).filter(|n| n.hidden);
+        marked.extend(hidden.map(|n| place(n.at, y.at, y.rot, y.mirror)));
+    }
     let open = pins(p, sheet).filter(|q| n.get(q) == Some(&1) && !marked.contains(q));
     (dots, open.collect())
 }

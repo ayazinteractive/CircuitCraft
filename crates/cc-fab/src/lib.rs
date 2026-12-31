@@ -9,6 +9,7 @@ mod ipc356;
 mod layers;
 mod odb;
 mod pdf;
+mod picture;
 mod schematic;
 mod sheet;
 mod tar;
@@ -21,6 +22,7 @@ pub use ipc356::ipc356;
 pub use ipc2581::ipc2581;
 pub use layers::board_layers;
 pub use odb::{odb, odb_tgz};
+pub use picture::{Shot, board_svg, sheet_svg};
 pub use sheet::{pdf, title};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -465,7 +467,7 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
                 dark = f.dark;
                 plot.line(if dark { "%LPD*%" } else { "%LPC*%" });
             }
-            match f.shape {
+            match &f.shape {
                 Shape::Fill(_) => {}
                 Shape::Drawing(d) => plot.drawing(d, false),
                 Shape::Track(t) => plot.stroke(&t.seg, t.width),
@@ -559,6 +561,7 @@ mod tests {
     }
     fn board() -> Project {
         let pad = |shape, x, drill: Option<Drill>, layers: &[LayerId]| Pad {
+            margin: Default::default(),
             number: "1".into(),
             at: Pt::mm(x, 0.0),
             rot: Angle(0),
@@ -681,6 +684,67 @@ mod tests {
         let files = gerbers(p).unwrap();
         let f = files.into_iter().find(|f| f.0 == name).unwrap();
         String::from_utf8(f.1).unwrap()
+    }
+    #[test]
+    fn margins_change_the_openings_and_not_the_copper() {
+        let mut p = board();
+        let id = FootprintId(1);
+        let f = p
+            .board
+            .as_mut()
+            .unwrap()
+            .footprints
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let pad = Pad {
+            size: Pt::mm(2.0, 1.0),
+            shape: PadShape::Rect,
+            margin: PadMargin {
+                mask: Nm::mm(0.1),
+                paste: Nm::mm(-0.05),
+                paste_ratio: -0.1,
+            },
+            ..f.footprint.pads[0].clone()
+        };
+        let size = |pad: &Pad, l| common::opening(pad, l).map(|q| q.size);
+        assert_eq!(size(&pad, F_CU), Some(Pt::mm(2.0, 1.0)));
+        assert_eq!(size(&pad, F_MASK), Some(Pt::mm(2.2, 1.2)));
+        assert_eq!(size(&pad, F_PASTE), Some(Pt::mm(1.5, 0.7)));
+        let mut shut = pad.clone();
+        shut.margin.mask = Nm::mm(-0.5);
+        assert_eq!(size(&shut, F_MASK), None);
+        shut.shape = PadShape::Polygon(square(-0.5, 0.5));
+        shut.size = Pt::mm(1.0, 1.0);
+        assert_eq!(size(&shut, F_MASK), None);
+        shut.margin.mask = Nm::mm(0.2);
+        let grown = common::outline(&common::opening(&shut, F_MASK).unwrap());
+        assert_eq!(grown.iter().map(|q| q.x).max(), Some(Nm::mm(0.7)));
+        let b = p.board.as_mut().unwrap();
+        b.footprints.clear();
+        let footprint = Footprint {
+            pads: vec![pad],
+            ..Default::default()
+        };
+        let one = Placed {
+            footprint,
+            rot: Angle(0),
+            back: false,
+            ..f
+        };
+        b.footprints.insert(id, one);
+        let files = gerbers(&p).unwrap();
+        let text = |n: &str| {
+            let f = files.iter().find(|f| f.0.contains(n)).unwrap();
+            String::from_utf8(f.1.clone()).unwrap()
+        };
+        assert!(
+            text("mask-top").contains("R,2.200000X1.200000"),
+            "{}",
+            text("mask-top")
+        );
+        assert!(text("paste-top").contains("R,1.500000X0.700000"));
     }
     #[test]
     fn copper_flips_y_and_uses_apertures() {
@@ -856,6 +920,7 @@ mod tests {
             sheet.symbols.insert(
                 SymbolId(i as u128),
                 Symbol {
+                    unit: 0,
                     part: PartId(1),
                     designator: d.into(),
                     at: Pt::default(),

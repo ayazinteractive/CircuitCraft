@@ -14,13 +14,14 @@ use egui::{
 
 const ROW: f32 = Tokens::CONTROL;
 /// Title and share of the width.
-const PINS: [(&str, f32); 7] = [
+const PINS: [(&str, f32); 8] = [
     ("Number", 1.0),
     ("Name", 1.6),
     ("Type", 1.6),
     ("Direction", 1.1),
     ("X (mm)", 1.0),
     ("Y (mm)", 1.0),
+    ("Unit", 0.6),
     ("Pad", 0.6),
 ];
 const PADS: [(&str, f32); 8] = [
@@ -322,6 +323,8 @@ fn read(part: &Part, pads: bool, row: usize, column: usize) -> Option<Cell> {
         3 => Cell::Choice(&DIRECTIONS, props::direction(p.dir)),
         4 => Cell::Number(p.at.x.to_mm()),
         5 => Cell::Number(p.at.y.to_mm()),
+        // Blank is a pin that every unit has.
+        6 => Cell::Text(unit_letter(p.unit)),
         _ => Cell::Label(if has_pad() { "Yes" } else { "No pad" }),
     })
 }
@@ -361,6 +364,7 @@ fn write(
         }
         return;
     }
+    let units = part.unit_count();
     let Some(p) = part.pins.get_mut(row) else {
         return;
     };
@@ -372,6 +376,13 @@ fn write(
         (3, Edit::Choice(i)) => p.dir = Angle(i as i32 * 90_000),
         (4, Edit::Number(v)) => set(v, LOW, &mut p.at.x),
         (5, Edit::Number(v)) => set(v, LOW, &mut p.at.y),
+        (6, Edit::Text(t)) => {
+            let t = t.trim().to_uppercase();
+            match (0..=units).find(|u| unit_letter(*u) == t) {
+                Some(u) => p.unit = u,
+                None => *notice = Some(format!("The part has no unit \"{t}\".")),
+            }
+        }
         _ => {}
     }
 }

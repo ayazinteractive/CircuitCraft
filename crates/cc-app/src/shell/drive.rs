@@ -293,10 +293,15 @@ impl User {
     }
     /// Where a pin is on screen.
     pub fn pin(&self, designator: &str, number: &str) -> Pos2 {
-        let y = self.symbol(designator);
-        let part = &self.app.s.session.project().parts[&y.part];
-        let pin = part.pins.iter().find(|n| n.number == number).unwrap();
-        self.pt(cc_geom::place(pin.at, y.at, y.rot, y.mirror))
+        let p = self.app.s.session.project();
+        let own = self.sheet().symbols.values();
+        let mut own = own.filter(|y| y.designator == designator);
+        let at = own.find_map(|y| {
+            let part = p.shown_part(y)?;
+            let pin = part.pins.iter().find(|n| n.number == number)?;
+            Some(cc_geom::place(pin.at, y.at, y.rot, y.mirror))
+        });
+        self.pt(at.unwrap_or_else(|| panic!("no {designator}.{number}")))
     }
     /// The notice on screen.
     pub fn notice(&self) -> &str {

@@ -132,7 +132,7 @@ impl Palette {
                     at: Some(x.at),
                 };
                 let detail = format!("{detail}, {}", name(id));
-                place(Kind::Part, "component", x.designator.clone(), detail, to);
+                place(Kind::Part, "component", x.label(), detail, to);
             }
         }
         for net in cc_net::extract(p).0 {
@@ -155,9 +155,8 @@ pub fn reveal(s: &mut AppState, place: &Place, here: usize) -> usize {
     if let (1, Some(item), Some(board)) = (here, &place.item, &p.board) {
         let found = match item {
             Item::Symbol(_, id) => {
-                let mut all = board.footprints.iter();
-                all.find(|(_, f)| f.symbol == Some(*id))
-                    .map(|(id, f)| (Item::Footprint(*id), f.at))
+                let id = p.footprint_of(*id);
+                id.and_then(|id| Some((Item::Footprint(id), board.footprints.get(&id)?.at)))
             }
             _ => None,
         };

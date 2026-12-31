@@ -89,8 +89,9 @@ fn import(path: &Path, access: &Access) -> Res<(Project, Value)> {
             .take(20)
             .map(|f| format!("check this net against KiCad: {}", f.message)),
     );
-    let symbols = p.sheets.values().flat_map(|s| s.symbols.values());
-    let parts = symbols.filter(|y| {
+    let leads = p.leads();
+    let symbols = p.symbols().filter(|(id, _)| leads.get(id) == Some(id));
+    let parts = symbols.filter(|(_, y)| {
         let part = p.parts.get(&y.part);
         part.is_some_and(|x| !x.prefix.starts_with('#'))
     });
@@ -103,6 +104,8 @@ fn import(path: &Path, access: &Access) -> Res<(Project, Value)> {
     Ok((p, reply))
 }
 fn nets(p: &Project) -> Vec<NetPins> {
+    // Footprints belong to the first unit of a component.
+    let leads = p.leads();
     let named = |n: &cc_net::Net| {
         let wires = n
             .wires
@@ -110,17 +113,25 @@ fn nets(p: &Project) -> Vec<NetPins> {
             .filter_map(|(s, w)| p.sheets.get(s)?.wires.get(w));
         let pins = n.pins.iter().filter_map(|(s, r)| {
             let y = p.sheets.get(s)?.symbols.get(&r.symbol)?;
-            p.parts.get(&y.part)
+            let part = p.parts.get(&y.part)?;
+            let mut own = part.pins.iter().filter(|x| x.number == r.pin);
+            // A hidden supply pin names its net too.
+            let named = own.any(|x| x.hidden && x.kind == PinKind::PowerIn);
+            Some(named || part.prefix == "#PWR")
         });
         n.is_ground
             || wires.into_iter().any(|w| w.net_name.is_some())
-            || pins.into_iter().any(|x| x.prefix == "#PWR")
+            || pins.into_iter().any(|x| x)
     };
     let all = cc_net::extract(p).0.into_iter();
     all.map(|n| NetPins {
         automatic: !named(&n),
         name: n.name.0,
-        pins: n.pins.into_iter().map(|(_, r)| (r.symbol, r.pin)).collect(),
+        pins: n
+            .pins
+            .into_iter()
+            .map(|(_, r)| (leads[&r.symbol], r.pin))
+            .collect(),
         wires: n.wires.into_iter().map(|w| w.1).collect(),
     })
     .collect()

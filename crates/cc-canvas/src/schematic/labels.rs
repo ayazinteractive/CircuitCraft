@@ -182,6 +182,9 @@ impl Labeler<'_> {
     /// Number beside the pin's line, name inside the body; the other side of the line if the body is busy.
     fn pin(&mut self, part: &Part, y: &Symbol, n: &Pin) {
         use Align2 as A;
+        if n.hidden {
+            return;
+        }
         let to = |q: Pt| place(q, y.at, y.rot, y.mirror);
         let tip = to(n.at);
         let inner = part
@@ -216,8 +219,10 @@ impl Labeler<'_> {
         let shift = Pt::new((tip.x.0 - mid.x.0) / 2, (tip.y.0 - mid.y.0) / 2);
         let near = |s: (Pt, Align2)| (s.0 + shift, s.1);
         let spots = [first, near(first), second, near(second)];
-        self.put(&n.number, PIN_TEXT, Ink::Pin, &spots);
-        if n.name != "~" && n.name != n.number {
+        if !part.hide_numbers {
+            self.put(&n.number, PIN_TEXT, Ink::Pin, &spots);
+        }
+        if !part.hide_names && n.name != "~" && n.name != n.number {
             let beside = [second, near(second), first, near(first)];
             let spots: Vec<_> = std::iter::once((inner - out, inside))
                 .chain(beside)
@@ -286,7 +291,9 @@ impl Scene {
         for d in sheet.shapes.values() {
             l.drawing(d, |q| q);
         }
-        let known = |y: &Symbol| p.parts.get(&y.part);
+        let known = |y: &Symbol| p.shown_part(y);
+        // A two-pin part needs no pin texts; the supply unit of a larger one does.
+        let labelled = |y: &Symbol| p.parts.get(&y.part).is_some_and(|q| q.pins.len() > 2);
         for y in sheet.symbols.values() {
             for d in known(y).iter().flat_map(|q| &q.drawings) {
                 l.drawing(d, |q| place(q, y.at, y.rot, y.mirror));
@@ -294,8 +301,8 @@ impl Scene {
         }
         for (k, y) in &sheet.symbols {
             l.owner = Item::Symbol(id, *k);
-            if let Some(part) = known(y).filter(|q| q.pins.len() > 2) {
-                part.pins.iter().for_each(|n| l.pin(part, y, n));
+            if let Some(part) = known(y).filter(|_| labelled(y)) {
+                part.pins.iter().for_each(|n| l.pin(&part, y, n));
             }
         }
         for c in &sheet.children {
@@ -363,7 +370,8 @@ impl Scene {
                 continue;
             }
             // One block, so the value always stays next to its designator.
-            let name = Some(&y.designator).filter(|d| !d.starts_with('#'));
+            let name = y.label();
+            let name = Some(&name).filter(|d| !d.starts_with('#'));
             let lines = name.into_iter().chain(y.fields.get("value"));
             let lines: Vec<&str> = lines.map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
             l.put(&lines.join("\n"), GRID, Ink::Text, &spots);

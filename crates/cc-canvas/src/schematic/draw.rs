@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 /// Labels stop growing here when zooming in.
 const LABEL: f32 = 13.0;
 /// Smaller text is not drawn.
-const READABLE: f32 = 5.0;
+const READABLE: f32 = 4.0;
 
 /// Arc through three points; a straight line if they are collinear.
 fn arc(a: Pos2, m: Pos2, b: Pos2) -> Vec<Pos2> {
@@ -334,7 +334,7 @@ impl Pen<'_> {
         for ((k, y), (_, (a, b))) in sheet.symbols.iter().zip(&c.boxes) {
             let item = Item::Symbol(id, *k);
             let area = (*a + by(&item), *b + by(&item));
-            let Some(part) = p.parts.get(&y.part) else {
+            let Some(part) = p.shown_part(y) else {
                 continue;
             };
             if !overlap((area.0 - room, area.1 + room), shown) {
@@ -346,9 +346,9 @@ impl Pen<'_> {
             } else {
                 eda.symbol.gamma_multiply(0.45)
             };
-            self.symbol(part, (y.at, y.rot, y.mirror), ink);
+            self.symbol(&part, (y.at, y.rot, y.mirror), ink);
             if !fitted {
-                self.unfitted(part, y);
+                self.unfitted(&part, y);
             }
             if let Some(stroke) = marked(&item) {
                 self.outline(sheet, Some(area), &item, stroke);

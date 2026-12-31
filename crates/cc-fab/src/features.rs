@@ -1,8 +1,9 @@
 //! What is on each layer and which holes the board has: the one list behind every manufacturing format.
-use crate::common::{centre, outline};
+use crate::common::{centre, opening, outline};
 use crate::{Art, HAIRLINE, is_fitted, opens, span};
 use cc_geom::{cross, place};
 use cc_model::*;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -14,13 +15,14 @@ pub(crate) enum Owner {
     Zone(ZoneId, usize),
     Drawing,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Shape<'a> {
     Fill(&'a Poly),
     /// The pen of a drawing, or a disc.
     Drawing(&'a Drawing),
     Track(&'a Track),
-    Pad(&'a Placed, &'a Pad),
+    /// The pad has the size it needs on this layer.
+    Pad(&'a Placed, Cow<'a, Pad>),
     Via(&'a Via),
 }
 pub(crate) struct Feature<'a> {
@@ -77,9 +79,11 @@ pub(crate) fn features<'a>(
                 continue;
             }
             for (i, pad) in f.footprint.pads.iter().enumerate() {
-                if opens(pad, f, on, &art.copper) {
+                if opens(pad, f, on, &art.copper)
+                    && let Some(shape) = opening(pad, on)
+                {
                     let net = pad_net(f, pad).filter(|_| dark);
-                    add(net, dark, Owner::Pin(*id, i), Shape::Pad(f, pad));
+                    add(net, dark, Owner::Pin(*id, i), Shape::Pad(f, shape));
                 }
             }
         }
@@ -189,7 +193,7 @@ pub(crate) fn sides(ring: &[Pt]) -> impl Iterator<Item = Seg> + '_ {
 }
 impl<'a> Feature<'a> {
     pub fn primitives(&self) -> Vec<Primitive<'a>> {
-        match self.shape {
+        match &self.shape {
             Shape::Fill(q) if q.outer.len() < 3 => vec![],
             Shape::Fill(q) => vec![Primitive::Fill(q)],
             Shape::Track(t) => vec![segment(&t.seg, t.width)],

@@ -96,11 +96,12 @@ pub struct Line {
 }
 /// Bill of materials. Without `group`, parts with the same value, footprint, part number and kind of designator share a line.
 pub fn bom(p: &Project, group: &[String]) -> Result<Bom, String> {
+    // The units of a component are bought once.
+    let leads = p.leads();
     let mut symbols: Vec<(&Symbol, Option<&Part>)> = p
-        .sheets
-        .values()
-        .flat_map(|s| s.symbols.values())
-        .map(|s| (s, p.parts.get(&s.part)))
+        .symbols()
+        .filter(|(id, _)| leads.get(id) == Some(id))
+        .map(|(_, s)| (s, p.parts.get(&s.part)))
         // Power ports and ground are not purchased.
         .filter(|(s, part)| {
             let port = |q: &Part| {

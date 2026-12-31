@@ -56,12 +56,16 @@ pub(crate) fn read(
     let known: BTreeSet<LayerId> = b.layers.iter().map(|l| l.id).collect();
     let nets = Nets(root.all("net").map(|n| (n.arg(1), n.arg(2))).collect());
     let mut links = Vec::new();
+    let base = match root.get("setup") {
+        Some(s) => footprint::margin(s, PadMargin::default())?,
+        None => PadMargin::default(),
+    };
     for item in root.items() {
         let head = item.head();
         let mut one = || -> Result<(), String> {
             match head {
                 "footprint" | "module" => {
-                    let (f, path) = placed(item, &nets, log)?;
+                    let (f, path) = placed(item, base, &nets, log)?;
                     let id = FootprintId::new();
                     links.push((id, path));
                     b.footprints.insert(id, f);
@@ -147,15 +151,9 @@ pub(crate) fn read(
                     }
                 }
                 "setup" => {
-                    for (key, plain) in [
-                        ("pad_to_mask_clearance", 0.0),
-                        ("solder_mask_min_width", 0.0),
-                        ("pad_to_paste_clearance", 0.0),
-                        ("pad_to_paste_clearance_ratio", 0.0),
-                    ] {
-                        if item.get(key).is_some_and(|v| v.num(1) != Ok(plain)) {
-                            log.note(&format!("board setting ({key}) is not imported"), "");
-                        }
+                    let key = "solder_mask_min_width";
+                    if item.get(key).is_some_and(|v| v.num(1) != Ok(0.0)) {
+                        log.note(&format!("board setting ({key}) is not imported"), "");
                     }
                 }
                 "group" => log.note("groups are not kept, their items are", ""),
@@ -314,11 +312,11 @@ fn layers(root: &S, log: &mut Log) -> Vec<Layer> {
 
 /// A footprint and the path of its symbol. The model shows the back as KiCad's library view turned over left to right,
 /// the file as turned over top to bottom; half a turn is the difference, so the footprint stays that of the library.
-fn placed(s: &S, nets: &Nets, log: &mut Log) -> Result<(Placed, String), String> {
+fn placed(s: &S, base: PadMargin, nets: &Nets, log: &mut Log) -> Result<(Placed, String), String> {
     let at = s.need("at")?;
     let turn = angle(at)?;
     let back = s.get("layer").is_some_and(|l| l.arg(1) == "B.Cu");
-    let mut f = footprint::read(s, turn)?;
+    let mut f = footprint::read(s, turn, base)?;
     let mut designator = "";
     for p in s.all("property") {
         match p.arg(1) {
@@ -427,6 +425,9 @@ fn placed(s: &S, nets: &Nets, log: &mut Log) -> Result<(Placed, String), String>
         "remove_unused_layers",
         "keep_end_layers",
         "property",
+        "solder_mask_margin",
+        "solder_paste_margin",
+        "solder_paste_margin_ratio",
     ];
     for pad in s.all("pad") {
         log.rest("pad", pad, PAD, designator);
@@ -466,6 +467,10 @@ fn placed(s: &S, nets: &Nets, log: &mut Log) -> Result<(Placed, String), String>
         "embedded_fonts",
         "units",
         "duplicate_pad_numbers_are_jumpers",
+        "solder_mask_margin",
+        "solder_paste_margin",
+        "solder_paste_margin_ratio",
+        "solder_paste_ratio",
         "version",
         "generator",
         "generator_version",

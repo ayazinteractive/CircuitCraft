@@ -33,7 +33,7 @@ pub fn board_layers(p: &Project) -> Vec<LayerId> {
     copper.extend([F_MASK, B_MASK, F_SILK, B_SILK, F_PASTE, B_PASTE, EDGE]);
     copper
 }
-fn color(layer: LayerId, copper: &[LayerId]) -> Rgb {
+pub(crate) fn color(layer: LayerId, copper: &[LayerId]) -> Rgb {
     const INNER: [Rgb; 6] = [
         (140, 110, 0),
         (0, 120, 105),
@@ -53,7 +53,7 @@ fn color(layer: LayerId, copper: &[LayerId]) -> Rgb {
     }
 }
 /// Box around the pads and the drawn body of a part, before it is placed.
-fn body(f: &Placed) -> (Pt, Pt) {
+pub(crate) fn body(f: &Placed) -> (Pt, Pt) {
     let mut all: Vec<Pt> = Vec::new();
     for d in &f.footprint.drawings {
         let shown = [F_SILK, B_SILK, FAB[0], FAB[1]].contains(&d.layer);
@@ -70,10 +70,10 @@ fn body(f: &Placed) -> (Pt, Pt) {
     }
     bounds(all.iter()).unwrap_or_default()
 }
-fn corners((lo, hi): (Pt, Pt)) -> [Pt; 4] {
+pub(crate) fn corners((lo, hi): (Pt, Pt)) -> [Pt; 4] {
     [lo, Pt { x: hi.x, y: lo.y }, hi, Pt { x: lo.x, y: hi.y }]
 }
-fn on_board(f: &Placed, p: Pt) -> Pt {
+pub(crate) fn on_board(f: &Placed, p: Pt) -> Pt {
     place(p, f.at, f.rot, f.back)
 }
 pub(crate) fn pages<'a>(p: &'a Project, wanted: &[LayerId]) -> Result<Vec<Page<'a>>, String> {
@@ -130,7 +130,7 @@ pub(crate) fn pages<'a>(p: &'a Project, wanted: &[LayerId]) -> Result<Vec<Page<'
             out.push(page(title, false, true, Box::new(draw)));
             continue;
         }
-        let draw = move |pdf: &mut Pdf, v: View| layer(pdf, p, &art, l, v);
+        let draw = move |pdf: &mut Pdf, v: View| layer(pdf, p, &art, l, v, 1.0);
         let title = format!("Layer {name}, seen from the top");
         out.push(page(title, false, false, Box::new(draw)));
     }
@@ -155,7 +155,7 @@ fn stroke(pdf: &mut Pdf, v: View, s: &Seg, w: Nm, color: Rgb) {
         Seg::Arc { a, mid, b } => pdf.arc(v.at(*a), v.at(*mid), v.at(*b), w, color),
     }
 }
-fn drawing(pdf: &mut Pdf, v: View, d: &Drawing, color: Rgb, edge: bool) {
+pub(crate) fn drawing(pdf: &mut Pdf, v: View, d: &Drawing, color: Rgb, edge: bool) {
     let w = v
         .len(if d.width.0 > 0 { d.width } else { HAIRLINE })
         .max(0.05);
@@ -186,14 +186,17 @@ fn pad_ring(f: &Placed, pad: &Pad, v: View) -> Vec<P> {
     let to = |q| v.at(on_board(f, place(q, pad.at, pad.rot, false)));
     outline(pad).into_iter().map(to).collect()
 }
-fn layer(pdf: &mut Pdf, p: &Project, art: &Art, l: LayerId, v: View) {
+/// `pour` is the strength of the pours, 1 for solid.
+pub(crate) fn layer(pdf: &mut Pdf, p: &Project, art: &Art, l: LayerId, v: View, pour: f64) {
     let (b, ink) = (art.b, color(l, &art.copper));
     let absent = not_fitted(p);
     let paste = [F_PASTE, B_PASTE].contains(&l);
     let rank = art.copper.iter().position(|c| *c == l);
+    let mix = |c: u8| (255.0 - (255.0 - f64::from(c)) * pour).round() as u8;
+    let pale = (mix(ink.0), mix(ink.1), mix(ink.2));
     for z in b.zones.values().filter(|z| !z.keepout) {
         for q in z.fill.get(&l).into_iter().flatten() {
-            pdf.rings(&rings(q, v), fill(ink));
+            pdf.rings(&rings(q, v), fill(pale));
         }
     }
     for d in art.drawings.iter().filter(|d| d.layer == l && l != EDGE) {
@@ -209,8 +212,10 @@ fn layer(pdf: &mut Pdf, p: &Project, art: &Art, l: LayerId, v: View) {
             .filter(|f| !paste || is_fitted(f, &absent))
         {
             for pad in &f.footprint.pads {
-                if opens(pad, f, on, &art.copper) {
-                    pdf.rings([&pad_ring(f, pad, v)], fill(color));
+                if opens(pad, f, on, &art.copper)
+                    && let Some(pad) = crate::common::opening(pad, on)
+                {
+                    pdf.rings([&pad_ring(f, &pad, v)], fill(color));
                 }
             }
         }
@@ -238,7 +243,7 @@ fn layer(pdf: &mut Pdf, p: &Project, art: &Art, l: LayerId, v: View) {
         drawing(pdf, v, d, INK, true);
     }
 }
-fn white_holes(pdf: &mut Pdf, f: &Placed, v: View) {
+pub(crate) fn white_holes(pdf: &mut Pdf, f: &Placed, v: View) {
     for pad in &f.footprint.pads {
         let Some(d) = &pad.drill else { continue };
         let (w, h) = (d.size.x, d.size.y);

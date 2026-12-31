@@ -443,7 +443,7 @@ impl AppState {
         }
         self.library = Default::default();
         self.schematic.selected.clear();
-        self.schematic.fitted = false;
+        (self.schematic.fitted, self.schematic.page) = (false, false);
         self.board.selected.clear();
         self.board.fitted = false;
         true

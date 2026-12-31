@@ -64,7 +64,7 @@ pub struct MenuItem {
 pub struct State {
     pub view: View,
     pub selected: Vec<Item>,
-    /// "select" "track" "pair" "tune" "via" "hole" "text" "line" "rect" "circle" "measure", and the ones that draw an
+    /// "place" moves the selected part with the pointer. "select" "track" "pair" "tune" "via" "hole" "text" "line" "rect" "circle" "measure", and the ones that draw an
     /// area: "zone" "keepout" "area" "outline" "cutout" "stitch". Any other name acts like "select".
     pub tool: String,
     pub active: LayerId,
@@ -109,6 +109,17 @@ pub struct State {
     pub cursor: Option<Pt>,
     pub hover: Option<Item>,
     pub hover_net: Option<NetName>,
+    /// What the parts being moved are too close to there, and the parts they lie on.
+    pub clashes: Vec<Finding>,
+    pub overlaps: BTreeSet<FootprintId>,
+    /// Colors of nets, over the colors of their layers.
+    pub colors: BTreeMap<NetName, egui::Color32>,
+    /// Nets whose missing connections are not drawn.
+    pub quiet: BTreeSet<NetName>,
+    /// How far the selection is being moved now.
+    offset: Option<Pt>,
+    /// Lines to the parts that the moved ones are in line with.
+    guides: Vec<(Pt, Pt)>,
     drag: Option<Drag>,
     slide: Option<Slide>,
     /// Where each designator is printed, from the origin of its part, and the hash of what that depends on.
@@ -122,6 +133,10 @@ impl State {
     /// Is something on the board being dragged?
     pub fn dragging(&self) -> bool {
         matches!(self.drag, Some(Drag::Move { .. } | Drag::Slide { .. }))
+    }
+    /// How far the selection is being moved, by a drag or by the "place" tool.
+    pub fn offset(&self) -> Option<Pt> {
+        self.offset
     }
     fn snap(&self, p: Pt) -> Pt {
         let g = if self.grid.0 > 0 { self.grid.0 } else { GRID };
@@ -213,6 +228,7 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
     let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
     let at = pointer.map(|q| s.view.to_world(r, q));
     let (by, hint) = tools::run(ui, &resp, b, s, at, tol, &mut out);
+    s.offset = by;
 
     resp.context_menu(|ui| {
         ui.set_min_width(190.0);
@@ -238,11 +254,15 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
     geometry::place_labels(b, s);
     let ghost = match &s.slide {
         Some(q) => Some(slide::ghost(b, q)),
+        // The preview has the parts in their new place, and their tracks with them.
+        None if s.preview.is_some() => None,
         None => by.map(|by| moved(b, &s.selected, by)),
     };
     let d = d(s.view);
     let shown = s.preview.as_ref().and_then(|p| p.board.as_ref());
-    d.board(p, shown.unwrap_or(b), s, ghost.as_ref(), by, &rats);
+    d.board(p, shown.unwrap_or(b), s, ghost.as_ref());
+    d.rats(b, s, by, &rats);
+    d.moving(shown.unwrap_or(b), s);
     if let Some(Drag::Band { from, .. }) = s.drag
         && let Some(q) = pointer
     {

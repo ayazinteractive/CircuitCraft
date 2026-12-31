@@ -59,6 +59,8 @@ pub struct Pdf {
     pages: Vec<Page>,
     /// Characters that WinAnsi lacks, with their weight; `glyph` draws them in Type 3 fonts of 255 glyphs.
     drawn: Vec<(char, bool)>,
+    /// Page bodies are SVG in millimetres instead of PDF operators.
+    svg: bool,
 }
 
 /// The WinAnsi (Windows-1252) code of a character.
@@ -118,6 +120,32 @@ fn arc_of(a: P, m: P, b: P) -> Option<(P, f64, f64, f64)> {
     Some((c, (a.0 - c.0).hypot(a.1 - c.1), start, sweep))
 }
 impl Pdf {
+    /// One page that `into_svg` turns into a picture.
+    pub fn svg(size: P) -> Self {
+        Pdf {
+            pages: vec![Page {
+                size,
+                body: String::new(),
+            }],
+            svg: true,
+            ..Default::default()
+        }
+    }
+    pub fn into_svg(self) -> String {
+        let page = self.pages.into_iter().next().unwrap_or_default();
+        let (w, h) = page.size;
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w:.3} {h:.3}\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill-rule=\"evenodd\">\n{}</svg>",
+            page.body
+        )
+    }
+    /// Only in a picture: what follows until `end_group` is seen through.
+    pub fn group(&mut self, opacity: f64) {
+        self.put(&format!("<g opacity=\"{opacity}\">"));
+    }
+    pub fn end_group(&mut self) {
+        self.put("</g>");
+    }
     pub fn page(&mut self, size: P) {
         self.pages.push(Page {
             size,
@@ -132,11 +160,30 @@ impl Pdf {
         }
     }
     fn at(&self, p: P) -> String {
+        if self.svg {
+            return format!("{:.3} {:.3}", p.0, p.1);
+        }
         let h = self.pages.last().map_or(0.0, |p| p.size.1);
         format!("{:.3} {:.3}", p.0 * PT, (h - p.1) * PT)
     }
     /// Colours first: they may not stand between a path and its painting operator.
     fn paint(&mut self, path: &str, paint: Paint) {
+        if self.svg {
+            let hex = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+            let mut s = String::from("<path d=\"");
+            // "x y m" becomes "Mx y"; both formats know the same four operators.
+            for l in path.lines() {
+                let (at, op) = l.rsplit_once(' ').unwrap_or(("", l));
+                let op = if op == "h" { "Z" } else { &op.to_uppercase() };
+                let _ = write!(s, "{op}{at}");
+            }
+            let fill = paint.fill.map_or("none".into(), hex);
+            let _ = write!(s, "\" fill=\"{fill}\"");
+            if let Some((w, c)) = paint.line {
+                let _ = write!(s, " stroke=\"{}\" stroke-width=\"{w:.3}\"", hex(c));
+            }
+            return self.put(&(s + "/>"));
+        }
         let mut s = String::new();
         if let Some((w, c)) = paint.line {
             let _ = writeln!(s, "{:.3} w {} RG", w * PT, rgb(c));
@@ -231,6 +278,9 @@ impl Pdf {
         let (sin, cos) = s.rot.to_radians().sin_cos();
         let (x, y) = (-left * s.size, down * s.size);
         let start = (at.0 + x * cos + y * sin, at.1 - x * sin + y * cos);
+        if self.svg {
+            return self.letters(start, text, s);
+        }
         let mut runs: Vec<(String, String)> = Vec::new();
         for c in text.chars() {
             let (font, code) = match win_ansi(c) {
@@ -264,6 +314,29 @@ impl Pdf {
             let _ = writeln!(out, "/{font} {:.3} Tf ({run}) Tj", s.size * PT);
         }
         self.put(&(out + "ET"));
+    }
+    /// Text of a picture in the stroke font, each letter as wide as in the PDF, so that no font file is needed.
+    fn letters(&mut self, start: P, text: &str, s: Style) {
+        const UNIT: i64 = 1_000_000;
+        let (sin, cos) = s.rot.to_radians().sin_cos();
+        let pen = s.size * if s.bold { 0.12 } else { 0.08 };
+        let mut left = 0.0;
+        for c in text.chars() {
+            let wide = f64::from(advance(c, s.bold)) / 1000.0;
+            let narrow = (wide / 0.56).clamp(0.5, 1.0);
+            for seg in font::strokes(&c.to_string(), Pt::default(), Nm(UNIT), Angle::default(), false) {
+                let to = |q: Pt| {
+                    let (x, y) = (q.x.0 as f64 / UNIT as f64, q.y.0 as f64 / UNIT as f64);
+                    let x = (left + wide / 2.0 + x * CAP * narrow) * s.size;
+                    let y = (y - 0.5) * CAP * s.size;
+                    (start.0 + x * cos + y * sin, start.1 - x * sin + y * cos)
+                };
+                if let Seg::Line { a, b } = seg {
+                    self.line(&[to(a), to(b)], pen, s.color);
+                }
+            }
+            left += wide;
+        }
     }
     /// The file: objects, cross-reference table and trailer.
     pub fn finish(self, title: &str) -> Vec<u8> {

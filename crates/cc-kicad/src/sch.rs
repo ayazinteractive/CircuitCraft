@@ -1,8 +1,8 @@
 //! Schematics (`.kicad_sch`), mapped so that `cc_net::extract` finds the nets KiCad finds.
 use crate::import::{Host, Log, clean, expand};
 use crate::sexp::{self, S};
-use crate::symbol::{bodies, own_fields, properties, unit_letter, units, usable};
-use crate::{angle, bounds, graphic, hidden, lines, map_pts, text};
+use crate::symbol::{body, own_fields, properties, usable};
+use crate::{angle, graphic, lines, text};
 use cc_geom::{place, strictly_inside};
 use cc_model::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -163,7 +163,7 @@ pub(crate) struct OnBoard<'a> {
 }
 pub(crate) struct Read {
     pub project: Project,
-    /// Symbols by "/<sheet uuid>/<symbol uuid>"; every unit of a part leads to the same one.
+    /// Symbols by "/<sheet uuid>/<symbol uuid>"; every unit of a part leads to the first one.
     pub symbols: HashMap<String, SymbolId>,
     /// Net class marks: sheet, position, class.
     pub flags: Vec<(SheetId, Pt, String)>,
@@ -176,7 +176,8 @@ struct Unit<'a> {
     lib: &'a S<'a>,
     id: String,
     name: String,
-    unit: u32,
+    /// 0 if the part is in one piece
+    unit: u8,
     view: u32,
     designator: String,
     at: Pt,
@@ -184,14 +185,6 @@ struct Unit<'a> {
     mirror: bool,
     props: BTreeMap<&'a str, &'a str>,
 }
-/// A unit on another sheet than the rest of its part.
-struct Away {
-    page: usize,
-    stand_in: SymbolId,
-    home: (usize, SymbolId),
-    letter: String,
-}
-
 /// A sheet while it is wired up.
 #[derive(Default)]
 struct Wiring {
@@ -417,6 +410,8 @@ impl Reader<'_, '_> {
             name: name.into(),
             prefix: "#PWR".into(),
             pins: vec![Pin {
+                unit: 0,
+                hidden: false,
                 number: "1".into(),
                 name: name.into(),
                 at: Pt::default(),
@@ -433,6 +428,7 @@ impl Reader<'_, '_> {
         });
         self.ports += 1;
         let symbol = Symbol {
+            unit: 0,
             part,
             designator: format!("#GLB{}", self.ports),
             at,
@@ -479,32 +475,43 @@ impl Reader<'_, '_> {
         }
         found.or(placed.map(|f| (*f).clone()))
     }
-    /// The part of one unit without its footprint, and the hidden supply pins that name a net.
-    fn unit(&self, u: &Unit) -> Result<(Part, Vec<(Pt, String)>), String> {
+    /// The part of these units without its footprint, and the names a power symbol with several pins gives them.
+    fn whole(&self, units: &[&Unit]) -> Result<(Part, Vec<(Pt, String)>), String> {
+        let u = units[0];
         let mut props = properties(&[u.lib]);
         props.extend(u.props.iter().filter(|p| p.0.starts_with("Sim.")));
         let get = |k: &str| props.get(k).copied().unwrap_or_default();
-        let mut parts = units(u.lib, u.view, true)?;
-        let mut own = parts.remove(&0).unwrap_or_default();
-        let unit = parts.remove(&u.unit).unwrap_or_default();
-        own.pins.extend(unit.pins);
-        own.drawings.extend(unit.drawings);
-        for pin in u.item.all("pin") {
-            let Some(name) = pin.get("alternate").map(|a| a.arg(1)) else {
-                continue;
-            };
-            for p in own.pins.iter_mut().filter(|p| p.number == pin.arg(1)) {
-                p.name = name.into();
-            }
-        }
         let mut part = Part {
             name: u.name.rsplit(':').next().unwrap_or_default().into(),
             prefix: get("Reference").into(),
-            pins: own.pins,
-            drawings: own.drawings,
             fields: own_fields(&props, false),
             ..Part::default()
         };
+        body(u.lib, u.view, true, &mut part)?;
+        // Each sheet file has its own copy of the symbol, and each unit may use another body style.
+        for other in units.iter().skip(1) {
+            let n = other.unit;
+            let mut own = Part::default();
+            body(other.lib, other.view, true, &mut own)?;
+            if usize::from(n) <= own.units.len().min(part.units.len()) && n > 0 {
+                part.pins.retain(|p| p.unit != n);
+                part.pins
+                    .extend(own.pins.into_iter().filter(|p| p.unit == n));
+                let at = usize::from(n) - 1;
+                part.units[at].drawings = own.units.swap_remove(at).drawings;
+            }
+        }
+        part.arrange_units();
+        for u in units {
+            for pin in u.item.all("pin") {
+                let Some(name) = pin.get("alternate").map(|a| a.arg(1)) else {
+                    continue;
+                };
+                for p in part.pins.iter_mut().filter(|p| p.number == pin.arg(1)) {
+                    p.name = name.into();
+                }
+            }
+        }
         part.fields.insert("library".into(), u.name.clone());
         part.fields.remove("footprint");
         let value = clean(&expand(
@@ -514,6 +521,8 @@ impl Reader<'_, '_> {
         let power = u.lib.get("power");
         let local = power.is_some_and(|p| p.arg(1) == "local");
         if power.is_some() {
+            // Its pins take the value of the symbol, not their own names.
+            part.pins.iter_mut().for_each(|p| p.hidden = false);
             part.fields.insert("value".into(), value.clone());
         }
         if !local {
@@ -531,18 +540,10 @@ impl Reader<'_, '_> {
                 names.extend(pins.map(|p| (p.at, value.clone())));
             }
         } else {
-            for (unit, body) in bodies(u.lib, u.view) {
-                let all = body.all("pin").filter(|_| unit == 0 || unit == u.unit);
-                for pin in all.filter(|p| p.arg(1) == "power_in" && hidden(p)) {
-                    let at = pin.pt_of("at")?;
-                    let name = clean(pin.get("name").map_or("", |n| n.arg(1)));
-                    if !matches!(name.as_str(), "" | "~") {
-                        names.push((Pt::new(at.x.0, -at.y.0), name));
-                    }
-                }
+            // They name a net for the whole project.
+            for p in part.pins.iter_mut().filter(|p| p.hidden) {
+                p.name = clean(&p.name);
             }
-            names.sort();
-            names.dedup();
         }
         Ok((part, names))
     }
@@ -554,43 +555,6 @@ fn drawn(kinds: Vec<DrawingKind>, width: Nm) -> Vec<Drawing> {
     let layer = LayerId::default();
     let one = |kind| Drawing { layer, width, kind };
     kinds.into_iter().map(one).collect()
-}
-/// Turns a unit's body the way it stands on the sheet.
-fn turn(part: &mut Part, at: Pt, rot: Angle, mirror: bool) {
-    let full = |a: i32| Angle(a.rem_euclid(360_000));
-    for d in &mut part.drawings {
-        map_pts(&mut d.kind, |p| place(p, at, rot, mirror));
-        if let DrawingKind::Text { rot: r, .. } = &mut d.kind {
-            *r = full(if mirror { rot.0 - r.0 } else { rot.0 + r.0 });
-        }
-    }
-    for p in &mut part.pins {
-        p.at = place(p.at, at, rot, mirror);
-        p.dir = full(rot.0 + if mirror { 180_000 - p.dir.0 } else { p.dir.0 });
-    }
-}
-/// The corners of everything a part draws, its pins included.
-fn extent(part: &Part) -> (Pt, Pt) {
-    let drawn = part.drawings.iter().filter_map(|d| bounds(&d.kind));
-    drawn
-        .chain(part.pins.iter().map(|p| (p.at, p.at)))
-        .reduce(|(a, b), (c, d)| {
-            (
-                Pt::new(a.x.0.min(c.x.0), a.y.0.min(c.y.0)),
-                Pt::new(b.x.0.max(d.x.0), b.y.0.max(d.y.0)),
-            )
-        })
-        .unwrap_or_default()
-}
-/// The unit's name over its upper left corner, as in "A".
-fn title(part: &mut Part, name: String) {
-    let kind = DrawingKind::Text {
-        at: extent(part).0 - Pt::new(0, GRID / 2),
-        text: name,
-        height: Nm(GRID),
-        rot: Angle(0),
-    };
-    part.drawings.extend(drawn(vec![kind], PEN));
 }
 /// KiCad turns first and then mirrors; the model does it the other way round.
 fn orientation(s: &S) -> Result<(Pt, Angle, bool), String> {
@@ -762,7 +726,7 @@ pub(crate) fn read(
                 lib: lib.unwrap_or(&empty),
                 id: format!("{}/{}", page.chain, uuid(item)),
                 name: clean(word("lib_id")),
-                unit,
+                unit: u8::try_from(unit).unwrap_or(u8::MAX),
                 view: view.and_then(|v| v.arg(1).parse().ok()).unwrap_or(1),
                 designator: designator.into(),
                 at,
@@ -783,10 +747,9 @@ pub(crate) fn read(
         groups.entry(key).or_default().push(i);
     }
     let mut symbols: HashMap<String, SymbolId> = HashMap::new();
-    let mut away: Vec<Away> = Vec::new();
     let mut lists: Vec<Vec<usize>> = Vec::new();
     for list in groups.into_values() {
-        let numbers: HashSet<u32> = list.iter().map(|i| found[*i].unit).collect();
+        let numbers: HashSet<u8> = list.iter().map(|i| found[*i].unit).collect();
         let same = list.iter().all(|i| found[*i].name == found[list[0]].name);
         if numbers.len() == list.len() && same {
             lists.push(list);
@@ -808,107 +771,21 @@ pub(crate) fn read(
             .iter()
             .find(|i| Some(count(found[**i].page)) == most)
             .map_or(first, |i| &found[*i]);
-        let mut whole: Option<Part> = None;
-        let id = SymbolId::new();
-        let mut stand_ins = Vec::new();
-        {
-            let mut all: Vec<u32> = bodies(first.lib, first.view)
-                .filter(|(n, b)| *n > 0 && b.get("pin").is_some())
-                .map(|b| b.0)
-                .collect();
-            all.sort_unstable();
-            all.dedup();
-            if all.len() > list.len() {
-                let what =
-                    "not every unit is placed; the part has only the pins of the placed ones";
-                log.note(what, &first.designator);
-            }
-        }
-        for i in &list {
-            let u = &found[*i];
-            let (mut part, names) = match r.unit(u) {
-                Ok(p) => p,
-                Err(e) => {
-                    log.note(
-                        &format!("symbol drawn without its body: {e}"),
-                        &u.designator,
-                    );
-                    let fields = BTreeMap::from([("library".into(), u.name.clone())]);
-                    let name = u.name.clone();
-                    (
-                        Part {
-                            name,
-                            fields,
-                            ..Part::default()
-                        },
-                        vec![],
-                    )
-                }
+        let mut units: Vec<&Unit> = list.iter().map(|i| &found[*i]).collect();
+        // The home unit gives the part its simulation settings and its value.
+        units.sort_by_key(|u| !std::ptr::eq(*u, home));
+        let (mut part, names) = r.whole(&units).unwrap_or_else(|e| {
+            log.note(
+                &format!("symbol drawn without its body: {e}"),
+                &home.designator,
+            );
+            let part = Part {
+                name: home.name.clone(),
+                fields: BTreeMap::from([("library".into(), home.name.clone())]),
+                ..Part::default()
             };
-            symbols.insert(u.id.clone(), id);
-            let w = &mut wiring[u.page];
-            for (at, name) in names {
-                let at = place(at, u.at, u.rot, u.mirror);
-                r.port(w, &name, at, (Angle(0), false));
-            }
-            let spots = part.pins.iter().map(|p| place(p.at, u.at, u.rot, u.mirror));
-            let spots: Vec<Pt> = spots.collect();
-            w.spots.extend(&spots);
-            w.pins.extend(&spots);
-            if part.prefix == "#PWR" && part.pins.len() == 1 {
-                w.globals.insert(part.name.clone());
-                w.grounded |= part.spice.is_some();
-            }
-            if let (Some(p), Some(at), Some(v)) =
-                (u.lib.get("power"), spots.first(), part.fields.get("value"))
-                && p.arg(1) == "local"
-            {
-                let v = v.clone();
-                w.stub(*at, &v, Pt::new(0, -1));
-            }
-            if list.len() == 1 {
-                whole = Some(part);
-                continue;
-            }
-            let letter = unit_letter(u.unit.saturating_sub(1).min(700) as usize);
-            title(&mut part, letter.clone());
-            turn(&mut part, u.at, u.rot, u.mirror);
-            if u.page == home.page {
-                let base = Pt::default() - home.at;
-                turn(&mut part, base, Angle(0), false);
-                match &mut whole {
-                    Some(all) => {
-                        all.pins.extend(part.pins);
-                        all.drawings.extend(part.drawings);
-                    }
-                    None => whole = Some(part),
-                }
-            } else {
-                // Its nets are not known yet; until then it is a part of its own.
-                let part = r.part(part);
-                let stand_in = SymbolId::new();
-                let symbol = Symbol {
-                    part,
-                    designator: u.designator.clone(),
-                    at: Pt::default(),
-                    rot: Angle(0),
-                    mirror: false,
-                    fields: BTreeMap::new(),
-                    spice_override: None,
-                };
-                w.sheet.symbols.insert(stand_in, symbol);
-                stand_ins.push((u.page, stand_in, letter));
-            }
-        }
-        for (page, stand_in, letter) in stand_ins {
-            away.push(Away {
-                page,
-                stand_in,
-                home: (home.page, id),
-                letter,
-            });
-        }
-        let Some(mut part) = whole else { continue };
+            (part, vec![])
+        });
         let mut fields = own_fields(&home.props, true);
         for v in fields.values_mut() {
             *v = expand(v, vars);
@@ -928,18 +805,55 @@ pub(crate) fn read(
                 log.note("simulation model is kept as fields only", &home.designator);
             }
         }
-        // Several units stand in the part the way they stand on the sheet.
-        let baked = list.len() > 1;
-        let symbol = Symbol {
-            part: r.part(part),
-            designator: home.designator.clone(),
-            at: home.at,
-            rot: if baked { Angle(0) } else { home.rot },
-            mirror: !baked && home.mirror,
-            fields,
-            spice_override: None,
-        };
-        wiring[home.page].sheet.symbols.insert(id, symbol);
+        // By unit, so the first one stands for the part.
+        units.sort_by_key(|u| u.unit);
+        let lead = SymbolId::new();
+        let part_id = r.part(part.clone());
+        for (n, u) in units.into_iter().enumerate() {
+            symbols.insert(u.id.clone(), lead);
+            let unit = if part.units.is_empty() { 0 } else { u.unit };
+            let w = &mut wiring[u.page];
+            for (at, name) in &names {
+                let at = place(*at, u.at, u.rot, u.mirror);
+                r.port(w, name, at, (Angle(0), false));
+            }
+            let shown = part.shown(unit);
+            let spots = shown.pins.iter();
+            let spots = spots.map(|p| place(p.at, u.at, u.rot, u.mirror));
+            let spots: Vec<Pt> = spots.collect();
+            w.spots.extend(&spots);
+            w.pins.extend(&spots);
+            if part.prefix == "#PWR" && part.pins.len() == 1 {
+                w.globals.insert(part.name.clone());
+                w.grounded |= part.spice.is_some();
+            } else {
+                let supply = |p: &&Pin| p.hidden && p.kind == PinKind::PowerIn;
+                for p in shown.pins.iter().filter(supply) {
+                    if !matches!(p.name.as_str(), "" | "~") {
+                        w.globals.insert(p.name.clone());
+                        w.grounded |= is_ground(&p.name);
+                    }
+                }
+            }
+            if let (Some(p), Some(at), Some(v)) =
+                (u.lib.get("power"), spots.first(), part.fields.get("value"))
+                && p.arg(1) == "local"
+            {
+                w.stub(*at, v, Pt::new(0, -1));
+            }
+            let symbol = Symbol {
+                part: part_id,
+                designator: u.designator.clone(),
+                at: u.at,
+                rot: u.rot,
+                mirror: u.mirror,
+                fields: fields.clone(),
+                spice_override: None,
+                unit,
+            };
+            let id = if n == 0 { lead } else { SymbolId::new() };
+            w.sheet.symbols.insert(id, symbol);
+        }
     }
 
     // Wires and names; children first, because a sheet pin needs the names inside.
@@ -1002,8 +916,6 @@ pub(crate) fn read(
     for (page, w) in pages.iter().zip(wiring) {
         project.sheets.insert(page.id, w.finish());
     }
-    let ids: Vec<SheetId> = pages.iter().map(|p| p.id).collect();
-    bring_home(&mut r, &mut project, &ids, away, log);
     project.parts = r.parts;
     let used: HashSet<PartId> = project
         .sheets
@@ -1379,122 +1291,6 @@ fn paper(s: &S, log: &mut Log) -> String {
             log.note("paper size is not available, the sheet has no frame", other);
             String::new()
         }
-    }
-}
-/// Puts units that stand on another sheet next to the rest of their part and joins their pins to where they were.
-fn bring_home(r: &mut Reader, p: &mut Project, ids: &[SheetId], away: Vec<Away>, log: &mut Log) {
-    if away.is_empty() {
-        return;
-    }
-    p.parts.clone_from(&r.parts);
-    let nets = (r.host.nets)(p);
-    let mut net_of: HashMap<(SymbolId, &str), usize> = HashMap::new();
-    for (i, n) in nets.iter().enumerate() {
-        for (s, pin) in &n.pins {
-            net_of.entry((*s, pin.as_str())).or_insert(i);
-        }
-    }
-    let ports = p.sheets.values().flat_map(|s| s.symbols.values());
-    let ports = ports
-        .filter_map(|y| r.parts.get(&y.part))
-        .filter(|x| x.prefix == "#PWR");
-    let mut everywhere: HashSet<String> = ports.map(|x| x.name.clone()).collect();
-    let main = p
-        .sheets
-        .get(&p.root)
-        .into_iter()
-        .flat_map(|s| s.wires.values());
-    everywhere.extend(main.filter_map(|w| w.net_name.clone()));
-    let mut names: HashMap<usize, String> = HashMap::new();
-    for a in away {
-        let (Some(from), Some(to)) = (ids.get(a.page), ids.get(a.home.0)) else {
-            continue;
-        };
-        let Some(mut old) = p.sheets.remove(from) else {
-            continue;
-        };
-        let (Some(new), Some(stand_in)) = (p.sheets.get_mut(to), old.symbols.remove(&a.stand_in))
-        else {
-            p.sheets.insert(*from, old);
-            continue;
-        };
-        let Some(mut unit) = r.parts.get(&stand_in.part).cloned() else {
-            p.sheets.insert(*from, old);
-            continue;
-        };
-        let home_name = new.name.clone();
-        log.note(
-            &format!("unit moved to sheet \"{home_name}\", where the rest of its part is"),
-            &format!("{}{}", stand_in.designator, a.letter),
-        );
-        for d in &unit.drawings {
-            old.shapes.insert(ShapeId::new(), d.clone());
-        }
-        // Right of everything on the sheet, clear of the flags on both sides.
-        let mut corner = Pt::new(0, 0);
-        let boxes = new.children.iter().map(|c| c.at + c.size);
-        let boxes = boxes.chain(new.wires.values().flat_map(|w| w.path.iter().copied()));
-        let boxes: Vec<Pt> = boxes.collect();
-        let mut top = i64::MAX;
-        for q in boxes {
-            corner.x = corner.x.max(q.x);
-            top = top.min(q.y.0);
-        }
-        for y in new.symbols.values() {
-            if let Some(x) = r.parts.get(&y.part) {
-                let (lo, hi) = extent(x);
-                for q in [lo, hi, Pt { x: lo.x, y: hi.y }, Pt { x: hi.x, y: lo.y }] {
-                    let q = place(q, y.at, y.rot, y.mirror);
-                    corner.x = corner.x.max(q.x);
-                    top = top.min(q.y.0);
-                }
-            }
-        }
-        let (lo, _) = extent(&unit);
-        let step = |v: i64| v.div_euclid(2 * GRID) * 2 * GRID;
-        let by = Pt::new(
-            step(corner.x.0 - lo.x.0) + 20 * GRID,
-            step(top.clamp(0, i64::MAX / 4) - lo.y.0),
-        );
-        let (mut w_old, mut w_new) = (Wiring::default(), Wiring::default());
-        let mut done = HashSet::new();
-        for pin in &unit.pins {
-            if let Some(i) = old.no_connects.iter().position(|q| *q == pin.at) {
-                old.no_connects.remove(i);
-                new.no_connects.push(pin.at + by);
-            }
-            let Some(&n) = net_of.get(&(a.stand_in, pin.number.as_str())) else {
-                continue;
-            };
-            let net = &nets[n];
-            if (net.pins.len() < 2 && net.wires.is_empty()) || !done.insert(pin.at) {
-                continue;
-            }
-            let name = names.entry(n).or_insert_with(|| {
-                if net.name == "0" || everywhere.contains(&net.name) || !net.automatic {
-                    return net.name.clone();
-                }
-                format!("{}-{}", stand_in.designator, pin.number)
-            });
-            let flag = (Angle(pin.dir.0.rem_euclid(360_000)), false);
-            let inward = (Angle((pin.dir.0 + 180_000).rem_euclid(360_000)), false);
-            r.port(&mut w_old, name, pin.at, inward);
-            r.port(&mut w_new, name, pin.at + by, flag);
-        }
-        old.symbols.extend(w_old.sheet.symbols);
-        new.symbols.extend(w_new.sheet.symbols);
-        // The part itself: its other units already stand as on the sheet, relative to the symbol.
-        if let Some(y) = new.symbols.get_mut(&a.home.1)
-            && let Some(mut part) = r.parts.get(&y.part).cloned()
-        {
-            turn(&mut unit, by - y.at, Angle(0), false);
-            part.pins.extend(unit.pins);
-            part.drawings.extend(unit.drawings);
-            let id = PartId::new();
-            r.parts.insert(id, part);
-            y.part = id;
-        }
-        p.sheets.insert(*from, old);
     }
 }
 /// Wires follow the pins they end on.

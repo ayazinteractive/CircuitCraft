@@ -50,6 +50,8 @@ fn names_join_and_conflict() {
 
 fn resistors() -> Project {
     let pin = |n: &str, x| Pin {
+        unit: 0,
+        hidden: false,
         number: n.into(),
         name: n.into(),
         at: Pt::new(x, 0),
@@ -57,6 +59,7 @@ fn resistors() -> Project {
         kind: PinKind::Passive,
     };
     let pad = |n: &str, x| Pad {
+        margin: Default::default(),
         number: n.into(),
         at: Pt::new(x, 0),
         rot: Angle(0),
@@ -87,6 +90,7 @@ fn resistors() -> Project {
             s.symbols.insert(
                 SymbolId(i),
                 Symbol {
+                    unit: 0,
                     part: PartId(1),
                     designator: "R1".into(),
                     at: Pt::new(i as i64 * 20, 0),
@@ -321,6 +325,7 @@ fn power_is_global_across_sheets() {
     child(&mut p, 1, 2, &[]);
     for id in [1, 2] {
         let symbol = Symbol {
+            unit: 0,
             part: PartId(1),
             designator: "#PWR".into(),
             at: Pt::default(),
@@ -376,6 +381,8 @@ fn matrix(pins: &[(&str, PinKind)]) -> Vec<String> {
     for (i, (prefix, kind)) in pins.iter().enumerate() {
         let id = i as u128;
         let pin = Pin {
+            unit: 0,
+            hidden: false,
             number: "1".into(),
             name: "n".into(),
             at: Pt::default(),
@@ -390,6 +397,7 @@ fn matrix(pins: &[(&str, PinKind)]) -> Vec<String> {
         };
         p.parts.insert(PartId(id), part);
         let symbol = Symbol {
+            unit: 0,
             part: PartId(id),
             designator: format!("{prefix}{i}"),
             at: Pt::new(0, i as i64),

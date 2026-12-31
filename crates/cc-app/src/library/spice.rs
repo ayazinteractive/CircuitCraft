@@ -152,7 +152,7 @@ mod tests {
     fn part(names: &[&str]) -> Part {
         let mut p = Part::default();
         for (i, n) in names.iter().enumerate() {
-            super::super::draft::add_pin(&mut p);
+            super::super::draft::add_pin(&mut p, 0);
             p.pins[i].name = (*n).into();
         }
         p

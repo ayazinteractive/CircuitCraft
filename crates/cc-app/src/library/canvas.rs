@@ -108,7 +108,7 @@ fn input(
             if pads {
                 draft::hit_footprint(&part, at, tol)
             } else {
-                draft::hit_symbol(&part, at, tol)
+                draft::hit_symbol(&part, l.unit, at, tol)
             }
         };
         if resp.clicked()
@@ -171,7 +171,8 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, l: &mut Library, p: &Project, pads: b
         let new = drawing(l, pads, q);
         draft::add_drawings(&mut part, new, layer(l, pads));
     }
-    let drawn = scene(&part);
+    let shown = l.shown(part.clone());
+    let drawn = scene(&shown);
     ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(id), |ui| {
         if pads {
             let none = part.footprint.as_ref().is_none_or(|f| f.pads.is_empty());
@@ -182,7 +183,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, l: &mut Library, p: &Project, pads: b
             }
             board::show(ui, &drawn, &mut l.footprint);
         } else {
-            let none = part.pins.len() + part.drawings.len() < 2;
+            let none = shown.pins.len() + shown.drawings.len() < 2;
             if none && !l.symbol.fitted {
                 let far = Pt::new(8 * draft::GRID, 8 * draft::GRID);
                 l.symbol.view.fit(rect, Pt::default() - far, far);
@@ -215,7 +216,7 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, l: &mut Library, p: &Project, pads: b
         }
         ui.ctx().request_repaint();
     }
-    caption(ui, rect, l, &part, pads);
+    caption(ui, rect, l, &shown, pads);
     if l.tool != Tool::Select && editing {
         hint(ui, &resp, l, pads);
     }
@@ -232,7 +233,16 @@ fn caption(ui: &egui::Ui, rect: Rect, l: &Library, part: &Part, pads: bool) {
     let text = match named.filter(|_| pads) {
         Some(n) if !n.is_empty() => format!("Footprint  {n}"),
         _ if pads => "Footprint".into(),
-        _ => "Symbol".into(),
+        _ => match l
+            .drafts
+            .last()
+            .map(|d| &d.part)
+            .filter(|x| !x.units.is_empty())
+        {
+            None => "Symbol".into(),
+            Some(_) if l.unit == 0 => "Symbol  what all units share".into(),
+            Some(x) => format!("Symbol  unit {}", x.unit_title(l.unit)),
+        },
     };
     let painter = ui.painter_at(rect);
     let at = rect.left_top() + vec2(Tokens::PAD, Tokens::PAD);

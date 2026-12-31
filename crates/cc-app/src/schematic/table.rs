@@ -52,7 +52,9 @@ struct Column {
     width: f32,
 }
 struct Row {
+    /// Every unit of the row's parts.
     symbols: Vec<SymbolId>,
+    parts: usize,
     fitted: bool,
     /// One for each of `Table::columns`.
     cells: Vec<String>,
@@ -328,16 +330,18 @@ impl Table {
             .map(|(l, own)| {
                 let symbols: Vec<SymbolId> =
                     serde_json::from_value(l["symbols"].clone()).unwrap_or_default();
+                let parts = l["designators"].as_array().map_or(0, Vec::len);
                 let fitted = l["fitted"] == true;
                 let cell = |(c, at): &(Column, Option<usize>)| match c.kind {
                     Kind::Designator => texts(&l["designators"]).join(", "),
-                    Kind::Quantity => symbols.len().to_string(),
+                    Kind::Quantity => parts.to_string(),
                     Kind::Fitted => if fitted { "Yes" } else { "No" }.into(),
                     _ => at.and_then(|i| own.get(i)).cloned().unwrap_or_default(),
                 };
                 let cells = columns.iter().map(cell).collect();
                 Row {
                     symbols,
+                    parts,
                     fitted,
                     cells,
                 }
@@ -456,7 +460,7 @@ impl Table {
             }
             let fixed = match column.kind {
                 Kind::Quantity => Some("The quantity follows from the parts."),
-                Kind::Designator if row.symbols.len() > 1 => {
+                Kind::Designator if row.parts > 1 => {
                     Some("Show one row for each part to change designators.")
                 }
                 Kind::Designator | Kind::Footprint if variant.is_some() => Some(
@@ -756,11 +760,7 @@ fn notes(ui: &mut Ui, t: &Table, s: &mut AppState) {
     let gaps = |title: &str| {
         let c = t.columns.iter().position(|c| c.title == title);
         let open = |r: &&Row| c.is_some_and(|c| r.cells[c].is_empty() && missing(&t.columns[c], r));
-        t.rows
-            .iter()
-            .filter(open)
-            .map(|r| r.symbols.len())
-            .sum::<usize>()
+        t.rows.iter().filter(open).map(|r| r.parts).sum::<usize>()
     };
     let (footprint, number) = (gaps("Footprint"), gaps("Part number"));
     if footprint + number > 0 {
@@ -777,7 +777,7 @@ fn footer(ui: &mut Ui, t: &Table, area: Rect) {
         .hline(area.x_range(), area.bottom(), Stroke::new(1.0, tk.border));
     let font = FontId::proportional(Tokens::SMALL);
     let (rows, columns) = t.selection();
-    let parts: usize = t.down.iter().map(|r| t.rows[*r].symbols.len()).sum();
+    let parts: usize = t.down.iter().map(|r| t.rows[*r].parts).sum();
     let left = format!(
         "{} rows, {parts} parts. Selected: {} x {}",
         t.down.len(),

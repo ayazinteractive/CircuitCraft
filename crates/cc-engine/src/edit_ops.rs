@@ -1,9 +1,7 @@
 //! Commands on selections: move, copy, paste, align, annotate, text and shapes on sheets.
 mod clip;
 pub(crate) mod shift;
-use crate::run::{
-    Res, bad, board_mut, check_designator, err, field_key, missing, params, parse, sheet_mut,
-};
+use crate::run::{Res, bad, board_mut, err, field_key, missing, params, parse, sheet_mut};
 use crate::table::schema;
 use crate::{Access, CommandError, CommandSpec, Effect};
 use cc_model::*;
@@ -159,20 +157,14 @@ fn set_fields(next: &mut Arc<Project>, q: SetFields) -> Res<Value> {
     let mut fields = q.fields;
     let designator = fields.remove("designator");
     for id in &ids {
-        let sheet = crate::run::sheet_of(p, *id)?;
-        if let Some(d) = &designator
-            && p.sheets[&sheet].symbols[id].designator != *d
-        {
-            // With several symbols the second one finds the name taken.
-            check_designator(p, d, "fields")?;
-        }
-        if let Some(s) = sheet_mut(p, Some(sheet))?.1.symbols.get_mut(id) {
-            merge(&mut s.fields, &fields);
-            if let Some(d) = &designator {
-                s.designator.clone_from(d);
-            }
+        crate::run::sheet_of(p, *id)?;
+        if let Some(d) = &designator {
+            // With several components the second one finds the name taken.
+            crate::run::rename_component(p, *id, d, "fields")?;
         }
     }
+    let ids: Vec<_> = crate::run::whole(p, ids).into_iter().collect();
+    crate::run::each(p, &ids, |s| merge(&mut s.fields, &fields));
     Ok(json!({}))
 }
 fn replace(next: &mut Arc<Project>, q: Replace) -> Res<Value> {
@@ -192,10 +184,16 @@ fn replace(next: &mut Arc<Project>, q: Replace) -> Res<Value> {
     };
     let wanted = |key: &str| q.key.as_deref().is_none_or(|k| k == key);
     let mut names = Vec::new();
+    let leads = p.leads();
     for s in p.sheets.values_mut() {
-        for (k, v) in s.symbols.values_mut().flat_map(|y| &mut y.fields) {
-            if wanted(k) {
-                swap(v);
+        for (id, y) in &mut s.symbols {
+            for (_, v) in y.fields.iter_mut().filter(|x| wanted(x.0)) {
+                // The units of a component have the same fields; they count once.
+                if leads.get(id) == Some(id) {
+                    swap(v);
+                } else {
+                    *v = v.replace(&q.find, &q.with);
+                }
             }
         }
         if wanted("net_name") {
@@ -418,40 +416,86 @@ fn annotate(next: &mut Arc<Project>, q: Annotate) -> Res<Value> {
         .collect();
     // Ids rise with age, so of two equal designators the older symbol keeps it.
     all.sort_by_key(|x| x.0);
+    // Units under one name are numbered together; a second copy of a unit needs a name of its own.
+    let mut groups: Vec<Vec<(SymbolId, SheetId, &Symbol)>> = Vec::new();
+    let mut group_of: HashMap<(PartId, &str), usize> = HashMap::new();
+    for x in all {
+        let known = x.2.group().and_then(|g| group_of.get(&g));
+        match known.and_then(|i| groups.get_mut(*i)) {
+            Some(g) if g.iter().all(|y| y.2.unit != x.2.unit) => g.push(x),
+            _ => {
+                if let Some(g) = x.2.group() {
+                    group_of.entry(g).or_insert(groups.len());
+                }
+                groups.push(vec![x]);
+            }
+        }
+    }
     let mut names = Names::default();
     let mut old: HashMap<&str, usize> = HashMap::new();
     let mut fill = Vec::new();
-    for (id, sheet, y) in all {
+    // Components that may still have free units: one of their symbols, their name and the units they have.
+    let mut room: Vec<(&Symbol, String, Vec<u8>)> = Vec::new();
+    for g in &groups {
+        let y = g[0].2;
         *old.entry(&y.designator).or_default() += 1;
         let part = p.parts.get(&y.part);
         // A name without a number, such as "J_USB", was given by hand.
         let numbered = y.designator.ends_with(|c: char| c.is_ascii_digit());
-        if open(&y.designator, part)
-            || (q.scope == Which::All && numbered)
-            || !names.used.insert(y.designator.clone())
-        {
-            let at = if q.order == Order::Down {
-                (y.at.x, y.at.y)
-            } else {
-                (y.at.y, y.at.x)
+        let fresh = open(&y.designator, part);
+        let again = q.scope == Which::All && numbered;
+        if fresh || again || !names.used.insert(y.designator.clone()) {
+            let place = |(id, sheet, y): &(SymbolId, SheetId, &Symbol)| {
+                let at = if q.order == Order::Down {
+                    (y.at.x, y.at.y)
+                } else {
+                    (y.at.y, y.at.x)
+                };
+                (rank.get(sheet).copied(), at, *id)
             };
-            let place = (rank.get(&sheet).copied(), at, id);
-            fill.push((place, sheet, stem(&y.designator, part).to_owned()));
+            let first = g.iter().map(place).min();
+            // Only a unit that has no component yet may join another one.
+            fill.push((first, fresh || !again, stem(&y.designator, part), g));
+        } else if y.unit > 0 {
+            let units = g.iter().map(|x| x.2.unit).collect();
+            room.push((y, y.designator.clone(), units));
         }
     }
-    fill.sort();
-    let plan: Vec<_> = fill
-        .into_iter()
-        .map(|((_, _, id), sheet, prefix)| (sheet, id, names.free(&prefix)))
-        .collect();
+    fill.sort_by_key(|x| x.0);
+    let mut plan: Vec<(SymbolId, SheetId, String)> = Vec::new();
     let mut changes = Vec::new();
-    for (sheet, id, new) in &plan {
-        let was = &p.sheets[sheet].symbols[id].designator;
-        if was != new {
-            changes.push((was.clone(), new.clone(), old[was.as_str()] == 1));
+    for (_, loose, prefix, g) in fill {
+        let y = g[0].2;
+        let like = |x: &Symbol| {
+            (x.part, &x.fields, &x.spice_override) == (y.part, &y.fields, &y.spice_override)
+        };
+        let units: Vec<u8> = g.iter().map(|x| x.2.unit).collect();
+        let fits = |r: &&mut (&Symbol, String, Vec<u8>)| {
+            loose && like(r.0) && r.2.iter().all(|u| !units.contains(u))
+        };
+        let name = match room.iter_mut().find(fits) {
+            Some(r) if y.unit > 0 => {
+                r.2.extend(&units);
+                r.1.clone()
+            }
+            _ => {
+                let name = names.free(prefix);
+                if y.unit > 0 {
+                    room.push((y, name.clone(), units));
+                }
+                name
+            }
+        };
+        if y.designator != name {
+            changes.push((
+                y.designator.clone(),
+                name.clone(),
+                old[y.designator.as_str()] == 1,
+            ));
         }
+        plan.extend(g.iter().map(|x| (x.0, x.1, name.clone())));
     }
-    for (sheet, id, new) in plan {
+    for (id, sheet, new) in plan {
         if let Some(y) = sheet_mut(p, Some(sheet))?.1.symbols.get_mut(&id) {
             y.designator = new;
         }

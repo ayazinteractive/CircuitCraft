@@ -3,10 +3,12 @@ mod arc;
 pub use arc::{Circle, arc_of, flatten};
 pub mod io;
 pub mod samples;
+mod unit;
 pub use cc_geom::{Angle, Nm, Poly, Pt, Seg};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+pub use unit::{PartUnit, unit_letter};
 
 macro_rules! ids { ($($n:ident),*) => { $(
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -126,6 +128,9 @@ pub struct Symbol {
     pub mirror: bool,
     pub fields: BTreeMap<String, String>,
     pub spice_override: Option<String>,
+    /// Which unit of the part it is, from 1; 0 is the whole part. Units with one designator are one component.
+    #[serde(default)]
+    pub unit: u8,
 }
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct PinRef {
@@ -152,6 +157,15 @@ pub struct Part {
     pub footprint: Option<Footprint>,
     pub spice: Option<SpiceModel>,
     pub fields: BTreeMap<String, String>,
+    /// The pieces it can be placed in; `pins` and `drawings` are then relative to the unit's own origin, and
+    /// `drawings` holds what all units share.
+    #[serde(default)]
+    pub units: Vec<PartUnit>,
+    /// The symbol does not print the names or the numbers of its pins.
+    #[serde(default)]
+    pub hide_names: bool,
+    #[serde(default)]
+    pub hide_numbers: bool,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum PinKind {
@@ -172,6 +186,12 @@ pub struct Pin {
     pub at: Pt,
     pub dir: Angle,
     pub kind: PinKind,
+    /// The unit it belongs to, from 1; 0 is on every unit.
+    #[serde(default)]
+    pub unit: u8,
+    /// Not drawn. A hidden supply input joins the net of its name, on all sheets.
+    #[serde(default)]
+    pub hidden: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,6 +239,17 @@ pub struct Pad {
     pub shape: PadShape,
     pub drill: Option<Drill>,
     pub layers: Vec<LayerId>,
+    #[serde(default)]
+    pub margin: PadMargin,
+}
+/// How much larger than the copper the openings of a pad are, on every side; negative is smaller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PadMargin {
+    pub mask: Nm,
+    pub paste: Nm,
+    /// Added to `paste`: this share of the pad's width and height, such as -0.1.
+    pub paste_ratio: f64,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

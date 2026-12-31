@@ -85,7 +85,9 @@ fn board_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
         forms::info_row(ui, "Copper layers", &count(copper_layers(b).count()));
         forms::info_row(ui, "Thickness", &mm(Nm(thick)));
         forms::info_row(ui, "Parts", &count(b.footprints.len()));
-        forms::info_row(ui, "Nets", &count(local(|l| l.nets.len())));
+        let nets = b.footprints.values().flat_map(|f| f.nets.values());
+        let nets = nets.collect::<std::collections::BTreeSet<_>>().len();
+        forms::info_row(ui, "Nets", &count(nets));
         forms::info_row(ui, "Tracks", &count(b.tracks.len()));
         forms::info_row(ui, "Vias", &count(b.vias.len()));
         let zones = b.zones.values().filter(|z| !board::is_teardrop(z));
@@ -163,6 +165,7 @@ pub fn show_in_schematic(s: &mut AppState) {
     let Some(b) = &p.board else { return };
     let ids = footprints(s);
     let symbols = ids.iter().filter_map(|id| b.footprints.get(id)?.symbol);
+    let symbols = symbols.flat_map(|id| p.component(id));
     let mut found = None;
     let mut list = Vec::new();
     for id in symbols {

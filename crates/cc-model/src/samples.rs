@@ -54,6 +54,8 @@ fn circle(x: i64, y: i64, r: i64) -> Vec<Drawing> {
 /// Position in grid units, direction away from the body (degrees).
 fn pin(number: &str, name: &str, x: i64, y: i64, deg: i32, kind: PinKind) -> Pin {
     Pin {
+        unit: 0,
+        hidden: false,
         number: number.into(),
         name: name.into(),
         at: Pt::new(x * G, y * G),
@@ -63,6 +65,7 @@ fn pin(number: &str, name: &str, x: i64, y: i64, deg: i32, kind: PinKind) -> Pin
 }
 fn pad(number: usize, x: f64, y: f64, w: f64, h: f64) -> Pad {
     Pad {
+        margin: Default::default(),
         number: number.to_string(),
         at: Pt::mm(x, y),
         rot: Angle(0),
@@ -150,6 +153,7 @@ fn part(
             card: card.map(Into::into),
         }),
         fields: BTreeMap::from([("value".into(), value.into())]),
+        ..Part::default()
     }
 }
 
@@ -489,6 +493,7 @@ pub fn divider() -> Project {
             footprints.insert(FootprintId(n), placed);
         }
         let symbol = Symbol {
+            unit: 0,
             part,
             designator: designator.into(),
             at,

@@ -118,6 +118,14 @@ fn pick(p: &Project, items: &[Item]) -> Res<Clip> {
             drawings: part_of(&b.drawings, |k| sel.shapes.contains(k)),
             ..Default::default()
         };
+        // A footprint goes with any unit of its component that is copied.
+        for f in clip.board.footprints.values_mut() {
+            let own = f.symbol.map(|s| p.component(s)).unwrap_or_default();
+            let mut own = own.into_iter();
+            f.symbol = own
+                .find(|s| clip.sheet.symbols.contains_key(s))
+                .or(f.symbol);
+        }
         for z in clip.board.zones.values_mut() {
             z.fill.clear();
             z.filled_at = None;
@@ -294,8 +302,21 @@ pub fn paste(
             .collect();
         // R2 before R10, so the copies come in the order of the originals.
         order.sort_by_key(|(k, y)| (y.designator.len(), &y.designator, *k));
+        // Units that were one component stay one.
+        let mut groups: HashMap<(PartId, &str), (String, Vec<u8>)> = HashMap::new();
         for (id, y) in order {
-            let name = rename(&mut names, &y.designator, p.parts.get(&part_ids[&y.part]));
+            let mut new = || rename(&mut names, &y.designator, p.parts.get(&part_ids[&y.part]));
+            let name = match y.group() {
+                None => new(),
+                Some(g) => {
+                    let e = groups.entry(g).or_default();
+                    if e.0.is_empty() || e.1.contains(&y.unit) {
+                        *e = (new(), Vec::new());
+                    }
+                    e.1.push(y.unit);
+                    e.0.clone()
+                }
+            };
             if symbol_ids.insert(id, (SymbolId::new(), name)).is_some() {
                 return Err(wrong("Two symbols have the same id"));
             }

@@ -372,6 +372,7 @@ mod tests {
             designator: name.into(),
             footprint: Footprint {
                 pads: vec![Pad {
+                    margin: Default::default(),
                     number: "1".into(),
                     at: Pt::default(),
                     rot: Angle(0),

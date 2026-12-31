@@ -38,11 +38,18 @@ pub struct State {
     /// Its definition, needed when the project does not hold the part yet
     pub ghost_part: Option<Part>,
     pub ghost_rot: Angle,
+    /// The unit of it that comes next, 0 for the whole part, and the component it belongs to if there is one already
+    pub ghost_unit: u8,
+    pub ghost_name: Option<String>,
+    /// Only the units this component still lacks, then the tool ends
+    pub ghost_rest: bool,
     /// Where the application got the ghost: its library id, and the footprint chosen for it
     pub source: Option<(String, Option<String>)>,
     /// What the tool "paste" shows at the pointer: the root sheet of this project, top left at the origin
     pub ghost_sheet: Option<Arc<Project>>,
     pub fitted: bool,
+    /// Fits the whole page instead of the drawing on it.
+    pub page: bool,
     /// A point to bring into view, once
     pub reveal: Option<Pt>,
     pub grid_off: bool,
@@ -206,16 +213,19 @@ fn sheet_number(p: &Project, id: SheetId) -> usize {
     let all = hierarchy(p);
     all.iter().position(|x| x.0 == id).map_or(1, |n| n + 1)
 }
+/// What the first view shows: the drawing, or the empty page. Around a small drawing the page would leave the texts too
+/// small to read.
 fn extent(p: &Project, sh: &Sheet) -> (Pt, Pt) {
     let boxes = sh.symbols.values().map(|y| geom::symbol_box(p, y));
     let all = boxes
-        .chain(paper_area(&sh.paper))
         .flat_map(|(a, b)| [a, b])
         .chain(sh.wires.values().flat_map(|w| w.path.iter().copied()))
         .chain(sh.children.iter().flat_map(|c| [c.at, c.at + c.size]))
         .chain(drawing_points(sh.shapes.values()));
     let far = Pt::new(20 * GRID, 20 * GRID);
-    bounds(all).unwrap_or((Pt::default() - far, far))
+    bounds(all)
+        .or_else(|| paper_area(&sh.paper))
+        .unwrap_or((Pt::default() - far, far))
 }
 /// Font size at which the space of a label is measured, large enough for rounding not to matter.
 const MEASURED: f32 = 28.0;
@@ -267,12 +277,12 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
         s.fitted = false;
     }
     if !s.fitted && rect.width() > 1.0 && rect.height() > 1.0 {
-        let (a, b) = extent(p, sh);
+        let page = paper_area(&sh.paper).filter(|_| s.page);
+        let (a, b) = page.unwrap_or_else(|| extent(p, sh));
         s.view.fit(rect, a, b);
-        if paper_area(&sh.paper).is_some() {
-            // Paper brings its own margin.
-            s.view.scale *= 1.3;
-        }
+        // Paper brings its own margin; a drawing keeps a little for the texts beside its parts.
+        let paper = paper_area(&sh.paper) == Some((a, b));
+        s.view.scale *= if paper { 1.3 } else { 1.15 };
         s.fitted = true;
         s.fit = Some((rect.size(), s.view));
     }
@@ -304,6 +314,7 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
     let mut target = None;
     let mut mark = None;
     let mut band = None;
+    let unit_hint;
     let mut hint = "";
     let selecting = !drawing
         && !matches!(
@@ -342,7 +353,9 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
                 (true, true) => "Click to start",
                 (true, false) => "Click a pin or a wire to start",
                 (false, true) => "Click to connect",
-                (false, false) => "Click for a corner, Space bends the other way, double-click ends",
+                (false, false) => {
+                    "Click for a corner, Space bends the other way, double-click ends"
+                }
             };
             if let Some(q) = end.filter(|_| !preview.is_empty()) {
                 push_bend(p, sh, &mut preview, q, s.flip);
@@ -350,6 +363,15 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
         }
         "place" => {
             hint = "Click to place, R turns, Esc ends";
+            let own = || s.ghost.and_then(|g| p.parts.get(&g));
+            if let Some(part) = s.ghost_part.as_ref().or_else(own)
+                && s.ghost_unit > 0
+            {
+                let name = s.ghost_name.as_deref().unwrap_or(&part.name);
+                let unit = part.unit_title(s.ghost_unit);
+                unit_hint = format!("Click to place unit {unit} of {name}, R turns, Esc ends");
+                hint = &unit_hint;
+            }
             if let (Some(at), Some(part)) = (click, s.ghost) {
                 out.push(Event::Place {
                     part,
@@ -567,7 +589,11 @@ pub fn show(ui: &mut egui::Ui, p: &Project, sheet: SheetId, s: &mut State) -> Ve
         "place" => {
             let own = || s.ghost.and_then(|g| p.parts.get(&g));
             if let Some(part) = s.ghost_part.as_ref().or_else(own) {
-                ghost.symbol(part, (at, s.ghost_rot, false), eda.symbol);
+                ghost.symbol(
+                    &part.shown(s.ghost_unit),
+                    (at, s.ghost_rot, false),
+                    eda.symbol,
+                );
             }
         }
         "text" if !s.name.trim().is_empty() => {

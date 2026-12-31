@@ -95,13 +95,9 @@ pub(super) fn rows(
         .map(|(id, y)| {
             let value = y.fields.get("value").map_or("", String::as_str);
             let sel = selected.contains(&Item::Symbol(c.sheet, *id));
-            let label = format!("{}  {value}", y.designator).trim_end().to_string();
+            let label = format!("{}  {value}", y.label()).trim_end().to_string();
             // R2 before R10.
-            let order = (
-                stem(&y.designator),
-                y.designator.len(),
-                y.designator.clone(),
-            );
+            let order = (stem(&y.designator), y.designator.len(), y.label());
             (
                 order,
                 (

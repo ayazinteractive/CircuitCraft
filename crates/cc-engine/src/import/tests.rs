@@ -241,3 +241,42 @@ fn teardrops_may_overlap() {
     };
     assert_eq!((plain, drops), (1, 0));
 }
+#[test]
+fn units_stay_where_they_were_drawn() {
+    let (mut s, reply) = open(&fixtures().join("import/e.kicad_sch"));
+    let p = s.project().clone();
+    let place = |d: &str| -> Vec<(u8, SheetId, Pt)> {
+        let on = p
+            .sheets
+            .iter()
+            .flat_map(|(k, s)| s.symbols.values().map(move |y| (*k, y)));
+        let own = on.filter(|(_, y)| y.designator == d);
+        let mut out: Vec<_> = own.map(|(k, y)| (y.unit, k, y.at)).collect();
+        out.sort();
+        out
+    };
+    let u1 = place("U1");
+    assert_eq!(
+        u1.iter().map(|x| x.0).collect::<Vec<_>>(),
+        [1, 2, 3],
+        "{reply}"
+    );
+    assert_eq!(
+        (u1[1].2, u1[2].2),
+        (Pt::mm(101.6, 152.4), Pt::mm(152.4, 152.4))
+    );
+    let u2 = place("U2");
+    assert!(u2.iter().any(|x| x.1 != u2[0].1), "on two sheets: {u2:?}");
+    let moved = reply["warnings"].to_string();
+    assert!(!moved.contains("moved"), "{moved}");
+    // Both are one component each.
+    let v = s
+        .execute("board.update_from_schematic", &json!({}))
+        .unwrap();
+    let ids: BTreeSet<_> = p
+        .symbols()
+        .filter(|x| x.1.designator == "U2")
+        .map(|x| p.leads()[&x.0])
+        .collect();
+    assert_eq!(ids.len(), 1, "{v}");
+}

@@ -64,6 +64,8 @@ enum Pick {
 pub struct Library {
     /// The last one is open; the others are kept because they have unsaved changes.
     drafts: Vec<Draft>,
+    /// The unit on screen, from 1; 0 is a part in one piece, or what all units share.
+    unit: u8,
     sel: Option<Sel>,
     tool: Tool,
     query: String,
@@ -112,6 +114,7 @@ impl Library {
             }
             true
         });
+        self.keep_unit();
         if self.drafts.is_empty() {
             let first = p.parts.iter().next();
             self.open(first.map_or_else(Draft::blank, |(id, x)| Draft::open(*id, x)));
@@ -119,6 +122,7 @@ impl Library {
     }
     fn open(&mut self, d: Draft) {
         self.drafts.retain(Draft::dirty);
+        self.unit = d.part.unit_count().min(1);
         self.drafts.push(d);
         self.sel = None;
         self.drag = None;
@@ -150,13 +154,40 @@ impl Library {
         let all = p.parts.values().chain(parts_panel::builtin()).chain(drafts);
         all.map(|x| x.name.clone()).collect()
     }
-    fn part(&self) -> Part {
-        self.drafts
-            .last()
-            .map(|d| d.part.clone())
-            .unwrap_or_default()
+    /// An undo may take the unit on screen away.
+    fn keep_unit(&mut self) {
+        let n = self.drafts.last().map_or(0, |d| d.part.unit_count());
+        self.unit = self.unit.min(n);
     }
-    fn edit(&mut self, p: &Project, new: Part) {
+    /// The part to edit: its `drawings` are those of the unit on screen. `edit` takes it back.
+    fn part(&self) -> Part {
+        let part = self.drafts.last().map(|d| d.part.clone());
+        let mut part = part.unwrap_or_default();
+        draft::swap_unit(&mut part, self.unit);
+        part
+    }
+    /// What the symbol view shows of an edited part: one unit, or what all units share.
+    fn shown(&self, mut part: Part) -> Part {
+        draft::swap_unit(&mut part, self.unit);
+        if self.unit > 0 {
+            return part.shown(self.unit).into_owned();
+        }
+        if !part.units.is_empty() {
+            part.pins.retain(|x| x.unit == 0);
+            part.units.clear();
+        }
+        part
+    }
+    fn edit(&mut self, p: &Project, mut new: Part) {
+        draft::swap_unit(&mut new, self.unit);
+        if self.drafts.last().is_none_or(|d| d.part == new) {
+            return;
+        }
+        // The whole symbol keeps its units apart, whatever one of them has become.
+        new.arrange_units();
+        self.set(p, new);
+    }
+    fn set(&mut self, p: &Project, new: Part) {
         if self.drafts.last().is_none_or(|d| d.part == new) {
             return;
         }
@@ -272,8 +303,9 @@ fn add(s: &mut AppState) {
         .iter()
         .find(|(_, x)| x.name == name)
         .map(|(id, _)| *id);
+    let part = json!({"part": d.part});
     let id = known.or_else(|| {
-        let v = s.run("library.part_save", json!({"part": s.library.part()}))?;
+        let v = s.run("library.part_save", part)?;
         PartId::try_from(v["id"].as_str()?.to_string()).ok()
     });
     let Some(id) = id else { return };
@@ -466,7 +498,7 @@ fn apply(s: &mut AppState, id: &str) {
         }
         "part.duplicate" => {
             let mut d = Draft {
-                part: l.part(),
+                part: l.drafts.last().map(|d| d.part.clone()).unwrap_or_default(),
                 ..Default::default()
             };
             d.part.name = draft::free_name(&format!("{} copy", d.part.name), &l.names(&p));
@@ -548,7 +580,7 @@ fn apply(s: &mut AppState, id: &str) {
         "part.pin" | "part.pad" => {
             let mut part = l.part();
             let sel = if id == "part.pin" {
-                draft::add_pin(&mut part)
+                draft::add_pin(&mut part, l.unit)
             } else {
                 draft::add_pad(&mut part)
             };
@@ -562,12 +594,35 @@ fn apply(s: &mut AppState, id: &str) {
                 l.edit(&p, part);
             }
         }
+        "part.unit_add" | "part.unit_remove" => {
+            let mut part = l.drafts.last().map(|d| d.part.clone()).unwrap_or_default();
+            if id == "part.unit_add" {
+                if part.units.len() >= 255 {
+                    s.notice = Some("A part has at most 255 units.".into());
+                    return;
+                }
+                draft::add_unit(&mut part);
+            } else {
+                draft::remove_unit(&mut part, l.unit);
+            }
+            part.arrange_units();
+            let last = part.unit_count();
+            l.set(&p, part);
+            l.unit = if id == "part.unit_add" {
+                last
+            } else {
+                l.unit.min(last)
+            };
+            l.sel = None;
+            l.symbol.fitted = false;
+        }
         "edit.undo" | "edit.redo" => {
             l.sel = None;
             l.corner = None;
             if let Some(d) = l.drafts.last_mut() {
                 d.step(id == "edit.undo");
             }
+            l.keep_unit();
         }
         _ => {}
     }

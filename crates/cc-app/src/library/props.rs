@@ -153,6 +153,45 @@ fn part_rows(ui: &mut Ui, p: &mut Part) {
     if web(link) {
         ui.hyperlink_to("Open datasheet", link).on_hover_text(link);
     }
+    for (label, hide) in [
+        ("Show pin names", &mut p.hide_names),
+        ("Show pin numbers", &mut p.hide_numbers),
+    ] {
+        let mut on = !*hide;
+        check_row(ui, label, &mut on);
+        *hide = !on;
+    }
+}
+/// "All units", "A", "B"…; only the first one for a part in one piece.
+fn unit_names(part: &Part) -> Vec<String> {
+    let all = (1..=part.unit_count()).map(|u| part.unit_title(u));
+    std::iter::once("All units".to_string())
+        .chain(all)
+        .collect()
+}
+/// The unit on screen. Gives back the action a button asked for.
+fn unit_rows(ui: &mut Ui, l: &mut Library) -> Option<&'static str> {
+    let names = unit_names(&l.drafts.last()?.part);
+    if names.len() == 1 {
+        return push_button(ui, "Split into units", false).then_some("part.unit_add");
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut i = usize::from(l.unit);
+    if choice_row(ui, "Show unit", &names, &mut i) {
+        l.unit = u8::try_from(i).unwrap_or(l.unit);
+        l.sel = None;
+        l.symbol.fitted = false;
+    }
+    let mut out = None;
+    ui.horizontal(|ui| {
+        if push_button(ui, "Add unit", false) {
+            out = Some("part.unit_add");
+        }
+        if l.unit > 0 && push_button(ui, "Remove unit", false) {
+            out = Some("part.unit_remove");
+        }
+    });
+    out
 }
 /// The footprint field; `true`: open the wizard.
 fn footprint_rows(ui: &mut Ui, l: &mut Library, p: &mut Part, notice: &mut Option<String>) -> bool {
@@ -224,9 +263,18 @@ fn spice_rows(ui: &mut Ui, p: &mut Part, notice: &mut Option<String>) -> bool {
     }
     push_button(ui, "Attach model from file", false)
 }
-fn pin_rows(ui: &mut Ui, p: &mut Pin, notice: &mut Option<String>) {
+/// `units`: the choices when the part has units, the first is "All units".
+fn pin_rows(ui: &mut Ui, p: &mut Pin, units: &[String], notice: &mut Option<String>) {
     text_row(ui, "Number", &mut p.number);
     text_row(ui, "Name", &mut p.name);
+    if units.len() > 1 {
+        let all: Vec<&str> = units.iter().map(String::as_str).collect();
+        let mut i = usize::from(p.unit);
+        if choice_row(ui, "Unit", &all, &mut i) {
+            p.unit = u8::try_from(i).unwrap_or(p.unit);
+        }
+    }
+    check_row(ui, "Hidden", &mut p.hidden);
     let mut i = kind_index(p.kind);
     if choice_row(ui, "Type", &KINDS.map(|k| k.1), &mut i)
         && let Some(k) = KINDS.get(i)
@@ -306,6 +354,19 @@ fn pad_rows(ui: &mut Ui, p: &mut Pad, notice: &mut Option<String>) {
         let mut back = usize::from(p.layers.contains(&B_CU) && !p.layers.contains(&F_CU));
         if segmented_row(ui, "Side", &["Front", "Back"], &mut back) {
             draft::set_back(p, back == 1);
+        }
+    }
+    let m = &mut p.margin;
+    length_row(ui, "Mask margin", &mut m.mask, -MAX, notice);
+    length_row(ui, "Paste margin", &mut m.paste, -MAX, notice);
+    let mut ratio = Some(m.paste_ratio * 100.0);
+    if number_row(ui, "Paste ratio", &mut ratio, "%")
+        && let Some(v) = ratio
+    {
+        if v.abs() <= 100.0 {
+            m.paste_ratio = v / 100.0;
+        } else {
+            *notice = Some("The paste ratio must be between -100 and 100 %.".into());
         }
     }
     for (label, paste) in [("Solder mask opening", false), ("Solder paste", true)] {
@@ -421,6 +482,9 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
         group(ui, |ui| add = push_button(ui, "Add to project", true));
     }
     let mut steps = (false, false);
+    let mut unit = None;
+    // The edit goes back into the unit it was read from.
+    let shown = s.library.unit;
     // The text typed for one item must not appear in the fields of the next one.
     let id = d.map(|d| (d.id, d.base.name.clone()));
     ui.push_id((format!("{sel:?}"), id), |ui| {
@@ -435,6 +499,7 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
             }),
             None => {
                 group(ui, |ui| part_rows(ui, &mut part));
+                dock::section(ui, "Units", |ui| unit = unit_rows(ui, l));
                 dock::section(ui, "Footprint", |ui| {
                     steps.0 = footprint_rows(ui, l, &mut part, notice);
                 });
@@ -443,8 +508,9 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
                 });
             }
             Some(Sel::Pin(i)) => {
+                let units = unit_names(&part);
                 if let Some(x) = part.pins.get_mut(i) {
-                    group(ui, |ui| pin_rows(ui, x, notice));
+                    group(ui, |ui| pin_rows(ui, x, &units, notice));
                 }
             }
             Some(Sel::Pad(i)) => {
@@ -466,7 +532,12 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
             }
         }
     });
+    let next = std::mem::replace(&mut s.library.unit, shown);
     s.library.edit(p, part);
+    s.library.unit = next;
+    if let Some(id) = unit {
+        apply(s, id);
+    }
     if add {
         apply(s, "part.add");
     }
@@ -578,7 +649,7 @@ fn array_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut a: Array) {
     };
     if done == Some(true) {
         let mut part = s.library.part();
-        match a.add(&mut part) {
+        match a.add(&mut part, s.library.unit) {
             Ok(sel) => {
                 s.library.edit(p, part);
                 s.library.sel = Some(sel);

@@ -47,6 +47,13 @@ pub fn import_kicad(next: &mut Arc<Project>, path: PathBuf) -> Res<Value> {
 }
 pub(crate) fn check(part: &Part) -> Res<()> {
     let mut seen = BTreeSet::new();
+    if part.units.len() == 1 || part.units.len() > 255 {
+        return Err(bad("part.units", "A part has no units or 2 to 255 of them"));
+    }
+    if let Some(p) = part.pins.iter().find(|p| p.unit > part.unit_count()) {
+        let message = format!("Pin {}: the part has no unit {}", p.number, p.unit);
+        return Err(bad("part.pins", message));
+    }
     for pin in &part.pins {
         if pin.number.trim().is_empty() {
             return Err(bad("part.pins", "Every pin needs a number"));
@@ -62,6 +69,19 @@ pub(crate) fn check(part: &Part) -> Res<()> {
         }
     }
     for pad in part.footprint.iter().flat_map(|f| &f.pads) {
+        let m = pad.margin;
+        if m.mask.0.abs() > MAX_POINT
+            || m.paste.0.abs() > MAX_POINT
+            || !(-1.0..=1.0).contains(&m.paste_ratio)
+        {
+            return Err(bad(
+                "part.footprint",
+                format!(
+                    "Pad {}: a margin of its openings is out of range",
+                    pad.number
+                ),
+            ));
+        }
         let sizes = [Some(pad.size), pad.drill.as_ref().map(|d| d.size)];
         if sizes
             .into_iter()

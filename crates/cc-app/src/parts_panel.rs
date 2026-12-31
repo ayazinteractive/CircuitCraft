@@ -455,6 +455,10 @@ fn preview(ui: &mut Ui, panel: &mut PartsPanel) -> bool {
             &row.note
         };
         draw_line(ui, note, Tokens::SMALL, tk.text_dim).on_hover_text(note);
+        let part = panel.preview.as_ref().and_then(|x| x.as_ref().ok());
+        if let Some(units) = part.and_then(|x| x.part.units_text()) {
+            draw_line(ui, &units, Tokens::SMALL, tk.text_dim);
+        }
         let foot = 2.0 * Tokens::CONTROL + 12.0;
         let (pictures, _) = ui.allocate_exact_size(
             vec2(width, (ui.available_height() - foot).max(40.0)),

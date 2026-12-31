@@ -1,13 +1,11 @@
 //! Symbol libraries (`.kicad_sym`).
-use super::{bounds, graphic, lines, map_pts, text};
+use super::{graphic, lines, map_pts, text};
 use crate::sexp::{self, S};
 use cc_model::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// KiCad's pen for symbol lines without a width of their own (6 mil).
 const PEN: Nm = Nm(152_400);
-/// Pins stay on this grid when units are moved.
-const STEP: i64 = 2_540_000;
 
 /// What a library search needs to know about a symbol.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -153,7 +151,7 @@ fn part<'a, 't>(library: &Library<'a, 't>, sym: &'a S<'t>) -> Result<Part, Strin
     };
     part.fields = own_fields(&fields, false);
     let base = chain.last().copied().unwrap_or(sym);
-    body(base, &mut part).map_err(|e| format!("{}: {e}", part.name))?;
+    body(base, 1, false, &mut part).map_err(|e| format!("{}: {e}", part.name))?;
     usable(&mut part, base.get("power").is_some(), &get);
     Ok(part)
 }
@@ -187,6 +185,8 @@ pub(crate) fn usable<'a>(part: &mut Part, power: bool, sim: &dyn Fn(&str) -> &'a
         })
     };
     if power {
+        // It is the symbol itself that joins the net, and an open one has to be seen.
+        part.pins.iter_mut().for_each(|p| p.hidden = false);
         // KiCad names the net after the value, `cc_net` after the part.
         if let ([pin], Some(v)) = (part.pins.as_slice(), part.fields.get("value"))
             && pin.kind == PinKind::PowerIn
@@ -311,95 +311,34 @@ pub(crate) fn units(sym: &S, view: u32, placed: bool) -> Result<BTreeMap<u32, Un
     }
     Ok(units)
 }
-fn body(sym: &S, part: &mut Part) -> Result<(), String> {
-    let mut units = units(sym, 1, false)?;
+/// Pins, drawings and units of a symbol; what all units share stays in unit 0. `placed` as for `units`.
+pub(crate) fn body(sym: &S, view: u32, placed: bool, part: &mut Part) -> Result<(), String> {
+    let quiet = |key: &str| sym.get(key).is_some_and(super::hidden);
+    (part.hide_names, part.hide_numbers) = (quiet("pin_names"), quiet("pin_numbers"));
+    let mut units = units(sym, view, placed)?;
     let common = units.remove(&0).unwrap_or_default();
-    let count = units.len();
-    let mut shared = Some(common.pins);
-    for (i, u) in units.values_mut().enumerate() {
-        u.drawings.splice(0..0, common.drawings.iter().cloned());
-        u.pins.splice(0..0, shared.take().unwrap_or_default());
-        if u.name.is_empty() {
-            u.name = unit_letter(i);
+    (part.pins, part.drawings) = (common.pins, common.drawings);
+    if units.len() < 2 {
+        for u in units.into_values() {
+            part.pins.extend(u.pins);
+            part.drawings.extend(u.drawings);
         }
-    }
-    if count < 2 {
-        let u = units.into_values().next().unwrap_or(Unit {
-            pins: shared.unwrap_or_default(),
-            drawings: common.drawings,
-            ..Unit::default()
-        });
-        (part.pins, part.drawings) = (u.pins, u.drawings);
         return Ok(());
     }
-    side_by_side(units.into_values().collect(), part);
-    Ok(())
-}
-pub(crate) fn unit_letter(i: usize) -> String {
-    let c = |n: usize| char::from(b'A' + (n % 26) as u8);
-    match i / 26 {
-        0 => c(i).into(),
-        n => [c(n - 1), c(i)].iter().collect(),
-    }
-}
-/// The model has no units: they stand in columns, each under its name, in a block about as wide as it is high.
-fn side_by_side(units: Vec<Unit>, part: &mut Part) {
-    const GAP: i64 = 2 * STEP;
-    let up = |v: i64| (v + STEP - 1).div_euclid(STEP) * STEP;
-    let boxes: Vec<(Pt, Pt)> = units
-        .iter()
-        .map(|u| {
-            let drawn = u.drawings.iter().filter_map(|d| bounds(&d.kind));
-            let pins = u.pins.iter().map(|p| (p.at, p.at));
-            drawn
-                .chain(pins)
-                .reduce(|(a, b), (c, d)| {
-                    (
-                        Pt::new(a.x.0.min(c.x.0), a.y.0.min(c.y.0)),
-                        Pt::new(b.x.0.max(d.x.0), b.y.0.max(d.y.0)),
-                    )
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-    let height = |b: &(Pt, Pt)| b.1.y.0 - b.0.y.0 + STEP + GAP;
-    let width = |b: &(Pt, Pt)| b.1.x.0 - b.0.x.0 + 2 * GAP;
-    let area: f64 = boxes
-        .iter()
-        .map(|b| height(b) as f64 * width(b) as f64)
-        .sum();
-    let tallest = boxes.iter().map(height).max().unwrap_or(0);
-    let limit = tallest.max(area.sqrt() as i64);
-    let Some(&(origin, _)) = boxes.first() else {
-        return;
-    };
-    let (mut x, mut y, mut wide) = (origin.x.0, origin.y.0, 0);
-    for (mut u, b) in units.into_iter().zip(boxes) {
-        if y > origin.y.0 && y + height(&b) - origin.y.0 > limit {
-            (x, y, wide) = (x + wide, origin.y.0, 0);
-        }
-        let by = Pt::new(up(x - b.0.x.0), up(y - b.0.y.0));
-        for d in &mut u.drawings {
-            map_pts(&mut d.kind, |p| p + by);
-        }
-        u.pins.iter_mut().for_each(|p| p.at = p.at + by);
-        part.pins.extend(u.pins);
-        part.drawings.extend(u.drawings);
-        // Over the left end, out of the way of wires to pins in the middle of the top.
-        let corner = Pt::new(b.0.x.0 + STEP / 2, b.0.y.0 - STEP / 2);
-        part.drawings.push(Drawing {
-            layer: LayerId::default(),
-            width: PEN,
-            kind: DrawingKind::Text {
-                at: corner + by,
-                text: u.name,
-                height: Nm(STEP / 2),
-                rot: Angle(0),
-            },
+    let last = units.keys().next_back().copied().unwrap_or(0);
+    let last = u8::try_from(last).map_err(|_| "more than 255 units")?;
+    for n in 1..=last {
+        let u = units.remove(&n.into()).unwrap_or_default();
+        part.pins
+            .extend(u.pins.into_iter().map(|p| Pin { unit: n, ..p }));
+        part.units.push(PartUnit {
+            name: u.name,
+            at: Pt::default(),
+            drawings: u.drawings,
         });
-        y = b.1.y.0 + by.y.0 + STEP + GAP;
-        wide = wide.max(width(&b) + STEP);
     }
+    part.arrange_units();
+    Ok(())
 }
 /// The pins of one entry and its drawing. A hidden pin keeps its place and its connection but is not drawn.
 fn pins(item: &S) -> Result<(Vec<Pin>, Vec<DrawingKind>), String> {
@@ -419,6 +358,8 @@ fn pins(item: &S) -> Result<(Vec<Pin>, Vec<DrawingKind>), String> {
     };
     let pin = |number| {
         Ok::<_, String>(Pin {
+            unit: 0,
+            hidden: super::hidden(item),
             number,
             name: item.need("name")?.arg(1).into(),
             at: tip,

@@ -1,10 +1,13 @@
 mod edits;
+mod units;
 use super::*;
 use cc_model::*;
 use serde_json::json;
 
 fn session() -> Session {
     let pin = |n: &str, x| Pin {
+        unit: 0,
+        hidden: false,
         number: n.into(),
         name: n.into(),
         at: Pt::new(x, 0),

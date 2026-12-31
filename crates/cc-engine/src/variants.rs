@@ -156,6 +156,9 @@ fn assign(next: &mut Arc<Project>, mut q: Assign) -> Res<Value> {
     }
     let mut absent = BTreeMap::new();
     for id in &q.symbols {
+        sheet_of(next, *id)?;
+    }
+    for id in &crate::run::whole(next, q.symbols.iter().copied()) {
         let s = &next.sheets[&sheet_of(next, *id)?].symbols[id];
         absent.insert(*id, s.fields.contains_key("dnp"));
     }
@@ -186,7 +189,11 @@ fn assign(next: &mut Arc<Project>, mut q: Assign) -> Res<Value> {
     Ok(json!({}))
 }
 fn list(p: &Project) -> Value {
-    let symbols = || p.sheets.values().flat_map(|s| &s.symbols);
+    let leads = p.leads();
+    let symbols = || {
+        let all = p.sheets.values().flat_map(|s| &s.symbols);
+        all.filter(|x| leads.get(x.0) == Some(x.0))
+    };
     let variants: Vec<Value> = p
         .variants
         .iter()
@@ -217,7 +224,10 @@ fn parts(p: &Project, group: bool) -> Value {
         d.to_owned()
     };
     let shown = p.resolved();
+    let leads = shown.leads();
     let symbols = shown.sheets.values().flat_map(|s| &s.symbols);
+    // A component has one row, which stands for the units it has.
+    let symbols = symbols.filter(|x| leads.get(x.0) == Some(x.0));
     let mut all: Vec<(String, u64, &str, SymbolId)> = symbols
         .map(|(id, s)| {
             let head = head(s);
@@ -233,7 +243,12 @@ fn parts(p: &Project, group: bool) -> Value {
         parts: shown.parts.clone(),
         ..Default::default()
     };
+    for s in bare.sheets.values_mut() {
+        s.symbols.retain(|id, _| row_of.contains_key(id));
+    }
     for (id, s) in bare.sheets.values_mut().flat_map(|s| &mut s.symbols) {
+        // It is alone now.
+        s.unit = 0;
         let row = row_of.get(id).copied().unwrap_or_default();
         s.designator = format!("{}{row}", head(s));
         if !group {
@@ -262,7 +277,7 @@ fn parts(p: &Project, group: bool) -> Value {
                 all.get(d[head.len()..].parse::<usize>().ok()?)
             };
             let own: Vec<_> = l.designators.iter().filter_map(of).collect();
-            let ids: Vec<SymbolId> = own.iter().map(|x| x.3).collect();
+            let ids: Vec<SymbolId> = own.iter().flat_map(|x| shown.component(x.3)).collect();
             let names: Vec<&str> = own.iter().map(|x| x.2).collect();
             json!({"symbols": ids, "designators": names, "cells": pick(&l.cells), "fitted": l.fitted})
         })

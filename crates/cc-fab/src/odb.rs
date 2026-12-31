@@ -648,7 +648,7 @@ pub fn odb(p: &Project) -> Result<Files, String> {
     Ok(files.into_iter().collect())
 }
 fn usage(f: &Feature, kind: LayerKind) -> &'static str {
-    match (f.shape, kind) {
+    match (&f.shape, kind) {
         (crate::features::Shape::Via(_), LayerKind::Copper) => ";0=1",
         (crate::features::Shape::Pad(_, pad), LayerKind::Copper) if pad.drill.is_some() => ";0=0",
         (crate::features::Shape::Pad(..), LayerKind::Copper) => ";0=0,1",

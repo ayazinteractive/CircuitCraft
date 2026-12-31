@@ -177,7 +177,9 @@ fn analysis_error(a: &Analysis) -> Option<(&'static str, &'static str)> {
 pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
     let (nets, _) = cc_net::extract(p);
     let mut errors = Vec::new();
-    let mut node_of: BTreeMap<(SheetId, PinRef), String> = BTreeMap::new();
+    let leads = p.leads();
+    let lead = |id: &SymbolId| leads.get(id).copied().unwrap_or(*id);
+    let mut node_of: BTreeMap<(SymbolId, String), String> = BTreeMap::new();
     let mut lines = Vec::new();
     // ngspice ignores case and treats "gnd" as ground: this would be a silent short.
     let mut seen: HashSet<String> = HashSet::new();
@@ -207,15 +209,17 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
             }
             node
         };
-        for pin in &net.pins {
-            node_of.insert(pin.clone(), node.clone());
+        // Of a component in several units, the device stands under the first one.
+        for (_, pin) in &net.pins {
+            let key = (lead(&pin.symbol), pin.pin.clone());
+            node_of.insert(key, node.clone());
         }
     }
 
     let mut cards = BTreeSet::new();
     let mut names = BTreeSet::new();
     for (sid, sheet) in &p.sheets {
-        for (id, s) in &sheet.symbols {
+        for (id, s) in sheet.symbols.iter().filter(|x| lead(x.0) == *x.0) {
             let mut fail = |code: &str, m: String| {
                 let subject = vec![Item::Symbol(*sid, *id)];
                 errors.push(finding(code, m, Some(s.at), subject));
@@ -273,12 +277,17 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                 let node = match pins.iter().find(|p| p.0 == pin) {
                     Some(p) => p.2.clone(),
                     None => {
-                        let at = PinRef {
-                            symbol: *id,
-                            pin: pin.clone(),
-                        };
-                        let Some(net) = node_of.get(&(*sid, at)) else {
-                            fail("spice.pin", format!("{d}: pin {want} is not connected"));
+                        let Some(net) = node_of.get(&(*id, pin.clone())) else {
+                            // A pin without a net is on a unit that is not on any sheet.
+                            let unit = part.pins.iter().find(|p| p.number == pin);
+                            let why = match unit.filter(|p| s.unit > 0 && p.unit > 0) {
+                                Some(p) => format!(
+                                    "open, because unit {} is not placed",
+                                    part.unit_title(p.unit)
+                                ),
+                                None => "not connected".into(),
+                            };
+                            fail("spice.pin", format!("{d}: pin {want} is {why}"));
                             continue;
                         };
                         // The second pin of a two-pin part needs no meter: its current is the opposite one.
@@ -681,6 +690,7 @@ mod tests {
                 sheet.wires.insert(WireId(sheet.wires.len() as u128), wire);
             }
             let symbol = Symbol {
+                unit: 0,
                 part: samples::part_id(part),
                 designator: designator.to_string(),
                 at,

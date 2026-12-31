@@ -129,7 +129,8 @@ fn search(v: &Value, next: &Project, access: &Access) -> Res<Value> {
             if query.split_whitespace().all(|w| text.contains(w)) {
                 let footprint = x.footprint.as_ref().map_or("", |f| &f.name);
                 let row = json!({"id": id, "name": x.name, "description": about,
-                    "pins": x.pins.len(), "footprint": footprint, "source": source});
+                    "pins": x.pins.len(), "units": x.unit_count(), "footprint": footprint,
+                    "source": source});
                 found.insert(x.name, row);
             }
         }
@@ -312,11 +313,15 @@ fn set_footprint(p: &mut Arc<Project>, q: SetFootprint, access: &Access) -> Res<
             fields.insert("footprint".into(), name.clone());
         }
     };
+    let q = SetFootprint {
+        ids: crate::run::whole(p, q.ids).into_iter().collect(),
+        footprint: name.clone(),
+    };
     change(p, &q.ids, |part| {
         part.footprint.clone_from(&footprint);
         set(&mut part.fields);
     })?;
-    let mut unmatched = Vec::new();
+    let mut unmatched = BTreeSet::new();
     let project = Arc::make_mut(p);
     for (id, s) in project.sheets.values_mut().flat_map(|s| &mut s.symbols) {
         if !q.ids.contains(id) {
@@ -404,12 +409,10 @@ fn set_model(p: &mut Arc<Project>, q: SetModel, access: &Access) -> Res<Value> {
             card: Some(card),
         });
     }
-    change(p, &[q.id], |part| part.spice.clone_from(&model))?;
+    let ids = p.component(q.id);
+    change(p, &ids, |part| part.spice.clone_from(&model))?;
     // An override would keep the new model from being used.
-    let mut sheets = Arc::make_mut(p).sheets.values_mut();
-    if let Some(s) = sheets.find_map(|s| s.symbols.get_mut(&q.id)) {
-        s.spice_override = None;
-    }
+    crate::run::each(Arc::make_mut(p), &ids, |s| s.spice_override = None);
     Ok(json!({"pins": pins}))
 }
 /// The symbol pin for every model pin.

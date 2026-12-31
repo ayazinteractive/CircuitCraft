@@ -626,3 +626,188 @@ fn windows() {
         u.cmd(Key::Num2);
     }
 }
+/// Two buffers and their supply, as the library editor makes them.
+fn dual(u: &mut User) -> String {
+    let opamp = samples::parts()
+        .into_iter()
+        .find(|x| x.name == "OPAMP")
+        .unwrap();
+    let mut part = Part {
+        name: "DUAL".into(),
+        ..opamp
+    };
+    let own = std::mem::take(&mut part.drawings);
+    let amp = PartUnit {
+        drawings: own,
+        ..Default::default()
+    };
+    let pins = std::mem::take(&mut part.pins);
+    for (unit, first) in [(1, 0), (2, 10)] {
+        for (i, x) in pins.iter().enumerate() {
+            let number = (first + i + 1).to_string();
+            part.pins.push(Pin {
+                unit,
+                number,
+                ..x.clone()
+            });
+        }
+    }
+    let supply = pins.iter().take(2).enumerate().map(|(i, x)| Pin {
+        unit: 3,
+        number: (21 + i).to_string(),
+        name: ["V+", "V-"][i].into(),
+        kind: PinKind::PowerIn,
+        ..x.clone()
+    });
+    part.pins.extend(supply);
+    part.units = vec![amp.clone(), amp.clone(), amp];
+    (part.spice, part.footprint) = (None, None);
+    part.arrange_units();
+    let v = u
+        .app
+        .s
+        .run("library.part_save", json!({"part": part}))
+        .unwrap();
+    u.wait(0.1);
+    v["id"].as_str().unwrap().into()
+}
+fn labels(u: &User) -> Vec<String> {
+    let mut v: Vec<_> = u.sheet().symbols.values().map(Symbol::label).collect();
+    v.sort();
+    v
+}
+#[test]
+fn units_are_placed_one_after_the_other() {
+    let mut u = empty();
+    let id = dual(&mut u);
+    u.app.action(&format!("place:{id}"));
+    u.wait(0.1);
+    u.go(u.on(-10, -10));
+    u.shot("first");
+    u.see("Click to place unit A of DUAL, R turns, Esc ends");
+    u.click(u.on(-10, -10));
+    u.see("Click to place unit B of U1, R turns, Esc ends");
+    u.click(u.on(-10, 5));
+    u.see("Click to place unit C (power) of U1, R turns, Esc ends");
+    u.shot("power-next");
+    u.click(u.on(10, 5));
+    // The component is whole: the next click starts another one.
+    u.see("Click to place unit A of DUAL, R turns, Esc ends");
+    u.click(u.on(10, -10));
+    assert_eq!(labels(&u), ["U1A", "U1B", "U1C", "U2A"]);
+    // Taking one back offers it again.
+    u.cmd(Key::Z);
+    u.see("Click to place unit A of DUAL, R turns, Esc ends");
+    u.press(Key::Escape);
+    u.cmd(Key::Z);
+    assert_eq!(labels(&u), ["U1A", "U1B"]);
+    u.click(u.on(-10, 5));
+    u.shot("selected");
+    u.see("U1B");
+    u.click_text("Place the other units");
+    u.click(u.on(10, 5));
+    assert_eq!(labels(&u), ["U1A", "U1B", "U1C"]);
+    assert_eq!(u.app.s.schematic.tool, "select", "nothing is left to place");
+    // A free unit takes the place of the one on screen.
+    u.cmd(Key::Z);
+    u.click(u.on(-10, 5));
+    let at = u.field("Unit");
+    u.click(at);
+    u.shot("choices");
+    u.click_text("C (power)");
+    u.wait(0.1);
+    assert_eq!(labels(&u), ["U1A", "U1C"]);
+}
+#[test]
+fn a_part_is_split_into_units() {
+    let mut u = User::new(samples::divider());
+    let id = dual(&mut u);
+    u.app.workspace = LIBRARY;
+    u.wait(0.1);
+    u.click_text("DUAL");
+    u.wait(0.1);
+    u.shot("unit-a");
+    u.see("Symbol  unit A");
+    let part = |u: &User| {
+        let id = PartId::try_from(id.clone()).unwrap();
+        u.app.s.session.project().parts[&id].clone()
+    };
+    let old = part(&u);
+    assert!(
+        !crate::library::draft_dirty(&u.app.s),
+        "looking changes nothing"
+    );
+    let at = u.field("Show unit");
+    u.click(at);
+    u.click_text("B");
+    u.wait(0.1);
+    u.see("Symbol  unit B");
+    u.app.action("part.pin");
+    u.wait(0.1);
+    u.shot("pin-in-b");
+    u.cmd(Key::S);
+    u.wait(0.1);
+    let new = part(&u);
+    assert_eq!(
+        (new.pins.len(), new.pins.last().unwrap().unit),
+        (old.pins.len() + 1, 2)
+    );
+    assert_eq!(new.units[0].drawings, old.units[0].drawings);
+    assert_eq!((&new.drawings, new.units.len()), (&old.drawings, 3));
+    u.press(Key::Escape);
+    u.wait(0.1);
+    u.click_text("Remove unit");
+    u.click_text("Remove unit");
+    u.wait(0.1);
+    u.see("Symbol");
+    u.shot("one-piece");
+    u.cmd(Key::S);
+    u.wait(0.1);
+    let left = part(&u);
+    assert!(left.units.is_empty() && left.pins.iter().all(|p| p.unit == 0));
+    assert!(!left.drawings.is_empty() && !left.pins.is_empty());
+    u.click_text("Split into units");
+    u.wait(0.1);
+    u.see("Symbol  unit B");
+    u.shot("split");
+}
+#[test]
+#[ignore = "needs the installed libraries"]
+fn units_of_installed_parts() {
+    let Some(mut u) = stocked() else { return };
+    u.app.action("tool.part");
+    for (n, (query, count)) in [("74hc00", 5), ("lm358", 3)].into_iter().enumerate() {
+        u.wait(0.1);
+        if n > 0 {
+            u.press(Key::P);
+        }
+        settle(&mut u);
+        u.type_text(query);
+        settle(&mut u);
+        settle(&mut u);
+        u.shot(query);
+        u.press(Key::Enter);
+        settle(&mut u);
+        for i in 0..count {
+            let at = u.on(-26 + 14 * i, 25 * n as i64 - 14);
+            u.click(at);
+            settle(&mut u);
+        }
+        u.press(Key::Escape);
+        u.press(Key::Escape);
+    }
+    u.press(Key::F);
+    u.shot("placed");
+    let want = ["U1A", "U1B", "U1C", "U1D", "U1E", "U2A", "U2B", "U2C"];
+    assert_eq!(labels(&u), want);
+    // Wired by hand: the output of the first amplifier back to its input.
+    u.press(Key::W);
+    u.click(u.pin("U2", "1"));
+    u.click(u.pin("U2", "2"));
+    u.press(Key::Escape);
+    u.app.command("board.update_from_schematic");
+    u.wait(0.2);
+    let b = u.app.s.session.project().board.clone().unwrap();
+    assert_eq!(b.footprints.len(), 0, "neither has a footprint of its own");
+    u.shot("wired");
+}

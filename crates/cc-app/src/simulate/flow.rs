@@ -42,9 +42,9 @@ pub fn flow(p: &Project, id: SheetId) -> Flow {
         return out;
     };
     let place = |s: &Symbol, r: &PinRef| {
-        let part = p.parts.get(&s.part)?;
-        let pin = part.pins.iter().find(|n| n.number == r.pin)?;
-        Some((cc_geom::place(pin.at, s.at, s.rot, s.mirror), part))
+        let part = p.shown_part(s)?;
+        let at = part.pins.iter().find(|n| n.number == r.pin)?.at;
+        Some((cc_geom::place(at, s.at, s.rot, s.mirror), part))
     };
     for net in cc_net::extract(p).0 {
         let name = format!("v({})", net.name.0.to_lowercase());

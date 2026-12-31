@@ -259,8 +259,9 @@ fn link(b: &mut pcb::Read, p: &Project, symbols: &HashMap<String, SymbolId>, log
         }
     }
     let mut names: HashMap<&str, SymbolId> = HashMap::new();
+    let leads = p.leads();
     for (id, y) in p.sheets.values().flat_map(|s| &s.symbols) {
-        if !used.contains(id) && !y.designator.starts_with('#') {
+        if leads.get(id) == Some(id) && !used.contains(id) && !y.designator.starts_with('#') {
             names.insert(&y.designator, *id);
         }
     }

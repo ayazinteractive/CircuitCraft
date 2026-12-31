@@ -1,6 +1,7 @@
 //! What the fabrication files and the KiCad file must agree on: pad openings and designator positions.
 use cc_geom::{cross, dist_seg_seg, in_ring, place};
 use cc_model::*;
+use std::borrow::Cow;
 
 /// Text height of a designator; the pen is 15 % of it.
 pub const HEIGHT: Nm = Nm(1_000_000);
@@ -62,6 +63,39 @@ pub fn pad_layers(pad: &Pad) -> Vec<LayerId> {
     let mut out = pad.layers.clone();
     out.retain(|l| pad.drill.is_none() || ![F_PASTE, B_PASTE].contains(l));
     out
+}
+
+/// The pad as large as its opening on a mask or paste layer; `None` when its margin closes it. On other layers it is
+/// the pad itself. The board has no margin of its own, so 0 is an opening of the size of the copper.
+pub fn opening(pad: &Pad, layer: LayerId) -> Option<Cow<'_, Pad>> {
+    let m = pad.margin;
+    let (by, ratio) = match layer {
+        F_MASK | B_MASK => (m.mask.0, 0.0),
+        F_PASTE | B_PASTE => (m.paste.0, m.paste_ratio),
+        _ => (0, 0.0),
+    };
+    if by == 0 && ratio == 0.0 {
+        return Some(Cow::Borrowed(pad));
+    }
+    let grow = |v: Nm| by + (v.0 as f64 * ratio).round() as i64;
+    let mut out = pad.clone();
+    let least = grow(pad.size.x.min(pad.size.y));
+    match &mut out.shape {
+        PadShape::Polygon(ring) => {
+            let holes = Vec::new();
+            let outer = std::mem::take(ring);
+            // shortcut: shrinking may cut a ring in two and only the first piece stays, when such pads turn up keep all
+            let piece = cc_geom::ops::offset(&[Poly { outer, holes }], Nm(least));
+            *ring = piece.into_iter().next()?.outer;
+        }
+        PadShape::RoundRect { radius } => radius.0 = (radius.0 + least).max(0),
+        _ => {}
+    }
+    out.size = Pt {
+        x: Nm(pad.size.x.0 + 2 * grow(pad.size.x)),
+        y: Nm(pad.size.y.0 + 2 * grow(pad.size.y)),
+    };
+    (out.size.x.0 > 0 && out.size.y.0 > 0).then_some(Cow::Owned(out))
 }
 
 /// A traced shape with the space it needs around it.

@@ -19,10 +19,29 @@ pub fn pad_count(s: &str) -> u32 {
     numbers.len() as u32
 }
 pub fn parse_footprint(s: &str) -> Result<Footprint, String> {
-    read(&sexp::parse(s)?, Angle(0))
+    read(&sexp::parse(s)?, Angle(0), PadMargin::default())
+}
+/// The settings of a pad, footprint or board that say how large the openings are; what it leaves out stays `base`.
+pub(crate) fn margin(s: &S, base: PadMargin) -> Result<PadMargin, String> {
+    let get = |keys: [&str; 2]| {
+        let v = keys.iter().find_map(|k| s.get(k));
+        let v = v.map(|v| v.num(1)).transpose()?;
+        // A hostile file must not make openings larger than any board.
+        Ok::<_, String>(v.map(|v| v.clamp(-1000.0, 1000.0)))
+    };
+    let mask = get(["solder_mask_margin", "pad_to_mask_clearance"])?;
+    let paste = get(["solder_paste_margin", "pad_to_paste_clearance"])?;
+    let ratio = get(["solder_paste_margin_ratio", "pad_to_paste_clearance_ratio"])?;
+    let older = get(["solder_paste_ratio", "solder_paste_ratio"])?;
+    Ok(PadMargin {
+        mask: mask.map_or(base.mask, Nm::mm),
+        paste: paste.map_or(base.paste, Nm::mm),
+        paste_ratio: ratio.or(older).unwrap_or(base.paste_ratio),
+    })
 }
 /// `turn`: the angle of a footprint on a board. Angles of pads and texts include it in the file, positions do not.
-pub(crate) fn read(root: &S, turn: Angle) -> Result<Footprint, String> {
+/// `base`: the board's margins of mask and paste.
+pub(crate) fn read(root: &S, turn: Angle, base: PadMargin) -> Result<Footprint, String> {
     if !matches!(root.head(), "footprint" | "module") {
         return Err("not a KiCad footprint".into());
     }
@@ -30,10 +49,12 @@ pub(crate) fn read(root: &S, turn: Angle) -> Result<Footprint, String> {
         name: root.arg(1).into(),
         ..Footprint::default()
     };
+    let base = margin(root, base)?;
     for item in root.items() {
         match item.head() {
             "pad" => {
-                let pads = pads(item, turn).map_err(|e| format!("pad {}: {e}", item.arg(1)))?;
+                let pads =
+                    pads(item, turn, base).map_err(|e| format!("pad {}: {e}", item.arg(1)))?;
                 out.pads.extend(pads);
                 continue;
             }
@@ -103,7 +124,7 @@ fn model(s: &S) -> Result<Option<Model3d>, String> {
     }))
 }
 /// Usually one. A custom pad made of separate pieces becomes one pad per piece, all with the same number.
-fn pads(s: &S, turn: Angle) -> Result<Vec<Pad>, String> {
+fn pads(s: &S, turn: Angle, base: PadMargin) -> Result<Vec<Pad>, String> {
     let at = s.need("at")?;
     let size = s.pt_of("size")?;
     let short = Nm(size.x.0.min(size.y.0));
@@ -140,6 +161,7 @@ fn pads(s: &S, turn: Angle) -> Result<Vec<Pad>, String> {
         shape = PadShape::Polygon(chamfered((w, h), radius, cut, &has));
     }
     let mut pad = Pad {
+        margin: Default::default(),
         number: s.arg(1).into(),
         at: at.pt()?,
         rot: Angle(angle(at)?.0 - turn.0),
@@ -153,6 +175,10 @@ fn pads(s: &S, turn: Angle) -> Result<Vec<Pad>, String> {
         if !pad.layers.contains(&l) {
             pad.layers.push(l);
         }
+    }
+    // A pad without copper is an opening of exactly its own size.
+    if pad.layers.iter().any(|l| *l <= B_CU) {
+        pad.margin = margin(s, base)?;
     }
     let drill = s.get("drill");
     let hole = match drill {

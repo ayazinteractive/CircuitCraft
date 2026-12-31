@@ -101,11 +101,19 @@ fn every_installed_symbol_is_read() {
             if numbers.iter().any(|n| n.trim().is_empty()) {
                 say("a pin without a number");
             }
-            if p.drawings.is_empty() && !p.pins.is_empty() {
+            if p.shown(0).drawings.is_empty() && !p.pins.is_empty() {
                 say("nothing to draw");
             }
             if p.pins.iter().any(|p| p.at.x.0 % 10_000 != 0) {
                 say("pin off the grid");
+            }
+            let units = match h.name.as_str() {
+                "LM358" => Some("2 units + power"),
+                "74HC00" => Some("4 units + power"),
+                _ => None,
+            };
+            if units.is_some() && p.units_text().as_deref() != units {
+                say("units");
             }
             if h.name.contains("GND") && lib == "power" && (p.prefix != "#PWR" || p.pins.len() != 1)
             {
@@ -261,7 +269,24 @@ fn units_pins_and_generic_parts() {
         p = pin("power_in", "line", 0., "1", ""),
     );
     let parts = parse_symbols(&text).unwrap();
-    let m = &parts[0];
+    let m = &parts[0].shown(0);
+    assert_eq!(parts[0].units.len(), 2);
+    let own = |u| {
+        parts[0]
+            .shown(u)
+            .pins
+            .iter()
+            .map(|p| p.number.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (own(1), own(2)),
+        (
+            ["2", "4", "5", "1"].map(String::from).to_vec(),
+            ["2", "4", "5", "3"].map(String::from).to_vec()
+        )
+    );
+    assert!(m.pins[0].hidden && !m.pins[3].hidden);
     // The shared pins once, the repeated pin 1 once, the stacked ones on one point.
     let numbers: Vec<_> = m.pins.iter().map(|p| p.number.as_str()).collect();
     assert_eq!(numbers, ["2", "4", "5", "1", "3"]);
@@ -688,4 +713,53 @@ fn hostile_projects_end() {
         let n = open_board(s).map(|i| i.project.board.unwrap().tracks.len());
         assert!(n.is_err() || n == Ok(0));
     }
+}
+
+#[test]
+fn margins_of_pads_are_read_and_written() {
+    let pads = r#"(pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste") (solder_mask_margin 0.05) (solder_paste_margin -0.02))
+ (pad "2" smd rect (at 3 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste"))
+ (pad "" smd rect (at 6 0) (size 1 1) (layers "F.Paste"))"#;
+    let own = "(solder_mask_margin 0.1) (solder_paste_margin_ratio -0.1)";
+    let f = parse_footprint(&format!("(footprint \"X\" (layer \"F.Cu\") {own} {pads})")).unwrap();
+    let margin = |mask, paste, paste_ratio| PadMargin {
+        mask: Nm::mm(mask),
+        paste: Nm::mm(paste),
+        paste_ratio,
+    };
+    let want = [
+        margin(0.05, -0.02, -0.1),
+        margin(0.1, 0.0, -0.1),
+        PadMargin::default(),
+    ];
+    assert_eq!(f.pads.iter().map(|p| p.margin).collect::<Vec<_>>(), want);
+    let board = format!(
+        "(kicad_pcb (version 20240108) (generator \"x\") (setup (pad_to_mask_clearance 0.07) (pad_to_paste_clearance_ratio -0.2))
+ (footprint \"X\" (layer \"F.Cu\") (at 10 10) {pads}))"
+    );
+    let read = open_board(&board).unwrap();
+    assert!(
+        !read
+            .warnings
+            .iter()
+            .any(|w| w.contains("solder") || w.contains("pad_to")),
+        "{:?}",
+        read.warnings
+    );
+    let of = |p: &Project| -> Vec<PadMargin> {
+        let b = p.board.as_ref().unwrap();
+        b.footprints
+            .values()
+            .flat_map(|f| &f.footprint.pads)
+            .map(|p| p.margin)
+            .collect()
+    };
+    let want = [
+        margin(0.05, -0.02, -0.2),
+        margin(0.07, 0.0, -0.2),
+        PadMargin::default(),
+    ];
+    assert_eq!(of(&read.project), want);
+    let again = open_board(&write_pcb(&read.project).unwrap()).unwrap();
+    assert_eq!(of(&again.project), want);
 }

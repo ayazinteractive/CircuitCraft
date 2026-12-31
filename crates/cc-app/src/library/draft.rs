@@ -121,11 +121,49 @@ fn free_place(used: &[Pt], from: Pt, step: Pt) -> Pt {
     }
     at
 }
-pub fn add_pin(part: &mut Part) -> Sel {
+/// Trades the shared drawings for those of the unit, so that every tool works on `Part::drawings`. A second call
+/// trades them back.
+pub fn swap_unit(part: &mut Part, unit: u8) {
+    if let Some(u) = usize::from(unit)
+        .checked_sub(1)
+        .and_then(|i| part.units.get_mut(i))
+    {
+        std::mem::swap(&mut part.drawings, &mut u.drawings);
+    }
+}
+/// A part in one piece becomes unit A first.
+pub fn add_unit(part: &mut Part) {
+    if part.units.is_empty() {
+        part.pins.iter_mut().for_each(|p| p.unit = 1);
+        part.units.push(PartUnit {
+            drawings: std::mem::take(&mut part.drawings),
+            ..Default::default()
+        });
+    }
+    part.units.push(PartUnit::default());
+}
+/// Its pins and drawings go with it; what is left of two units is a part in one piece.
+pub fn remove_unit(part: &mut Part, unit: u8) {
+    let i = usize::from(unit).wrapping_sub(1);
+    if i >= part.units.len() {
+        return;
+    }
+    part.units.remove(i);
+    part.pins.retain(|p| p.unit != unit);
+    let after = part.pins.iter_mut().filter(|p| p.unit > unit);
+    after.for_each(|p| p.unit -= 1);
+    if part.units.len() == 1 {
+        let own = part.units.drain(..).flat_map(|u| u.drawings);
+        part.drawings.extend(own);
+        part.pins.iter_mut().for_each(|p| p.unit = 0);
+    }
+}
+pub fn add_pin(part: &mut Part, unit: u8) -> Sel {
     let number = free_number(part.pins.iter().map(|x| x.number.as_str()));
-    let used: Vec<Pt> = part.pins.iter().map(|x| x.at).collect();
+    let used = part.pins.iter().filter(|x| [0, unit].contains(&x.unit));
+    let used: Vec<Pt> = used.map(|x| x.at).collect();
     part.pins.push(Pin {
-        unit: 0,
+        unit,
         hidden: false,
         name: number.clone(),
         number,
@@ -245,7 +283,7 @@ fn ball_row(mut n: u32) -> String {
 }
 impl Array {
     /// Adds the items; the last one is selected.
-    pub fn add(&self, part: &mut Part) -> Result<Sel, String> {
+    pub fn add(&self, part: &mut Part, unit: u8) -> Result<Sel, String> {
         let (nx, ny) = (self.columns, self.rows);
         if nx == 0 || ny == 0 || nx.saturating_mul(ny) > MAX_ARRAY {
             return Err(format!(
@@ -300,7 +338,7 @@ impl Array {
         }
         for (_, number, at, right) in items {
             part.pins.push(Pin {
-                unit: 0,
+                unit,
                 hidden: false,
                 name: number.clone(),
                 number,
@@ -593,8 +631,16 @@ fn nearest(v: impl Iterator<Item = f64>, tol: f64) -> Option<usize> {
         .map(|(i, _)| i)
 }
 /// The nearest pin, otherwise the nearest body line; the inside of an area comes last.
-pub fn hit_symbol(part: &Part, at: Pt, tol: f64) -> Option<Sel> {
-    nearest(part.pins.iter().map(|x| dist(x.at, at)), tol)
+pub fn hit_symbol(part: &Part, unit: u8, at: Pt, tol: f64) -> Option<Sel> {
+    // A pin of another unit is not on screen.
+    let far = |x: &Pin| {
+        if [0, unit].contains(&x.unit) {
+            dist(x.at, at)
+        } else {
+            f64::INFINITY
+        }
+    };
+    nearest(part.pins.iter().map(far), tol)
         .map(Sel::Pin)
         .or_else(|| {
             let v = part.drawings.iter().map(|d| distance(&d.kind, at, tol));
@@ -834,10 +880,10 @@ mod tests {
         add(Form::Rect, c(-3, -3), c(3, 3));
         add(Form::Line, c(-1, 0), c(1, 0));
         let tol = GRID as f64 / 4.0;
-        assert_eq!(hit_symbol(&p, c(0, -2), tol), Some(Sel::Pin(0)));
-        assert_eq!(hit_symbol(&p, c(0, 0), tol), Some(Sel::Shape(1)));
-        assert_eq!(hit_symbol(&p, c(2, 1), tol), Some(Sel::Shape(0)));
-        assert_eq!(hit_symbol(&p, c(4, 0), tol), None);
+        assert_eq!(hit_symbol(&p, 0, c(0, -2), tol), Some(Sel::Pin(0)));
+        assert_eq!(hit_symbol(&p, 0, c(0, 0), tol), Some(Sel::Shape(1)));
+        assert_eq!(hit_symbol(&p, 0, c(2, 1), tol), Some(Sel::Shape(0)));
+        assert_eq!(hit_symbol(&p, 0, c(4, 0), tol), None);
     }
     #[test]
     fn rotated_pad_is_hit_and_moved_on_the_grid() {
@@ -864,7 +910,7 @@ mod tests {
             order: Order::Around,
         };
         let mut p = Part::default();
-        assert_eq!(a.add(&mut p), Ok(Sel::Pin(5)));
+        assert_eq!(a.add(&mut p, 0), Ok(Sel::Pin(5)));
         let at = |n: &str| p.pins.iter().find(|x| x.number == n).unwrap();
         assert_eq!(at("1").at, Pt::new(-4 * GRID, -2 * GRID));
         assert_eq!(
@@ -874,7 +920,7 @@ mod tests {
         assert_eq!(next_number(&p, false), 7);
         (a.pads, a.rows, a.columns, a.order) = (true, 21, 2, Order::Balls);
         (a.pitch, p) = (Pt::mm(0.8, 0.8), Part::default());
-        a.add(&mut p).unwrap();
+        a.add(&mut p, 0).unwrap();
         let pads = &p.footprint.as_ref().unwrap().pads;
         let names: Vec<_> = pads.iter().map(|x| x.number.as_str()).collect();
         assert_eq!(
@@ -883,9 +929,9 @@ mod tests {
         );
         assert_eq!(pads[0].size, Pt::mm(0.48, 0.48));
         a.columns = u32::MAX;
-        assert!(a.add(&mut p).is_err());
+        assert!(a.add(&mut p, 0).is_err());
         (a.columns, a.order) = (3, Order::Around);
-        assert!(a.add(&mut p).is_err());
+        assert!(a.add(&mut p, 0).is_err());
     }
     #[test]
     fn courtyard_surrounds_pads_and_is_replaced() {
@@ -908,8 +954,8 @@ mod tests {
     #[test]
     fn new_pads_follow_the_pins() {
         let mut p = Part::default();
-        add_pin(&mut p);
-        add_pin(&mut p);
+        add_pin(&mut p, 0);
+        add_pin(&mut p, 0);
         assert_ne!(p.pins[0].at, p.pins[1].at);
         p.pins[1].number = "K".into();
         for _ in 0..3 {

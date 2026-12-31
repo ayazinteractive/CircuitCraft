@@ -66,6 +66,19 @@ pub(crate) fn pages<'a>(p: &'a Project) -> Vec<Page<'a>> {
     };
     order(p).into_iter().map(page).collect()
 }
+/// The box around everything on the sheet, and how to draw it.
+pub(crate) fn window<'a>(
+    p: &'a Project,
+    sheet: &'a Sheet,
+) -> ((Pt, Pt), impl Fn(&mut Pdf, View) + 'a) {
+    let labels = labels(p, sheet);
+    let all = extent(p, sheet).chain(labels.iter().flat_map(|l| [l.area.0, l.area.1]));
+    let all: Vec<Pt> = all.collect();
+    let around = bounds(all.iter()).unwrap_or_default();
+    (around, move |pdf: &mut Pdf, v| {
+        draw(pdf, p, sheet, &labels, v);
+    })
+}
 fn points(d: &Drawing) -> Vec<Pt> {
     match &d.kind {
         DrawingKind::Seg(Seg::Line { a, b }) => vec![*a, *b],
@@ -79,7 +92,7 @@ fn points(d: &Drawing) -> Vec<Pt> {
     }
 }
 fn symbol_box(p: &Project, s: &Symbol) -> Area {
-    let part = p.parts.get(&s.part);
+    let part = p.shown_part(s);
     let mut v: Vec<Pt> = part
         .iter()
         .flat_map(|q| &q.drawings)
@@ -118,7 +131,8 @@ fn joints(p: &Project, sheet: &Sheet) -> (BTreeSet<Pt>, Vec<Pt>) {
         .flat_map(|c| c.ports.iter().map(|q| q.1))
         .collect();
     for s in sheet.symbols.values() {
-        let pins = p.parts.get(&s.part).into_iter().flat_map(|q| &q.pins);
+        let part = p.shown_part(s);
+        let pins = part.iter().flat_map(|q| &q.pins).filter(|n| !n.hidden);
         // Pins of one part on the same spot are one end.
         let own: BTreeSet<Pt> = pins.map(|n| place(n.at, s.at, s.rot, s.mirror)).collect();
         ends.extend(own);
@@ -254,6 +268,9 @@ impl Labeler {
     }
     /// Number beside the pin's line, name inside the body; the other side of the line if the body is busy.
     fn pin(&mut self, part: &Part, y: &Symbol, n: &Pin) {
+        if n.hidden {
+            return;
+        }
         let to = |q: Pt| place(q, y.at, y.rot, y.mirror);
         let tip = to(n.at);
         let inner = part
@@ -281,15 +298,17 @@ impl Labeler {
         let near = |s: Spot| (s.0 + shift, s.1);
         let spots = [first, near(first), second, near(second)];
         // Pins on one spot, such as the grounds of a KiCad part, share a label.
-        let mut same = part.pins.iter().filter(|m| m.at == n.at);
+        let mut same = part.pins.iter().filter(|m| m.at == n.at && !m.hidden);
         if same.clone().next() != Some(n) {
             return;
         }
         let numbers: Vec<&str> = same.by_ref().take(3).map(|m| m.number.as_str()).collect();
         let more = if same.next().is_some() { ",…" } else { "" };
         let number = numbers.join(",") + more;
-        self.put(&number, PIN_TEXT, DIM, &spots);
-        if n.name != "~" && n.name != n.number {
+        if !part.hide_numbers {
+            self.put(&number, PIN_TEXT, DIM, &spots);
+        }
+        if !part.hide_names && n.name != "~" && n.name != n.number {
             let spots = [
                 (inner - out, inside),
                 second,
@@ -374,15 +393,17 @@ fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
     for d in sheet.shapes.values() {
         l.drawing(d, |q| q);
     }
-    let known = |y: &Symbol| p.parts.get(&y.part);
+    let known = |y: &Symbol| p.shown_part(y);
+    // A two-pin part needs no pin texts; the supply unit of a larger one does.
+    let labelled = |y: &Symbol| p.parts.get(&y.part).is_some_and(|q| q.pins.len() > 2);
     for y in sheet.symbols.values() {
         for d in known(y).iter().flat_map(|q| &q.drawings) {
             l.drawing(d, |q| place(q, y.at, y.rot, y.mirror));
         }
     }
     for y in sheet.symbols.values() {
-        if let Some(part) = known(y).filter(|q| q.pins.len() > 2) {
-            part.pins.iter().for_each(|n| l.pin(part, y, n));
+        if let Some(part) = known(y).filter(|_| labelled(y)) {
+            part.pins.iter().for_each(|n| l.pin(&part, y, n));
         }
     }
     for c in &sheet.children {
@@ -420,7 +441,8 @@ fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
             continue;
         }
         // One block, so the value always stays next to its designator.
-        let name = Some(y.designator.as_str()).filter(|d| !d.starts_with('#'));
+        let name = y.label();
+        let name = Some(name.as_str()).filter(|d| !d.starts_with('#'));
         let value = y.fields.get("value").map(String::as_str);
         let absent = is_dnp(y).then_some("Not fitted");
         let lines = [name, value, absent].into_iter().flatten().map(str::trim);
@@ -505,7 +527,7 @@ fn draw(pdf: &mut Pdf, p: &Project, sheet: &Sheet, labels: &[Text], v: View) {
         cross(*q - Pt::new(GAP, GAP), *q + Pt::new(GAP, GAP), WARNING);
     }
     for y in sheet.symbols.values() {
-        let Some(part) = p.parts.get(&y.part) else {
+        let Some(part) = p.shown_part(y) else {
             continue;
         };
         let to = |q: Pt| place(q, y.at, y.rot, y.mirror);

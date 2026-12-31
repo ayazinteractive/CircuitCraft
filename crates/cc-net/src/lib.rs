@@ -45,6 +45,17 @@ fn is_ground(p: &Part) -> bool {
 fn is_port(p: &Part) -> bool {
     is_ground(p) || (p.pins.len() == 1 && p.prefix == "#PWR")
 }
+/// The net a pin joins by its name alone. Old KiCad symbols hide their supply pins and expect that; the net is the
+/// one of the power ports with that name, so "GND" is ground as it is for them.
+fn hidden_net<'a>(part: &Part, pin: &'a Pin) -> Option<&'a str> {
+    let supply = pin.hidden && pin.kind == PinKind::PowerIn && !is_port(part);
+    match pin.name.trim() {
+        "" | "~" => None,
+        "GND" => Some("0"),
+        name => Some(name),
+    }
+    .filter(|_| supply)
+}
 fn pin_at(s: &Symbol, pin: &Pin) -> Pt {
     place(pin.at, s.at, s.rot, s.mirror)
 }
@@ -229,6 +240,7 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
     // (member, parent, child, port name, position)
     let mut ports: Vec<(usize, SheetId, SheetId, &str, Pt)> = Vec::new();
     let mut joins: Vec<(usize, usize)> = Vec::new();
+    let mut shared: HashMap<(PartId, &str, String), usize> = HashMap::new();
     let mut buses: BTreeMap<usize, Bus> = BTreeMap::new();
     // (sheet, bus, what touches it, where)
     let mut on_bus: Vec<(SheetId, usize, usize, Pt)> = Vec::new();
@@ -237,7 +249,7 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
         let mut thick = Lines::default();
         let mut virtual_of: HashMap<String, usize> = HashMap::new();
         for (&id, s) in &sheet.symbols {
-            let Some(part) = p.parts.get(&s.part) else {
+            let Some(part) = p.shown_part(s) else {
                 findings.push(finding(
                     "missing-part",
                     Severity::Error,
@@ -253,10 +265,19 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
             for pin in &part.pins {
                 let m = members.len();
                 plain.points.push((pin_at(s, pin), m));
-                if is_ground(part) {
+                if is_ground(&part) {
                     names.push((m, sid, "0".into(), false));
-                } else if is_port(part) {
+                } else if is_port(&part) {
                     names.push((m, sid, part.name.clone(), false));
+                } else if let Some(name) = hidden_net(&part, pin) {
+                    names.push((m, sid, name.into(), false));
+                }
+                // A pin that every unit shows is one pad, whatever the units are wired to.
+                if pin.unit == 0
+                    && let Some((part, designator)) = s.group()
+                {
+                    let key = (part, designator, pin.number.clone());
+                    joins.push((*shared.entry(key).or_insert(m), m));
                 }
                 members.push(Member::Pin(
                     sid,

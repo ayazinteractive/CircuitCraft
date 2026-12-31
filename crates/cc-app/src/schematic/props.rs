@@ -1,6 +1,6 @@
 //! Right dock: the properties of the selection, of the sheet, or what the active tool needs.
 use super::project::{is_component, net_label, select_symbol};
-use super::{Derived, Local, go_to, movable, number, set_tool};
+use super::{Derived, Local, free_units, go_to, movable, number, place_rest, set_tool};
 use crate::parts_panel::{Chooser, chooser, web};
 use crate::state::AppState;
 use cc_look::Tokens;
@@ -110,9 +110,22 @@ fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
             "Click to place it, as often as you like. R turns it, Esc ends.",
         ),
     };
+    let how = match s.schematic.ghost_unit {
+        1.. if tool == "place" => {
+            "Click to place the units one after the other. R turns, Esc ends."
+        }
+        _ => how,
+    };
     dock::title(ui, title, None);
     if let Some(part) = s.schematic.ghost_part.clone().filter(|_| tool == "place") {
-        body(ui, |ui| about_part(ui, &part));
+        body(ui, |ui| {
+            about_part(ui, &part);
+            if s.schematic.ghost_unit > 0 {
+                let name = s.schematic.ghost_name.as_deref().unwrap_or("New");
+                let unit = part.unit_title(s.schematic.ghost_unit);
+                forms::info_row(ui, "Unit", &format!("{unit} of {name}"));
+            }
+        });
     }
     if !label.is_empty() {
         body(ui, |ui| {
@@ -315,6 +328,9 @@ fn about_part(ui: &mut Ui, part: &Part) {
     if let Some((_, text)) = about.filter(|x| !x.1.is_empty()) {
         forms::info_row(ui, "Description", text);
     }
+    if let Some(units) = part.units_text() {
+        forms::info_row(ui, "Drawn as", &units);
+    }
 }
 /// Power symbols have a net and nothing else.
 fn power(ui: &mut Ui, p: &Project, all: &[(SymbolId, &Symbol)]) {
@@ -344,7 +360,7 @@ fn components(
     let mut set: BTreeMap<String, String> = BTreeMap::new();
     let one = if let [(_, y)] = all { Some(*y) } else { None };
     match one {
-        Some(y) => dock::title(ui, &y.designator, None),
+        Some(y) => dock::title(ui, &y.label(), None),
         None => dock::title(ui, "Components", Some(all.len())),
     }
     if let Some(v) = p.active_variant.and_then(|id| p.variants.get(&id)) {
@@ -370,6 +386,9 @@ fn components(
         match part {
             Some((_, part)) => about_part(ui, part),
             None => forms::info_row(ui, "Part", "Mixed"),
+        }
+        if let (Some(y), Some((id, part))) = (one, part) {
+            unit_rows(ui, s, p, (ids[0], y), (id, part));
         }
         let fit = shared(all.iter().map(|x| fitted(x.1)));
         let mut on = fit.unwrap_or(false);
@@ -418,6 +437,47 @@ fn components(
     }
     if !set.is_empty() {
         s.run("schematic.set_fields", json!({"ids": ids, "fields": set}));
+    }
+}
+/// Which unit the symbol shows, and a button for those that are not on any sheet.
+fn unit_rows(
+    ui: &mut Ui,
+    s: &mut AppState,
+    p: &Project,
+    (symbol, y): (SymbolId, &Symbol),
+    (id, part): (PartId, &Part),
+) {
+    if part.units.is_empty() {
+        return;
+    }
+    let free = if y.unit > 0 {
+        free_units(p, id, &y.designator)
+    } else {
+        (1..=part.unit_count()).collect()
+    };
+    let mut all = free.clone();
+    if y.unit == 0 || free.len() + 1 == part.units.len() {
+        all.push(0);
+    }
+    if y.unit > 0 {
+        all.push(y.unit);
+    }
+    all.sort_unstable();
+    let title = |u: &u8| match u {
+        0 => "Whole part".into(),
+        u => part.unit_title(*u),
+    };
+    let titles: Vec<String> = all.iter().map(title).collect();
+    let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+    let mut now = all.iter().position(|u| *u == y.unit).unwrap_or(0);
+    if forms::choice_row(ui, "Unit", &titles, &mut now)
+        && let Some(unit) = all.get(now)
+    {
+        let reply = s.run("schematic.set_unit", json!({"id": symbol, "unit": unit}));
+        super::report_cut(s, reply.as_slice());
+    }
+    if y.unit > 0 && !free.is_empty() && forms::push_button(ui, "Place the other units", false) {
+        place_rest(s, id, &y.designator);
     }
 }
 fn footprint(
@@ -797,8 +857,10 @@ fn millimetres(ui: &mut Ui, label: &str, v: &mut Nm) -> bool {
     changed
 }
 fn count(p: &Project, sheet: &Sheet) -> String {
-    let all = sheet.symbols.values().filter(|y| is_component(p, y));
-    all.count().to_string()
+    let all = sheet.symbols.iter().filter(|(_, y)| is_component(p, y));
+    // The units of a component count once.
+    let own: BTreeSet<_> = all.map(|(id, y)| y.group().ok_or(*id)).collect();
+    own.len().to_string()
 }
 /// Nothing is selected: the sheet and the title block.
 fn document(ui: &mut Ui, s: &mut AppState, p: &Project) {
@@ -825,7 +887,7 @@ fn document(ui: &mut Ui, s: &mut AppState, p: &Project) {
             && s.run("schematic.set_paper", json!({"sheet": id, "paper": paper}))
                 .is_some()
         {
-            s.schematic.fitted = false;
+            (s.schematic.fitted, s.schematic.page) = (false, true);
         }
         forms::info_row(ui, "Components", &count(p, sheet));
     });

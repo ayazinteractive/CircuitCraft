@@ -528,7 +528,7 @@ pub fn bounds(p: &Project, item: &Item) -> Option<(Pt, Pt)> {
     match item {
         Item::Symbol(k, id) => {
             let y = p.sheets.get(k)?.symbols.get(id)?;
-            let part = p.parts.get(&y.part);
+            let part = p.shown_part(y);
             if let Some(x) = part {
                 out.extend(x.pins.iter().map(|x| (x.at, 0)));
                 out.extend(x.drawings.iter().filter(solid).flat_map(|d| drawn(&d.kind)));

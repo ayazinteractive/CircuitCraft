@@ -270,8 +270,15 @@ impl Draw {
     /// Everything on the board except the items of `skip`; `hot` nets are drawn brighter.
     fn items(&self, b: &Board, s: &State, skip: Option<&Board>, hot: &[&NetName]) {
         let vis = |l: LayerId| s.shows(l);
+        let one = s.selected.iter().any(|i| matches!(i, Item::Net(_)));
         let tint = |c: Color32, net: &Option<NetName>| {
-            if net.as_ref().is_some_and(|n| hot.contains(&n)) {
+            let own = net.as_ref().and_then(|n| s.colors.get(n));
+            // Some of the layer's color stays, so the layers can still be told apart.
+            let c = own.map_or(c, |own| c.lerp_to_gamma(*own, 0.7));
+            if one && !net.as_ref().is_some_and(|n| hot.contains(&n)) {
+                // With a net picked, all others step back.
+                c.lerp_to_gamma(self.e.board, 0.75)
+            } else if net.as_ref().is_some_and(|n| hot.contains(&n)) {
                 c.lerp_to_gamma(Color32::WHITE, 0.45)
             } else {
                 c
@@ -460,16 +467,16 @@ impl Draw {
         self.p
             .add(egui::epaint::TextShape::new(at, text, ink).with_angle(angle));
     }
-    /// `ghost` holds the items being dragged, already moved by `by`.
-    pub fn board(
-        &self,
-        p: &Project,
-        b: &Board,
-        s: &State,
-        ghost: Option<&Board>,
-        by: Option<Pt>,
-        rats: &Rats,
-    ) {
+    /// The nets to show brighter: picked, under the pointer or being drawn.
+    fn hot<'a>(&self, s: &'a State) -> Vec<&'a NetName> {
+        let picked = s.selected.iter().filter_map(|i| match i {
+            Item::Net(n) => Some(n),
+            _ => None,
+        });
+        picked.chain(&s.hover_net).collect()
+    }
+    /// `ghost` holds the items being dragged, already moved.
+    pub fn board(&self, p: &Project, b: &Board, s: &State, ghost: Option<&Board>) {
         let edge: Vec<_> = b.outline.iter().flat_map(|d| lines(&d.kind)).collect();
         let mut body = edge.clone();
         let cut = b.drawings.iter().filter(|(id, d)| {
@@ -483,16 +490,13 @@ impl Draw {
         if !s.hide_grid {
             self.grid();
         }
-        let picked = s.selected.iter().filter_map(|i| match i {
-            Item::Net(n) => Some(n),
-            _ => None,
-        });
         let drawn = if s.tool == "track" {
             s.track_net(b)
         } else {
             None
         };
-        let hot: Vec<&NetName> = picked.chain(&s.hover_net).chain(&drawn).collect();
+        let mut hot = self.hot(s);
+        hot.extend(&drawn);
         self.items(b, s, ghost, &hot);
         if s.shows(EDGE) {
             for v in &edge {
@@ -510,7 +514,6 @@ impl Draw {
                 }
             }
         }
-        self.rats(b, s, by, rats, &hot);
         if let Some(g) = ghost {
             self.items(g, s, None, &hot);
         }
@@ -528,7 +531,15 @@ impl Draw {
         self.findings(s);
     }
     /// Thin lines for what is not routed. Those of the selected parts stand out and follow a drag.
-    fn rats(&self, b: &Board, s: &State, by: Option<Pt>, rats: &Rats, hot: &[&NetName]) {
+    /// `b` is the board they were worked out for.
+    pub fn rats(&self, b: &Board, s: &State, by: Option<Pt>, rats: &Rats) {
+        let drawn = if s.tool == "track" {
+            s.track_net(b)
+        } else {
+            None
+        };
+        let mut hot = self.hot(s);
+        hot.extend(&drawn);
         let own: HashSet<Pt> = s
             .selected
             .iter()
@@ -555,10 +566,14 @@ impl Draw {
             if !self.visible(&v, 1.0) {
                 continue;
             }
+            // A picked net is shown even when its lines are hidden.
+            if s.quiet.contains(net) && !hot.contains(&net) {
+                continue;
+            }
             let strong = own.contains(a) || own.contains(z) || hot.contains(&net);
             let (w, k) = if strong { (1.5, 0.95) } else { (1.0, quiet) };
-            self.p
-                .line_segment(v, Stroke::new(w, self.e.ratsnest.gamma_multiply(k)));
+            let c = s.colors.get(net).copied().unwrap_or(self.e.ratsnest);
+            self.p.line_segment(v, Stroke::new(w, c.gamma_multiply(k)));
         }
     }
     /// The outline of an item, for hover and selection.
@@ -628,6 +643,26 @@ impl Draw {
         let body = Rect::from_center_size(q + vec2(0.0, 3.0), vec2(8.0, 6.0));
         self.p.rect_filled(body, 1, c);
         self.p.circle_stroke(q, 2.5, Stroke::new(1.5, c));
+    }
+    /// Around the parts being moved: what they are in line with, what they lie on and what they are too close to.
+    pub fn moving(&self, b: &Board, s: &State) {
+        if s.offset.is_none() {
+            return;
+        }
+        for (a, z) in &s.guides {
+            self.dashed(&[*a, *z], 1.0, self.e.selection);
+        }
+        for f in s.overlaps.iter().filter_map(|id| b.footprints.get(id)) {
+            let (lo, hi) = fp_bounds(f);
+            let r = Rect::from_two_pos(self.at(lo), self.at(hi));
+            self.p.rect_filled(r, 0, self.e.drc.gamma_multiply(0.25));
+            let line = Stroke::new(1.5, self.e.drc);
+            self.p.rect_stroke(r, 0, line, StrokeKind::Inside);
+        }
+        for q in s.clashes.iter().filter_map(|f| f.at) {
+            let line = Stroke::new(1.75, self.e.drc);
+            self.p.circle_stroke(self.at(q), FINDING_R, line);
+        }
     }
     /// Rings of a fixed size: easy to spot at every zoom, and the board shows through.
     fn findings(&self, s: &State) {

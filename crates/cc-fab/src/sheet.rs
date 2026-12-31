@@ -44,6 +44,16 @@ pub(crate) struct View {
     pub mirror: bool,
 }
 impl View {
+    /// The box in the middle of a picture.
+    pub fn window((lo, hi): (Pt, Pt), scale: f64, mirror: bool, size: P) -> Self {
+        let mid = |a: Nm, b: Nm| (a.to_mm() + b.to_mm()) / 2.0;
+        View {
+            scale,
+            centre: (mid(lo.x, hi.x), mid(lo.y, hi.y)),
+            to: (size.0 / 2.0, size.1 / 2.0),
+            mirror,
+        }
+    }
     pub fn at(&self, p: Pt) -> P {
         let (x, y) = (p.x.to_mm() - self.centre.0, p.y.to_mm() - self.centre.1);
         let x = if self.mirror { -x } else { x };

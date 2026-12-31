@@ -386,6 +386,7 @@ fn hole(next: &mut Arc<Project>, q: HoleP) -> Res<Value> {
         .find(|d| !taken.contains(d));
     let square = |v: Nm| Pt { x: v, y: v };
     let pad = Pad {
+        margin: Default::default(),
         number: if plated { "1".into() } else { String::new() },
         at: Pt::default(),
         rot: Angle(0),
@@ -930,6 +931,7 @@ mod tests {
     }
     fn part(net: &str, x: f64, y: f64, size: Pt, drill: Option<f64>, layers: &[LayerId]) -> Placed {
         let pad = Pad {
+            margin: Default::default(),
             number: "1".into(),
             at: Pt::default(),
             rot: Angle(0),

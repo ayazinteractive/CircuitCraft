@@ -84,7 +84,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         icon: "component",
         shortcut: Some("P"),
         effect: Effect::Edit,
-        input: r#"{"type":"object","properties":{"part":{"type":"string"},"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"rot":{"type":"integer"},"designator":{"type":"string"},"value":{"type":"string"},"sheet":{"type":"string"}},"required":["part","at"],"additionalProperties":false}"#,
+        input: r#"{"type":"object","properties":{"part":{"type":"string"},"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"rot":{"type":"integer"},"designator":{"type":"string"},"value":{"type":"string"},"sheet":{"type":"string"},"unit":{"type":"integer","minimum":0,"maximum":255,"description":"Of a part in several units: 1 is A. With the designator of a component that lacks this unit it joins that one. Default 0: the whole part"}},"required":["part","at"],"additionalProperties":false}"#,
     },
     CommandSpec {
         id: "schematic.move",
@@ -101,6 +101,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: Some("R"),
         effect: Effect::Edit,
         input: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "schematic.set_unit",
+        label: "Change unit",
+        icon: "component",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: r#"{"type":"object","description":"Shows another unit of the part that the component does not use yet; 0 is the whole part","properties":{"id":{"type":"string"},"unit":{"type":"integer","minimum":0,"maximum":255}},"required":["id","unit"],"additionalProperties":false}"#,
     },
     CommandSpec {
         id: "schematic.mirror",
