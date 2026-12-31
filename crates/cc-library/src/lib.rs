@@ -79,7 +79,7 @@ struct Store {
     footprints: Vec<Library<String>>,
 }
 /// Raise it whenever an entry gets a new meaning.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 fn stamp(path: &Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
@@ -309,7 +309,10 @@ impl Index {
         self.by_id = ids.map(|(i, e)| (e.id.clone(), i)).collect();
     }
     pub fn entry(&self, id: &str) -> Option<&Entry> {
-        self.by_id.get(id).and_then(|i| self.entries.get(*i))
+        // Older projects name "Lib:A{slash}B" as the file does.
+        let at = self.by_id.get(id);
+        let at = at.or_else(|| self.by_id.get(&cc_kicad::clean(id)));
+        at.and_then(|i| self.entries.get(*i))
     }
     /// Best matches first. Every word must match somewhere; an empty query lists everything. `pins:` and `package:`
     /// ask for those, as `Query` reads them.
@@ -432,12 +435,12 @@ impl Index {
     pub fn part(&self, id: &str, footprint: Option<&str>) -> Result<Part, String> {
         let missing = || format!("No library part {id}");
         let e = self.entry(id).ok_or_else(missing)?;
-        let (library, name) = id.split_once(':').ok_or_else(missing)?;
+        let (library, name) = e.id.split_once(':').ok_or_else(missing)?;
         let path = self.symbol_files.get(library).ok_or_else(missing)?;
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut part = own::read(&text, name)?;
         part.fields.remove("footprint");
-        part.fields.insert("library".into(), id.into());
+        part.fields.insert("library".into(), e.id.clone());
         // A footprint the symbol names but nobody installed must not keep the symbol from being used.
         let wanted = footprint
             .filter(|f| !f.is_empty())

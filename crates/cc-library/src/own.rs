@@ -32,6 +32,10 @@ fn q(s: &str) -> String {
 fn xy(p: Pt) -> String {
     format!("{} {}", p.x.to_mm(), Nm(-p.y.0).to_mm())
 }
+/// The name of a symbol in the file.
+fn title(name: &str) -> String {
+    q(&cc_kicad::escape(name))
+}
 fn drawing(d: &Drawing) -> Result<String, String> {
     let pen = format!("(stroke (width {}) (type default))", d.width.to_mm());
     let line = |p: &[Pt], fill: &str| {
@@ -132,7 +136,7 @@ fn body(
             q(&p.number)
         );
     }
-    let _ = writeln!(out, "(symbol {}", q(&format!("{name}_{n}_1")));
+    let _ = writeln!(out, "(symbol {}", title(&format!("{name}_{n}_1")));
     if !label.is_empty() {
         let _ = writeln!(out, "(unit_name {})", q(label));
     }
@@ -146,7 +150,7 @@ fn body(
 fn symbol(part: &Part, more: &[(&str, String)]) -> Result<String, String> {
     let name = part.name.as_str();
     let power = part.prefix.starts_with("#PWR");
-    let mut o = format!("(symbol {}", q(name));
+    let mut o = format!("(symbol {}", title(name));
     if power {
         o += " (power)";
     }
@@ -419,10 +423,14 @@ impl Library {
     /// The same, if it is there.
     pub fn open(root: &Path, name: &str) -> Result<Self, String> {
         let l = Self::at(root, name)?;
-        if l.file.is_file() {
-            return Ok(l);
+        let mut all = Self::all(root);
+        // By its own spelling: a file system that ignores case would open it under any.
+        let same = |x: &Self| x.name.to_lowercase() == l.name.to_lowercase();
+        let hit = all.iter().position(|x| *x == l);
+        if let Some(i) = hit.or_else(|| all.iter().position(same)) {
+            return Ok(all.swap_remove(i));
         }
-        let all: Vec<String> = Self::all(root).into_iter().map(|l| l.name).collect();
+        let all: Vec<String> = all.into_iter().map(|l| l.name).collect();
         let all = if all.is_empty() {
             "there are none yet".into()
         } else {
@@ -512,6 +520,9 @@ impl Library {
     /// Saves a part under its name with its footprint; one that is there already is kept as an old version.
     /// Returns the new version.
     pub fn save(&self, part: &Part, note: &str) -> Result<String, String> {
+        if part.name.contains(char::is_control) {
+            return Err("The name of a part cannot have line breaks or tabs".into());
+        }
         let text = self.text()?;
         let heads = cc_kicad::symbol_headers(&text)?.0;
         let old = heads.iter().find(|h| h.name == part.name);
@@ -529,18 +540,29 @@ impl Library {
             let name = file_name(f.name.rsplit(':').next().unwrap_or_default());
             let name = Some(name).filter(|n| !n.is_empty());
             let name = name.unwrap_or_else(|| file_name(&part.name));
-            // Another footprint of this name that other parts use must stay as it is.
+            // Another footprint of this name that other parts use must stay as it is. Where the file system ignores
+            // case, names that differ only in it are one file, so they are one name everywhere.
             let used = |n: &String| {
-                let id = format!("{}:{n}", self.name);
-                let other = |h: &cc_kicad::SymbolHeader| h.name != part.name && h.footprint == id;
+                let id = format!("{}:{n}", self.name).to_lowercase();
+                let other = |h: &cc_kicad::SymbolHeader| {
+                    h.name != part.name && h.footprint.to_lowercase() == id
+                };
                 heads.iter().any(other)
+            };
+            let files: Vec<String> = (folders::children(&self.folder()).iter())
+                .map(|p| stem(p))
+                .collect();
+            let there = |n: String| {
+                let low = n.to_lowercase();
+                let hit = files.iter().find(|f| f.to_lowercase() == low);
+                hit.cloned().unwrap_or(n)
             };
             let differs = |n: &String| {
                 let text = std::fs::read_to_string(self.folder().join(format!("{n}.kicad_mod")));
                 footprint(f, n).is_ok_and(|new| text.is_ok_and(|old| old != new))
             };
             let more = (2..).map(|i| format!("{name}_{i}"));
-            let mut names = std::iter::once(name.clone()).chain(more);
+            let mut names = std::iter::once(name.clone()).chain(more).map(there);
             let name = names.find(|n| !(used(n) && differs(n))).unwrap_or_default();
             part.fields
                 .insert("footprint".into(), format!("{}:{name}", self.name));
@@ -655,7 +677,7 @@ impl Library {
     /// Takes a part out. It stays among the old versions, and its footprint stays for other parts.
     pub fn remove(&self, part: &str) -> Result<(), String> {
         let text = self.text()?;
-        let parent = format!("(extends {})", q(part));
+        let parent = format!("(extends {})", title(part));
         if text.contains(&parent) {
             return Err(format!("Other parts of {} are based on {part}", self.name));
         }
@@ -954,6 +976,104 @@ mod tests {
             t.as_str() > "20250101T000000" && t.as_str() < "21000101T000000",
             "{t}"
         );
+    }
+    #[test]
+    fn names_that_differ_only_in_case_share_no_file() {
+        let dir = crate::tests::folder("case");
+        let l = Library::create(&dir, "Case").unwrap();
+        let part = |name: &str, print: &str, height| {
+            let mut p = soic();
+            p.name = name.into();
+            let f = p.footprint.as_mut().unwrap();
+            (f.name, f.height) = (print.into(), Nm::mm(height));
+            p
+        };
+        l.save(&part("P1", "Foo", 1.0), "").unwrap();
+        l.save(&part("p1", "foo", 2.0), "").unwrap();
+        let height = |n: &str| l.part(n).unwrap().footprint.unwrap().height;
+        assert_eq!((height("P1"), height("p1")), (Nm::mm(1.0), Nm::mm(2.0)));
+        // The own footprint in another spelling is the same file; its history has the one before.
+        l.save(&part("P1", "FOO", 3.0), "").unwrap();
+        assert_eq!((height("P1"), height("p1")), (Nm::mm(3.0), Nm::mm(2.0)));
+        assert_eq!(l.part("P1").unwrap().fields["footprint"], "Case:Foo");
+        assert_eq!((l.versions("P1").len(), l.versions("p1").len()), (1, 0));
+        let old = l.versions("P1").remove(0).version;
+        l.restore("P1", &old).unwrap();
+        assert_eq!((height("P1"), height("p1")), (Nm::mm(1.0), Nm::mm(2.0)));
+        assert_eq!(Library::open(&dir, "case").unwrap(), l);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn every_name_can_be_read_by_kicad() {
+        let dir = crate::tests::folder("names");
+        let l = Library::create(&dir, "Names").unwrap();
+        let names = [
+            "ok",
+            "a/b",
+            "../../evil",
+            "x\"y",
+            "p%q",
+            "\u{fc} \u{df}",
+            "a{slash}b",
+            "{brace}",
+            "trail.",
+            "$(x)",
+            "a\\b",
+            "~",
+            "_1_1",
+            "q_1_1",
+            "a b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "x{y}",
+            "a:b",
+            "a'b",
+            "a*?b",
+        ];
+        for n in names {
+            let mut p = soic();
+            p.name = n.into();
+            l.save(&p, "").unwrap();
+            let back = l.part(n).unwrap();
+            assert_eq!(back.name, n);
+            assert_eq!(differences(&p, &back).unwrap(), [] as [String; 0], "{n}");
+            // Again, which has to replace it.
+            l.save(&p, "").unwrap();
+            assert_eq!(l.versions(n).len(), 1, "{n}");
+        }
+        assert_eq!(l.parts().unwrap(), names);
+        let mut bad = soic();
+        bad.name = "a\nb".into();
+        assert!(l.save(&bad, "").is_err());
+        let folders = Folders {
+            symbols: vec![dir.clone()],
+            footprints: vec![dir.clone()],
+        };
+        let x = Index::open(&folders, &dir.join("cache"), &Cancel::default()).unwrap();
+        for n in names {
+            assert_eq!(x.part(&format!("Names:{n}"), None).unwrap().name, n);
+        }
+        // As older projects have it.
+        assert_eq!(x.part("Names:a{lt}b", None).unwrap().name, "a<b");
+        let kicad = "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli";
+        if Path::new(kicad).exists() {
+            let out = std::process::Command::new(kicad)
+                .args(["sym", "export", "svg", "-o"])
+                .args([&dir.join("svg"), &l.file])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let plotted = String::from_utf8_lossy(&out.stdout)
+                .matches("Plotting symbol")
+                .count();
+            assert_eq!(plotted, names.len());
+        }
+        for n in names {
+            l.remove(n).unwrap();
+        }
+        assert!(l.parts().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     /// Installed symbols survive a copy into our library: a sample, skipped without KiCad.
     #[test]

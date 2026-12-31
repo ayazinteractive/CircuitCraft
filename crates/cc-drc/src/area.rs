@@ -78,6 +78,7 @@ impl Solid<'_> {
     fn bounds(&self) -> Window {
         match self {
             Solid::Shape(s) => (s.lo, s.hi),
+            Solid::Fill(p, k) => p.bounds[*k],
             _ => ([f64::MIN; 2], [f64::MAX; 2]),
         }
     }

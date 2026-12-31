@@ -15,6 +15,8 @@ const F: f64 = 0.1;
 const P: f64 = 0.05;
 /// Smallest copper gap between the pads of one footprint, in millimetres.
 const GAP: f64 = 0.15;
+/// What the two edges at a gap lose when sizes are rounded.
+const ROUNDING: f64 = 0.01;
 /// Space between silkscreen and pads.
 const SILK_GAP: f64 = 0.2;
 const SILK: f64 = 0.12;
@@ -468,7 +470,9 @@ impl Wizard {
             Bga if self.omit.0 > self.columns || self.omit.1 > self.rows => {
                 fail("The empty middle is larger than the grid.")
             }
-            Bga if self.lead_width.1 >= near => fail("The balls are too large for this pitch."),
+            Bga if self.lead_width.1 >= near || near.to_mm() < GAP + 0.05 => {
+                fail("The balls are too large for this pitch.")
+            }
             Header | Connector if self.rows == 0 || !self.pins.is_multiple_of(self.rows) => {
                 fail("The pins do not divide into full rows.")
             }
@@ -497,7 +501,8 @@ impl Wizard {
             b if b >= 0.25 => 0.8,
             _ => 0.85,
         };
-        (ball * share * 20.0).round().max(1.0) / 20.0
+        let near = self.pitch.min(self.row_pitch).to_mm();
+        ((ball * share * 20.0).round().max(1.0) / 20.0).min(floor(near - GAP))
     }
     fn goals(&self) -> &'static Goals {
         match self.family {
@@ -537,10 +542,10 @@ impl Wizard {
         let real = (cl * cl + 2.0 * ct * ct).sqrt();
         let s_max = l.1 - 2.0 * t.0 - (cl + 2.0 * ct - real) / 2.0;
         let outer = l.0 + 2.0 * toe + rss(cl);
-        let mut inner = (s_max - 2.0 * heel - rss(real)).max(GAP);
+        let mut inner = (s_max - 2.0 * heel - rss(real)).max(GAP + ROUNDING);
         let mut width = w.0 + 2.0 * side + rss(w.1 - w.0);
         if !self.family.two_ends() && terminal == self.lead_width {
-            width = width.min(self.pitch.to_mm() - GAP);
+            width = width.min(floor(self.pitch.to_mm() - GAP));
         }
         if self.exposed.x.0 > 0 {
             let across = if more == 0.0 {
@@ -554,6 +559,36 @@ impl Wizard {
             return Err("These dimensions leave no room for the pads.".into());
         }
         Ok((outer, inner, width))
+    }
+    /// The pads of a package with four sides: `land` for the left and right ones and for the others. Where the first
+    /// pad of one side would come too close to the last one of the next, both sides start further out.
+    fn quad_land(&self, side: u32, top: u32) -> Result<[(f64, f64, f64); 2], String> {
+        let more = (self.length - self.width).to_mm();
+        let mut x = self.land(0.0, self.lead_width)?;
+        let mut y = self.land(more, self.lead_width)?;
+        if side == 0 || top == 0 {
+            return Ok([x, y]);
+        }
+        let reach = |n: u32, w: f64| (f64::from(n - 1) * self.pitch.to_mm() + w) / 2.0;
+        let (dx, dy) = (x.1 / 2.0 - reach(top, y.2), y.1 / 2.0 - reach(side, x.2));
+        let gap = GAP + ROUNDING;
+        if dx.max(0.0).hypot(dy.max(0.0)) < gap || dx.max(dy) <= 0.0 {
+            // (dx + out)^2 + (dy + out)^2 = gap^2, or one of the two alone if the other stays below zero.
+            let off = (dx - dy).abs();
+            let out = if off < gap {
+                ((2.0 * gap * gap - off * off).sqrt() - dx - dy) / 2.0
+            } else {
+                gap - dx.max(dy)
+            };
+            x.1 += 2.0 * out;
+            y.1 += 2.0 * out;
+        }
+        if x.0 - x.1 <= 0.1 || y.0 - y.1 <= 0.1 {
+            return Err(format!(
+                "The pads at the corners would be closer than {GAP} mm: there are too many pins for this lead span and pitch."
+            ));
+        }
+        Ok([x, y])
     }
     /// Pads are numbered counterclockwise from the top left, headers row by row.
     pub fn build(&self) -> Result<Footprint, String> {
@@ -611,12 +646,11 @@ impl Wizard {
                 }
             }
             Family::Qfp | Family::Qfn => {
-                let (outer, inner, w) = self.land(0.0, self.lead_width)?;
-                let (x, long) = ((outer + inner) / 4.0, (outer - inner) / 2.0);
                 let (side, top) = (self.side, self.pins / 2 - self.side);
+                let [(outer, inner, w), upright] = self.quad_land(side, top)?;
+                let (x, long) = ((outer + inner) / 4.0, (outer - inner) / 2.0);
                 (0..side).for_each(|i| smd(-x, along(i, side), long, w));
-                let more = (self.length - self.width).to_mm();
-                let (outer, inner, w) = self.land(more, self.lead_width)?;
+                let (outer, inner, w) = upright;
                 let (y, tall) = ((outer + inner) / 4.0, (outer - inner) / 2.0);
                 (0..top).for_each(|i| smd(along(i, top), y, w, tall));
                 (0..side)
@@ -662,7 +696,7 @@ impl Wizard {
                     _ => (self.rows, self.row_pitch.to_mm()),
                 };
                 let near = if n > 1 { pitch.min(apart) } else { pitch };
-                let size = round((drill + self.level(RING)).min(near - GAP));
+                let size = round(drill + self.level(RING)).min(floor(near - GAP));
                 let long = self.pins / n;
                 let place = |i: u32| match self.family {
                     Family::Dip if i < long => (0, i),
@@ -849,6 +883,10 @@ impl Wizard {
 /// To 0.01 mm, as pad sizes are given.
 fn round(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+/// The same, never larger.
+fn floor(v: f64) -> f64 {
+    (v * 100.0 + 1e-6).floor() / 100.0
 }
 fn round4(v: f64) -> f64 {
     (v * 1e4).round() / 1e4
@@ -1076,7 +1114,7 @@ mod tests {
                     let dx = (a.0.x.max(b.0.x) - a.1.x.min(b.1.x)).to_mm();
                     let dy = (a.0.y.max(b.0.y) - a.1.y.min(b.1.y)).to_mm();
                     assert!(
-                        dx.max(0.0).hypot(dy.max(0.0)) >= GAP - 0.006,
+                        dx.max(0.0).hypot(dy.max(0.0)) >= GAP - 1e-6,
                         "{family:?}: {dx} {dy}"
                     );
                 }
@@ -1105,6 +1143,61 @@ mod tests {
                 assert!(yard.iter().any(|p| p.y < q.0.y) && yard.iter().any(|p| p.y > q.1.y));
             }
         }
+    }
+    /// Small packages of any shape: the pads keep the gap that is promised, or the reason is told.
+    #[test]
+    fn random_packages_keep_the_gap() {
+        let mut seed = 7_u64;
+        let mut next = move |from: f64, to: f64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let v = from + (to - from) * (seed >> 33) as f64 / 2_147_483_648.0;
+            Nm::mm((v * 1000.0).round() / 1000.0)
+        };
+        let (mut made, mut refused) = ([0; 14], 0);
+        for i in 0..14_000 {
+            let mut w = Wizard::new(Family::ALL[i % 14]);
+            w.density = Density::ALL[i / 14 % 3];
+            let whole = |v: Nm| v.to_mm() as u32;
+            if !w.family.two_ends() && !matches!(w.family, Family::Sot | Family::Sot223) {
+                w.pins = whole(next(1.0, 26.0)) * 4;
+            }
+            w.side = whole(next(1.0, 1.0 + f64::from(w.pins) / 2.0)).max(1);
+            if i % 2 == 0 {
+                w.side = (w.pins / 4).max(1);
+            }
+            w.rows = if w.family == Family::Header {
+                2
+            } else {
+                w.rows
+            };
+            w.pitch = next(0.3, if w.family.drilled() { 3.0 } else { 1.3 });
+            w.row_pitch = next(0.3, 3.0);
+            (w.width, w.length) = (next(1.0, 9.0), next(1.0, 9.0));
+            let tol = |from: Nm, by: Nm| (from, from + by);
+            w.span = tol(next(1.0, 9.0), next(0.0, 0.4));
+            w.lead = tol(next(0.1, 0.8), next(0.0, 0.4));
+            w.lead_width = tol(next(0.1, 0.6), next(0.0, 0.2));
+            if w.family.exposed() && i % 3 == 0 {
+                w.exposed = Pt::new(next(0.5, 6.0).0, next(0.5, 6.0).0);
+            }
+            let Ok(f) = w.build() else {
+                refused += 1;
+                continue;
+            };
+            made[i % 14] += 1;
+            let copper = f.pads.iter().filter(|p| p.layers.contains(&F_CU));
+            let copper: Vec<_> = copper.map(pad_box).collect();
+            for (i, a) in copper.iter().enumerate() {
+                for b in &copper[i + 1..] {
+                    let dx = (a.0.x.max(b.0.x) - a.1.x.min(b.1.x)).to_mm();
+                    let dy = (a.0.y.max(b.0.y) - a.1.y.min(b.1.y)).to_mm();
+                    let gap = dx.max(0.0).hypot(dy.max(0.0));
+                    assert!(gap >= GAP - 1e-6, "{gap} {a:?} {b:?} {w:?}");
+                }
+            }
+        }
+        println!("made {made:?}, refused {refused}");
+        assert!(made.iter().all(|n| *n > 50), "{made:?}, refused {refused}");
     }
     #[test]
     fn pads_list_their_openings() {

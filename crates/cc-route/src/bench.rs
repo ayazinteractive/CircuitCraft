@@ -1239,6 +1239,9 @@ fn a_pair_without_a_way_is_routed_as_two_tracks_and_says_so() {
         vec![]
     );
     let class = NetClass {
+        soft_width: false,
+        soft_via: false,
+
         name: "usb".into(),
         nets: vec![net("D_P"), net("D_N"), net("DP"), net("DM")],
         limits: Limits {

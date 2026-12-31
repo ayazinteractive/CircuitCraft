@@ -1,5 +1,5 @@
 //! Symbol libraries (`.kicad_sym`).
-use super::{graphic, lines, map_pts, text};
+use super::{clean, graphic, lines, map_pts, text};
 use crate::sexp::{self, S};
 use cc_model::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,13 +20,15 @@ pub struct SymbolHeader {
     /// Pins with different numbers.
     pub pins: u32,
 }
-struct Library<'a, 't>(BTreeMap<&'a str, &'a S<'t>>);
+struct Library<'a, 't>(BTreeMap<String, &'a S<'t>>);
 impl<'a, 't> Library<'a, 't> {
     fn new(root: &'a S<'t>) -> Result<Self, String> {
         if root.head() != "kicad_symbol_lib" {
             return Err("not a KiCad symbol library".into());
         }
-        Ok(Self(root.all("symbol").map(|s| (s.arg(1), s)).collect()))
+        Ok(Self(
+            root.all("symbol").map(|s| (clean(s.arg(1)), s)).collect(),
+        ))
     }
     /// The symbol, then what it extends; the last one has the pins and the drawings.
     fn chain(&self, sym: &'a S<'t>) -> Result<Vec<&'a S<'t>>, String> {
@@ -35,7 +37,7 @@ impl<'a, 't> Library<'a, 't> {
         while let Some(e) = base.get("extends") {
             base = self
                 .0
-                .get(e.arg(1))
+                .get(&clean(e.arg(1)))
                 .ok_or_else(|| format!("base symbol is missing: {}", e.arg(1)))?;
             if chain.len() > 16 {
                 return Err(format!("extends cycle: {}", sym.arg(1)));
@@ -112,7 +114,7 @@ pub fn symbol_headers(s: &str) -> Result<(Vec<SymbolHeader>, Vec<String>), Strin
             .flat_map(numbers)
             .collect();
         out.push(SymbolHeader {
-            name: sym.arg(1).into(),
+            name: clean(sym.arg(1)),
             prefix: get("Reference"),
             description: get("Description"),
             keywords: get("ki_keywords"),
@@ -145,7 +147,7 @@ fn part<'a, 't>(library: &Library<'a, 't>, sym: &'a S<'t>) -> Result<Part, Strin
     let fields = properties(&chain);
     let get = |k: &str| fields.get(k).copied().unwrap_or_default();
     let mut part = Part {
-        name: sym.arg(1).into(),
+        name: clean(sym.arg(1)),
         prefix: get("Reference").into(),
         ..Part::default()
     };

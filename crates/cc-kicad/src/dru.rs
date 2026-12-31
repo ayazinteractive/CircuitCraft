@@ -112,7 +112,12 @@ fn body(p: &Project, base: &Limits) -> String {
     }
     // The first one wins here, the last one there.
     pairs.reverse();
-    let classes: Vec<&NetClass> = p.classes.values().filter(|c| !c.nets.is_empty()).collect();
+    let classes: Vec<(&str, &[NetName], Limits)> = p
+        .classes
+        .values()
+        .filter(|c| !c.nets.is_empty())
+        .map(|c| (&c.name[..], &c.nets[..], c.firm()))
+        .collect();
 
     let special = areas.iter().any(|a| a.0.limits.clearance.is_some())
         || nets.iter().any(|n| n.2.clearance.is_some())
@@ -120,18 +125,18 @@ fn body(p: &Project, base: &Limits) -> String {
     if special {
         let of_net = |n: &NetName| test("NetName", &n.0);
         let own: Vec<_> = nets.iter().filter(|n| n.2.clearance.is_some()).collect();
-        let grouped = classes.iter().filter(|c| c.limits.clearance.is_some());
+        let grouped = classes.iter().filter(|c| c.2.clearance.is_some());
         let mut guard: Vec<String> = own.iter().map(|n| of_net(n.1)).collect();
         let mut list: Vec<(Nm, &str, String)> = Vec::new();
         for n in &own {
             list.extend(n.2.clearance.map(|v| (v, n.0, of_net(n.1))));
         }
         for c in grouped {
-            let mine = own.iter().filter(|n| c.nets.contains(n.1));
+            let mine = own.iter().filter(|n| c.1.contains(n.1));
             let mine: Vec<String> = mine.map(|n| of_net(n.1)).collect();
-            let class = test("NetClass", &c.name);
+            let class = test("NetClass", c.0);
             let who = format!("{class}{}", but_not(&mine));
-            list.extend(c.limits.clearance.map(|v| (v, &c.name[..], who)));
+            list.extend(c.2.clearance.map(|v| (v, c.0, who)));
             guard.push(class);
         }
         // A pour is as large as the board; the other item says where the gap is.
@@ -173,7 +178,7 @@ fn body(p: &Project, base: &Limits) -> String {
         one.push((name, test("area", name), &r.limits));
     }
     for c in &classes {
-        one.push((&c.name, test("NetClass", &c.name), &c.limits));
+        one.push((c.0, test("NetClass", c.0), &c.2));
     }
     for (name, n, l) in &nets {
         one.push((name, test("NetName", &n.0), l));
@@ -472,6 +477,10 @@ struct Made {
     limits: Limits,
     size: Option<Nm>,
     drill: Option<Nm>,
+    /// The width has a smallest value.
+    least: bool,
+    /// One of its ends is not given.
+    open: bool,
 }
 impl Made {
     fn set(&mut self, c: &S) -> Option<()> {
@@ -485,6 +494,8 @@ impl Made {
         match c.arg(1) {
             "clearance" => l.clearance = Some(min?),
             "track_width" => {
+                self.least = min.is_some();
+                self.open = min.and(max).is_none();
                 let low = min.unwrap_or(Nm(1)).max(Nm(1));
                 let high = max.unwrap_or(Nm::mm(100.0)).max(low);
                 l.width = Some((low, opt.unwrap_or(low).clamp(low, high), high));
@@ -617,6 +628,8 @@ fn apply(
         .map(|r| *r.0);
     let base = board.map_or(Limits::default(), |id| p.rules[&id].limits.clone());
     let mut taken: BTreeSet<String> = p.rules.values().map(|r| r.name.clone()).collect();
+    let in_area = |m: &(To, Made)| matches!(m.0, To::Area(_)) && m.1.limits.width.is_some();
+    let in_area = made.iter().any(in_area);
     for (to, m) in made {
         let mut limits = m.limits;
         if m.size.or(m.drill).is_some() {
@@ -626,6 +639,19 @@ fn apply(
         }
         if limits == Limits::default() {
             continue;
+        }
+        // The side a rule leaves open is that of the board.
+        if let (Some(w), Some(b)) = (&mut limits.width, base.width) {
+            if in_area && m.open && matches!(to, To::Class(_) | To::Net(_)) {
+                log.note(
+                    "custom rule names only one end of the track width; in areas the other end is that of the board here",
+                    &m.name,
+                );
+            }
+            if !m.least {
+                w.0 = b.0.min(w.2);
+            }
+            w.1 = w.1.max(w.0);
         }
         let scopes = match &to {
             To::All => {
@@ -642,6 +668,8 @@ fn apply(
                 let mut any = false;
                 for c in p.classes.values_mut().filter(|c| matches(name, &c.name)) {
                     c.limits = over(&c.limits, &limits);
+                    c.soft_width &= limits.width.is_none();
+                    c.soft_via &= limits.via.is_none();
                     any = true;
                 }
                 if !any {

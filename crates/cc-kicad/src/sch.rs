@@ -482,7 +482,7 @@ impl Reader<'_, '_> {
         props.extend(u.props.iter().filter(|p| p.0.starts_with("Sim.")));
         let get = |k: &str| props.get(k).copied().unwrap_or_default();
         let mut part = Part {
-            name: u.name.rsplit(':').next().unwrap_or_default().into(),
+            name: u.name.split_once(':').map_or(&u.name[..], |x| x.1).into(),
             prefix: get("Reference").into(),
             fields: own_fields(&props, false),
             ..Part::default()

@@ -936,6 +936,9 @@ fn rules_for_places_and_nets_come_back() {
         p.rules.insert(RuleId::new(), rule);
     }
     let class = NetClass {
+        soft_width: false,
+        soft_via: false,
+
         name: "Fine".into(),
         nets: vec![net("B")],
         limits: gap(180_000),
@@ -982,4 +985,65 @@ fn rules_for_places_and_nets_come_back() {
     for word in [": edge", ": top", ": odd", ": gone", "drawn as lines"] {
         assert!(said.contains(word), "{word} is missing in {said}");
     }
+}
+
+/// The width and the via of a KiCad class are what new copper gets; the areas and the board say what is allowed.
+#[test]
+fn a_preferred_width_is_no_limit() {
+    let mut p = open_board(
+        r#"(kicad_pcb (layers (0 "F.Cu" signal) (31 "B.Cu" signal)) (net 1 "B") (segment (start 0 0) (end 1 0) (width 0.3) (layer "F.Cu") (net 1)))"#,
+    )
+    .unwrap()
+    .project;
+    let ring = [(0.0, 0.0), (50.0, 0.0), (50.0, 50.0), (0.0, 50.0)];
+    let area = Rule {
+        name: "Fine".into(),
+        scope: Scope::Area(ring.map(|(x, y)| Pt::mm(x, y)).to_vec()),
+        limits: Limits {
+            width: Some((Nm::mm(0.4), Nm::mm(0.5), Nm::mm(0.8))),
+            ..Default::default()
+        },
+    };
+    p.rules.insert(RuleId::new(), area);
+    let base = Limits {
+        width: Some((Nm::mm(0.2), Nm::mm(0.25), Nm::mm(5.0))),
+        ..Default::default()
+    };
+    let (board, rules) = (write_pcb(&p).unwrap(), write_rules(&p, &base));
+    let pro = r#"{"board": {"design_settings": {"rules": {"min_track_width": 0.2, "min_via_diameter": 0.5}}},
+ "net_settings": {"classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.25, "via_diameter": 0.8, "via_drill": 0.4},
+ {"name": "Power", "clearance": 0.2, "track_width": 1.0, "via_diameter": 1.0, "via_drill": 0.5}],
+ "netclass_patterns": [{"netclass": "Power", "pattern": "B"}]}}"#;
+    let open = |rules: &str| {
+        let files = [
+            ("p.kicad_pro", pro),
+            ("p.kicad_pcb", &board[..]),
+            ("p.kicad_dru", rules),
+        ];
+        open_files(&files).unwrap().project
+    };
+    let class = |p: &Project| p.classes.values().next().unwrap().clone();
+    let c = class(&open(&rules));
+    assert!(c.soft_width && c.soft_via);
+    assert_eq!(c.limits.width.unwrap().1, Nm::mm(1.0));
+    assert_eq!((c.firm().width, c.firm().via), (None, None));
+    assert!(!write_rules(&open(&rules), &base).contains("Power: track width"));
+    // A custom rule for the class is a limit; the side it leaves open is that of the board.
+    let only = "(version 1)\n(rule p (condition \"A.NetClass == 'Power'\") (constraint track_width (max 2mm)))";
+    let c = class(&open(only));
+    assert_eq!(
+        c.firm().width,
+        Some((Nm::mm(0.2), Nm::mm(0.2), Nm::mm(2.0)))
+    );
+    assert_eq!(c.firm().via, None);
+}
+#[test]
+fn symbol_names_are_unescaped() {
+    let all = "ab {x} {slash} a/b\\c\"d<e>f:g";
+    assert_eq!(import::clean(&escape(all)), all);
+    let text = r#"(kicad_symbol_lib (symbol "A{lt}1" (property "Reference" "U")) (symbol "B{slash}2" (extends "A{lt}1")))"#;
+    let heads = symbol_headers(text).unwrap().0;
+    let names: Vec<_> = heads.iter().map(|h| (&h.name[..], &h.prefix[..])).collect();
+    assert_eq!(names, [("A<1", "U"), ("B/2", "U")]);
+    assert_eq!(parse_symbol(text, "B/2").unwrap().name, "B/2");
 }

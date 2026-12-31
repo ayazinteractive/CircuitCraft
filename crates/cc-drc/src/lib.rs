@@ -15,7 +15,7 @@ mod nets;
 mod print;
 mod teardrop;
 mod thermal;
-use area::{Area, Solid, strictest};
+use area::{Area, Solid, Spots, strictest};
 pub use art::{Art, art};
 pub use cc_fab::common::{bare_hole, drilled};
 pub use nets::{PAIR_FANOUT, PAIR_GAP_TOLERANCE, PAIR_UNCOUPLED};
@@ -274,6 +274,8 @@ type EdgeNode = GeomWithData<Rectangle<[f64; 2]>, (usize, usize, Pt, Pt)>;
 /// Copper of the filled zones; each (zone, layer) is one index.
 struct Pours<'a> {
     list: Vec<(ZoneId, u32, &'a Option<NetName>, &'a [Poly])>,
+    /// The box around each of them: most are teardrops, far from nearly everything.
+    bounds: Vec<([f64; 2], [f64; 2])>,
     tree: RTree<EdgeNode>,
 }
 impl<'a> Pours<'a> {
@@ -301,7 +303,15 @@ impl<'a> Pours<'a> {
                 }));
             }
         }
+        let bounds = list.iter().map(|(_, _, _, polys)| {
+            let corners = polys.iter().flat_map(|p| &p.outer);
+            corners.fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), p| {
+                let (x, y) = (p.x.0 as f64, p.y.0 as f64);
+                ([lo[0].min(x), lo[1].min(y)], [hi[0].max(x), hi[1].max(y)])
+            })
+        });
         Pours {
+            bounds: bounds.collect(),
             list,
             tree: RTree::bulk_load(nodes),
         }
@@ -315,6 +325,11 @@ impl<'a> Pours<'a> {
         self.tree
             .locate_in_envelope_intersecting(&window)
             .map(|n| n.data)
+    }
+    /// Could copper of the fill lie closer than `k` to the window?
+    fn reaches(&self, fill: usize, (lo, hi): ([f64; 2], [f64; 2]), k: f64) -> bool {
+        let (from, to) = self.bounds[fill];
+        (0..2).all(|i| lo[i] - k <= to[i] && hi[i] + k >= from[i])
     }
     /// Fills and their polygons whose copper covers p. The even-odd rule leaves holes out by itself.
     fn covering(&self, p: Pt) -> Vec<(usize, usize)> {
@@ -386,6 +401,8 @@ pub struct Drc {
     keepouts: Vec<(ZoneId, Shape)>,
     /// Net rules, with class rules below them.
     nets: HashMap<NetName, Limits>,
+    /// Width and via that only new copper of the net gets.
+    soft: HashMap<NetName, Limits>,
     areas: Vec<Area>,
     pairs: Vec<(NetName, NetName, Nm)>,
     /// All-scope rules, with the defaults below them.
@@ -399,6 +416,7 @@ impl Drc {
     pub fn new(p: &Project) -> Self {
         let mut base = Limits::default();
         let mut nets: HashMap<NetName, Limits> = HashMap::new();
+        let mut soft: HashMap<NetName, Limits> = HashMap::new();
         let (mut areas, mut pairs) = (Vec::new(), Vec::new());
         for r in p.rules.values() {
             match &r.scope {
@@ -417,7 +435,16 @@ impl Drc {
         for c in p.classes.values() {
             for n in &c.nets {
                 let e = nets.entry(n.clone()).or_default();
-                *e = merge(e, &c.limits);
+                *e = merge(e, &c.firm());
+                if c.soft_width || c.soft_via {
+                    let usual = Limits {
+                        width: c.limits.width.filter(|_| c.soft_width),
+                        via: c.limits.via.filter(|_| c.soft_via),
+                        ..Default::default()
+                    };
+                    let e = soft.entry(n.clone()).or_default();
+                    *e = merge(e, &usual);
+                }
             }
         }
         base = merge(
@@ -508,6 +535,7 @@ impl Drc {
             loose,
             keepouts,
             nets,
+            soft,
             areas,
             pairs,
             base,
@@ -694,7 +722,27 @@ impl Drc {
         &self.base
     }
     /// Every field is set on return (with defaults); `length` has no default. Where areas overlap, the strictest holds.
+    /// The preferred width and the via are what new copper gets, so they may be larger than what `check` asks for.
     pub fn limits_for(&self, net: Option<&NetName>, _layer: LayerId, at: Pt) -> Limits {
+        let mut out = self.allowed(net, at);
+        // Only a value of the net itself or of an earlier class goes before the usual one of its class.
+        let own = |n| (self.soft.get(n), self.nets.get(n));
+        if let Some((Some(usual), firm)) = net.map(own) {
+            if let (Some(u), Some(w)) = (usual.width, &mut out.width)
+                && firm.is_none_or(|f| f.width.is_none())
+            {
+                w.1 = u.1.clamp(w.0, w.2);
+            }
+            if let (Some(u), Some(v)) = (usual.via, &mut out.via)
+                && firm.is_none_or(|f| f.via.is_none())
+            {
+                *v = (v.0.max(u.0), v.1.max(u.1));
+            }
+        }
+        out
+    }
+    /// What copper of this net is checked with at this place.
+    fn allowed(&self, net: Option<&NetName>, at: Pt) -> Limits {
         let own = net.and_then(|n| self.nets.get(n)).cloned();
         let area = self
             .areas
@@ -733,7 +781,7 @@ impl Drc {
             return out;
         }
         for (id, v) in &b.vias {
-            if let Some((size, drill)) = self.limits_for(v.net.as_ref(), v.from, v.at).via
+            if let Some((size, drill)) = self.allowed(v.net.as_ref(), v.at).via
                 && (v.size < size || v.drill < drill)
             {
                 let m = format!(
@@ -859,21 +907,24 @@ impl Drc {
                 s.mask & mask != 0 && s.net != *net
             };
             let same = |k: usize| s.net.is_some() && s.mask & pours.list[k].1 != 0 && !foreign(k);
-            let spots: Vec<_> = pours
-                .list
-                .iter()
-                .map(|p| self.spots(s.net.as_ref(), p.2.as_ref()))
+            let near = |k: &usize| foreign(*k) && pours.reaches(*k, (s.lo, s.hi), self.reach);
+            let spots: BTreeMap<usize, Spots> = (0..pours.list.len())
+                .filter(near)
+                .map(|k| (k, self.spots(s.net.as_ref(), pours.list[k].2.as_ref())))
                 .collect();
+            let floor = |k: &usize| spots.get(k).map_or(Nm(0), Spots::floor);
+            // Nothing further away than the largest clearance of these nets is a finding.
+            let reach = spots.keys().map(floor).max().unwrap_or_default().0 as f64;
             let mut worst = Worst::new();
             let mut touched = std::collections::BTreeSet::new();
             for (k, j) in pours.covering(first) {
                 if foreign(k) {
-                    record(&mut worst, k, -s.r, spots[k].floor(), first);
+                    record(&mut worst, k, -s.r, floor(&k), first);
                 } else if same(k) {
                     touched.insert((k, j));
                 }
             }
-            for (k, j, a, b) in pours.near((s.lo, s.hi), self.reach) {
+            for (k, j, a, b) in pours.near((s.lo, s.hi), reach) {
                 if !foreign(k) && (!same(k) || touched.contains(&(k, j))) {
                     continue;
                 }
@@ -885,13 +936,13 @@ impl Drc {
                     }
                     continue;
                 }
-                if gap <= self.reach {
+                if gap <= reach {
                     let (lo, hi) = corners(a, b);
                     let at = s.meet(lo, hi);
-                    record(&mut worst, k, gap, spots[k].floor(), at);
+                    record(&mut worst, k, gap, floor(&k), at);
                 }
             }
-            for (k, spots) in spots.iter().enumerate().filter(|x| foreign(x.0)) {
+            for (&k, spots) in &spots {
                 let fill = Solid::Fill(&pours, k);
                 for (gap, need, at) in self.region_gaps(spots, &Solid::Shape(s), &fill, true) {
                     record(&mut worst, k, gap, need, at);
@@ -912,7 +963,23 @@ impl Drc {
             m & l != 0 && n != o
         };
         let net = |k: usize| pours.list[k].2.as_ref();
-        let need = |i, k| self.spots(net(i), net(k)).floor();
+        // For each fill the foreign ones that come near it, with what they have to keep.
+        let pairs: Vec<BTreeMap<usize, Spots>> = (0..pours.list.len())
+            .map(|i| {
+                let near =
+                    |k: &usize| foreign(i, *k) && pours.reaches(*k, pours.bounds[i], self.reach);
+                let later = (i + 1..pours.list.len()).filter(near);
+                later.map(|k| (k, self.spots(net(i), net(k)))).collect()
+            })
+            .collect();
+        let floors: Vec<BTreeMap<usize, Nm>> = pairs
+            .iter()
+            .map(|m| m.iter().map(|(k, s)| (*k, s.floor())).collect())
+            .collect();
+        let reach: Vec<f64> = floors
+            .iter()
+            .map(|m| m.values().max().map_or(0.0, |v| v.0 as f64))
+            .collect();
         let edge_need: Vec<Nm> = (0..pours.list.len())
             .map(|k| self.spots(net(k), None).floor())
             .collect();
@@ -938,15 +1005,18 @@ impl Drc {
                 return;
             }
             let (i, _, a, b) = node.data;
-            for (k, _, c, d) in pours.near(corners(a, b), self.reach) {
-                if k <= i || !foreign(i, k) {
+            if floors[i].is_empty() {
+                continue;
+            }
+            for (k, _, c, d) in pours.near(corners(a, b), reach[i]) {
+                let Some(&need) = floors[i].get(&k) else {
                     continue;
-                }
+                };
                 let gap = dist_seg_seg(a, b, c, d);
-                if gap <= self.reach {
+                if gap <= reach[i] {
                     let (lo, hi) = corners(c, d);
                     let at = Shape::new(vec![a, b], false, 0.0, 0, None).meet(lo, hi);
-                    record(&mut worst, (i, k), gap, need(i, k), at);
+                    record(&mut worst, (i, k), gap, need, at);
                 }
             }
         }
@@ -967,7 +1037,7 @@ impl Drc {
                 }
             }
         }
-        for i in 0..pours.list.len() {
+        for (i, pairs) in pairs.iter().enumerate() {
             if cancel.is_cancelled() {
                 return;
             }
@@ -977,10 +1047,9 @@ impl Drc {
             {
                 record(&mut edge, i, gap, need, at);
             }
-            for k in (i + 1..pours.list.len()).filter(|k| foreign(i, *k)) {
-                let spots = self.spots(net(i), net(k));
+            for (&k, spots) in pairs {
                 let other = Solid::Fill(&pours, k);
-                for (gap, need, at) in self.region_gaps(&spots, &fill, &other, true) {
+                for (gap, need, at) in self.region_gaps(spots, &fill, &other, true) {
                     record(&mut worst, (i, k), gap, need, at);
                 }
             }
@@ -1228,6 +1297,9 @@ mod tests {
         rule(&mut p, 2, Scope::Area(ring), 2);
         assert_eq!(get(&p), Some(Nm(2)));
         let class = NetClass {
+            soft_width: false,
+            soft_via: false,
+
             name: String::new(),
             nets: vec![NetName("A".into())],
             limits: limits(3),
@@ -1709,6 +1781,47 @@ mod tests {
     }
 
     #[test]
+    fn a_soft_class_limits_nothing() {
+        let mut p = project();
+        let class = NetClass {
+            name: "Power".into(),
+            nets: vec![NetName("A".into())],
+            limits: Limits {
+                width: Some((Nm(MM / 10), Nm(MM), Nm(100 * MM))),
+                via: Some((Nm(2 * MM), Nm(MM))),
+                ..Default::default()
+            },
+            soft_width: true,
+            soft_via: true,
+        };
+        p.classes.insert(ClassId(1), class);
+        let limits = Limits {
+            width: Some((Nm(400_000), Nm(400_000), Nm(800_000))),
+            via: Some((Nm(1_200_000), Nm(400_000))),
+            ..Default::default()
+        };
+        let area = Scope::Area(rect(-100 * MM, -100 * MM, 100 * MM, 100 * MM));
+        let net = NetName("A".into());
+        let new = |p: &Project| Drc::new(p).limits_for(Some(&net), F_CU, Pt::default());
+        // What new copper gets, inside what the board allows.
+        let l = new(&p);
+        assert_eq!(l.width, Some((Nm(150_000), Nm(MM), Nm(5 * MM))));
+        assert_eq!(l.via, Some((Nm(2 * MM), Nm(MM))));
+        assert!(
+            !check(&p)
+                .iter()
+                .any(|c| c == "track-width" || c == "via-size")
+        );
+        // The width and the via on the board are below the area's.
+        rule(&mut p, area, limits);
+        let l = new(&p);
+        assert_eq!(l.width, Some((Nm(400_000), Nm(800_000), Nm(800_000))));
+        let found = check(&p);
+        assert!(found.contains(&"track-width".to_string()), "{found:?}");
+        p.classes.values_mut().for_each(|c| c.soft_width = false);
+        assert!(!check(&p).contains(&"track-width".to_string()));
+    }
+    #[test]
     fn area_width_holds_where_the_track_passes() {
         let run = |area: Vec<Pt>, min, w| {
             let mut p = project();
@@ -1849,6 +1962,9 @@ mod tests {
                 Some(s) => rule(&mut p, s, l),
                 None => {
                     let class = NetClass {
+                        soft_width: false,
+                        soft_via: false,
+
                         name: String::new(),
                         nets: vec![NetName("A".into()), NetName("unrouted".into())],
                         limits: l,

@@ -236,6 +236,7 @@ fn wizard(next: &mut Arc<Project>, v: &Value) -> Res<Value> {
     if let Some(d) = f.pads.iter().find_map(|p| p.drill.as_ref()) {
         out["drill_mm"] = json!(d.size.x.to_mm());
     }
+    let look = part.is_none() && name.is_none();
     let (id, mut new) = match (&part, name) {
         (Some(key), _) => {
             let id = project_part(next, key, "part")?;
@@ -249,7 +250,15 @@ fn wizard(next: &mut Arc<Project>, v: &Value) -> Res<Value> {
                 ..Default::default()
             },
         ),
-        (None, None) => return Ok(out),
+        // Nothing is stored, but the findings are those of storing.
+        (None, None) => (
+            None,
+            Part {
+                name: f.name.clone(),
+                prefix: "U".into(),
+                ..Default::default()
+            },
+        ),
     };
     new.fields.insert("footprint".into(), f.name.clone());
     new.footprint = Some(f);
@@ -257,6 +266,9 @@ fn wizard(next: &mut Arc<Project>, v: &Value) -> Res<Value> {
         cc_library::shape::box_symbol(&mut new);
     }
     out["findings"] = json!(findings(&new));
+    if look {
+        return Ok(out);
+    }
     out["id"] = part_save(next, PartSave { id, part: new })?["id"].take();
     Ok(out)
 }
@@ -322,8 +334,13 @@ fn store(next: &mut Arc<Project>, q: Store, access: &Access) -> Res<Value> {
         .cloned()
         .ok_or_else(|| missing("part"))?;
     let l = Library::open(&root(access)?, &q.library).map_err(|e| bad("library", e))?;
-    // The copy of "Device:R" with another footprint is called that; a library name has no colon.
-    part.name = part.name.rsplit(':').next().unwrap_or_default().into();
+    // The copy of "Device:R" with another footprint is called "Device:R" or "Device:R_2" in the project.
+    let from = part.fields.get("library").and_then(|l| l.split_once(':'));
+    if let (Some((_, symbol)), Some((_, name))) = (from, part.name.split_once(':'))
+        && name.starts_with(symbol)
+    {
+        part.name = name.into();
+    }
     let all = cc_library::checks::check(&part);
     if let Some(f) = all.iter().find(|f| f.severity == Severity::Error) {
         return Err(bad(
@@ -579,6 +596,14 @@ mod tests {
             json!(["1", -2.4734, -1.905, 1.97, 0.6])
         );
         assert_eq!(s.revision(), before, "nothing was named, nothing changes");
+        assert_eq!(r["findings"], json!([]));
+        // An exposed pad on top of the others is a finding before the part is stored too.
+        let mut wide = v.clone();
+        wide["exposed_pad"] = json!([4.4, 4.4]);
+        let look = s.execute("library.footprint_wizard", &wide).unwrap();
+        wide["name"] = json!("WIDE");
+        let kept = s.execute("library.footprint_wizard", &wide).unwrap();
+        assert_eq!(look["findings"], kept["findings"]);
         v["name"] = json!("AMP");
         let r = s.execute("library.footprint_wizard", &v).unwrap();
         assert_eq!(r["findings"], json!([]));

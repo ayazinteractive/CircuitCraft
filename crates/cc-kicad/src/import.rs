@@ -64,7 +64,7 @@ impl Log {
     }
 }
 /// Names are stored with "{slash}" and the like for characters that KiCad gives a meaning.
-pub(crate) fn clean(name: &str) -> String {
+pub fn clean(name: &str) -> String {
     if !name.contains('{') {
         return name.into();
     }
@@ -84,6 +84,27 @@ pub(crate) fn clean(name: &str) -> String {
     ];
     let all = marks.iter();
     all.fold(name.to_string(), |n, (from, to)| n.replace(from, to))
+}
+/// The opposite of `clean` for the name of a symbol: KiCad reads no library that has one of these characters in it.
+pub fn escape(name: &str) -> String {
+    let mark = |c| match c {
+        '{' => "{brace}",
+        '/' => "{slash}",
+        '\\' => "{backslash}",
+        '"' => "{dblquote}",
+        '<' => "{lt}",
+        '>' => "{gt}",
+        ':' => "{colon}",
+        _ => "",
+    };
+    let mut out = String::new();
+    for c in name.chars() {
+        match mark(c) {
+            "" => out.push(c),
+            m => out += m,
+        }
+    }
+    out
 }
 /// Replaces the text variables of the project; what KiCad works out itself stays as written.
 pub(crate) fn expand(s: &str, vars: &BTreeMap<String, String>) -> String {
@@ -523,18 +544,14 @@ fn rules(
             None => log.note("net class mark is not on a wire", class),
         }
     }
-    let limits = |c: &Value, nets: Option<&BTreeSet<String>>| {
+    let limits = |c: &Value, whole: bool| {
         let get = |k: &str| mm(&c[k]);
         let floor = |v: Option<Nm>, k| v.map(|v| least(k).map_or(v, |m| v.max(m)));
-        // One via size is both the usual and the smallest one here: vias the rules allow must not become errors.
+        // For the whole board one via size is both the usual and the smallest one here: vias the rules allow must not
+        // become errors.
         let mut via = get("via_diameter").zip(get("via_drill"));
-        if let (Some((size, drill)), Some(b)) = (&mut via, &p.board) {
-            let mine = |v: &&Via| {
-                v.net
-                    .as_ref()
-                    .is_some_and(|n| nets.is_none_or(|l| l.contains(&n.0)))
-            };
-            for v in b.vias.values().filter(mine) {
+        if let (Some((size, drill)), Some(b), true) = (&mut via, &p.board, whole) {
+            for v in b.vias.values() {
                 let allowed = |v: Nm, k| least(k).is_none_or(|m| v >= m);
                 if allowed(v.size, "min_via_diameter")
                     && allowed(v.drill, "min_through_hole_diameter")
@@ -543,14 +560,23 @@ fn rules(
                 }
             }
         }
+        if let Some((size, drill)) = &mut via {
+            *drill = floor(Some(*drill), "min_through_hole_diameter").unwrap_or(*drill);
+            let ring = least("min_via_annular_width").unwrap_or(Nm(1));
+            *size = floor(Some(*size), "min_via_diameter").unwrap_or(*size);
+            // Only where the board asks for a hole as large as the via.
+            if *size <= *drill {
+                *size = *drill + ring + ring;
+            }
+        }
         let width = get("track_width").map(|w| {
-            let min = least("min_track_width").unwrap_or(Nm(1)).min(w);
-            (min, w, Nm::mm(100.0))
+            let min = least("min_track_width").unwrap_or(Nm(1));
+            (min, w.max(min), Nm::mm(100.0).max(min))
         });
         Limits {
             clearance: floor(get("clearance"), "min_clearance"),
             width,
-            via: via.filter(|(s, d)| s > d),
+            via,
             annular: None,
             pair_gap: get("diff_pair_gap"),
             length: None,
@@ -562,7 +588,7 @@ fn rules(
     for c in net_settings["classes"].as_array().into_iter().flatten() {
         let name = c["name"].as_str().unwrap_or("").to_string();
         if name == "Default" {
-            base = Some(limits(c, None));
+            base = Some(limits(c, true));
         } else if !name.is_empty() {
             classes.push((name, c));
         }
@@ -581,7 +607,9 @@ fn rules(
             new
         });
         made.push(NetClass {
-            limits: limits(c, Some(&nets)),
+            limits: limits(c, false),
+            soft_width: c["track_width"].is_number(),
+            soft_via: c["via_diameter"].is_number(),
             nets: nets.into_iter().map(NetName).collect(),
             name,
         });

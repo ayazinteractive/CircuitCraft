@@ -11,7 +11,7 @@ use cc_model::*;
 use common::bridged;
 pub use dru::{own_rules, write_rules};
 pub use footprint::{pad_count, parse_footprint};
-pub use import::{Host, Import, NetPins, import};
+pub use import::{Host, Import, NetPins, clean, escape, import};
 use sexp::S;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
