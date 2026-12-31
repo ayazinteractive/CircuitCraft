@@ -51,4 +51,6 @@ jobs:
           restore-keys: ${{ runner.os }}-${{ steps.rust.outputs.version }}-
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
-      - run: cargo test --workspace --locked --no-fail-fast
+      # Also after a lint failure, so one run shows everything.
+      - if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked --no-fail-fast

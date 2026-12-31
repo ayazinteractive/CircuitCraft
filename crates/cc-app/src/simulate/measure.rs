@@ -102,7 +102,7 @@ fn peak(p: &[(f64, f64)], end: f64, step: f64, count: usize) -> Option<f64> {
     // Two neighbours together, so a level on the border of a bin is not split.
     let pairs = bins.windows(2).map(|w| (w[0].0 + w[1].0, w[0].1 + w[1].1));
     let best = pairs.max_by(|a, b| a.0.total_cmp(&b.0))?;
-    (best.0 > all * 0.3).then(|| best.1 / best.0)
+    (best.0 > all * 0.3).then_some(best.1 / best.0)
 }
 
 fn cross(a: (f64, f64), b: (f64, f64), level: f64) -> f64 {
