@@ -866,7 +866,10 @@ mod tests {
                     continue;
                 }
                 let (tool, args) = rest.split_once(' ').unwrap();
-                let mut args = args.replace("\"out/", &format!("\"{}/", dir.display()));
+                let mut args = args.replace(
+                    "\"out/",
+                    &format!("\"{}/", dir.display()).replace('\\', "/"),
+                );
                 for (n, id) in &ids {
                     args = args.replace(&format!("\"{n}\""), id);
                 }

@@ -939,13 +939,17 @@ mod tests {
         assert!(!b.dirty() && b.path == Some(dir.join("c")));
         a.save_to(dir.join("c"), true);
         refused(&mut a);
-        // Lost behind its back: the work stays unsaved.
-        std::fs::remove_dir_all(dir.join("kept")).unwrap();
-        let other = Claims::new(Some(dir.join("kept")));
-        let _held = other.get(&dir.join("c")).unwrap();
-        b.save();
-        refused(&mut b);
-        assert!(b.dirty());
+        // Lost behind its back: the work stays unsaved. Windows does not let the lock file go.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(dir.join("kept")).unwrap();
+            let other = Claims::new(Some(dir.join("kept")));
+            let _held = other.get(&dir.join("c")).unwrap();
+            b.save();
+            refused(&mut b);
+            assert!(b.dirty());
+        }
+        drop((a, b));
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

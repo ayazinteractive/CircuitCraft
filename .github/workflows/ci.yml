@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci-builds]
   pull_request:
 
 permissions:
@@ -14,15 +14,16 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   check:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,10 +36,19 @@ jobs:
       - name: Install ngspice (macOS)
         if: runner.os == 'macOS'
         run: brew install ngspice
+      - name: Install ngspice (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o ngspice.7z https://sourceforge.net/projects/ngspice/files/ng-spice-rework/47/ngspice-47_64.7z/download
+          echo '59225971bd68cdd1199443649aa4615a9e6d684933f205ab49006a3942518f5a  ngspice.7z' | sha256sum -c
+          7z x -o/c/ ngspice.7z > /dev/null && rm ngspice.7z
+          echo 'NGSPICE_PATH=C:\Spice64\bin\ngspice_con.exe' >> "$GITHUB_ENV"
       # The channel and the components of rust-toolchain.toml.
       - name: Install the Rust toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - id: rust
+        shell: bash
         run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         with:

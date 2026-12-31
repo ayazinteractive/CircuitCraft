@@ -1,0 +1,124 @@
+# Packages for macOS, Linux and Windows, each unpacked and tried. They are at the bottom of the page of a run for 30 days.
+# A tag such as v0.2.0 also puts them on a draft release, which a person looks at and publishes.
+name: Build
+
+on:
+  push:
+    branches: [main, ci-builds]
+    tags: ["v[0-9]*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            run: packaging/macos.sh
+            programs: target/dist/CircuitCraft.app/Contents/MacOS
+          # The oldest one there is: the program needs at least the C library of the system it was built on.
+          - name: Linux
+            os: ubuntu-22.04
+            run: packaging/linux.sh
+            programs: try/*/bin
+          - name: Windows
+            os: windows-latest
+            run: packaging/windows.ps1
+            programs: try/*
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag is the version of the program
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install the Rust toolchain
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          for t in $TARGETS; do rustup target add "$t"; done
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+            !target/dist
+          key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - run: ${{ matrix.run }}
+        env:
+          TARGETS: ${{ matrix.targets }}
+      - name: Install a software graphics card (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends xvfb xauth mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6
+      - name: Unpack
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          mkdir try
+          case $RUNNER_OS in
+            Linux) tar -C try -xzf target/dist/*.tar.gz ;;
+            Windows) 7z x -otry target/dist/*.zip ;;
+          esac
+      - name: Try the package
+        shell: bash
+        run: |
+          run=
+          if [ "$RUNNER_OS" = Linux ]; then run="xvfb-run -a -s '-screen 0 1600x1000x24'"; fi
+          eval "$run python3 packaging/smoke.py ${{ matrix.programs }} tried"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: window-${{ matrix.name }}
+          path: tried/window.png
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CircuitCraft-${{ matrix.name }}
+          path: |
+            target/dist/*.dmg
+            target/dist/*.tar.gz
+            target/dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: CircuitCraft-*
+          merge-multiple: true
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --title "CircuitCraft ${GITHUB_REF_NAME#v}" ./*

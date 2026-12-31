@@ -160,8 +160,9 @@ impl Manifest {
 }
 /// Held while a project is read or written, so two programs on one folder take turns. The system lets go of it when
 /// the program ends, however that happens.
+#[cfg(not(windows))]
 fn lock(dir: &Path, alone: bool) -> Result<Option<fs::File>, String> {
-    // The folder itself, so nothing is left behind. Where a folder cannot be opened (Windows) there is no lock.
+    // The folder itself, so nothing is left behind.
     let Ok(f) = fs::File::open(dir) else {
         return Ok(None);
     };
@@ -179,10 +180,32 @@ fn lock(dir: &Path, alone: bool) -> Result<Option<fs::File>, String> {
             _ => return Ok(Some(f)),
         }
     }
-    Err(fault(
-        dir,
-        "another program is using this project; try again",
-    ))
+    Err(fault(dir, IN_USE))
+}
+const IN_USE: &str = "another program is using this project; try again";
+/// Windows locks no folders: a file that only one program can have open, and that goes away when it is closed.
+#[cfg(windows)]
+fn lock(dir: &Path, _alone: bool) -> Result<Option<fs::File>, String> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    let mut denied = 0;
+    for _ in 0..200 {
+        let mut o = fs::File::options();
+        o.write(true).create(true).truncate(false).share_mode(0);
+        let e = match o.custom_flags(DELETE_ON_CLOSE).open(dir.join(".lock")) {
+            Ok(f) => return Ok(Some(f)),
+            Err(e) => e.raw_os_error(),
+        };
+        // The other program is just closing it, or nobody may write here: then there is no lock.
+        denied += i32::from(e == Some(ACCESS_DENIED));
+        if e != Some(SHARING_VIOLATION) && (e != Some(ACCESS_DENIED) || denied > 5) {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(fault(dir, IN_USE))
 }
 /// Saves in two steps: every file is written next to the old one, then `save.commit` makes them the project.
 /// A crash before that leaves the old project, a crash after it the new one; the next save tidies up.

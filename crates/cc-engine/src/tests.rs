@@ -410,7 +410,11 @@ fn files_stay_in_roots_and_never_silently_overwrite() {
         s.execute_with("project.save", &v, &access)
             .map_err(|e| e.code)
     };
-    for bad in ["out", "in/../out", "in/new/../../out", "in/link/x"] {
+    let link = cfg!(unix).then_some("in/link/x");
+    for bad in ["out", "in/../out", "in/new/../../out"]
+        .into_iter()
+        .chain(link)
+    {
         assert_eq!(save(bad, false), Err("outside_allowed".into()), "{bad}");
     }
     assert!(save("in/p", false).is_ok());

@@ -795,9 +795,13 @@ mod tests {
         assert!(!claim(2, "/a") && claim(2, "/b"));
         assert!(claim(1, "/c") && claim(2, "/a"));
         // Somebody cleaned up, and another program came first.
-        fs::remove_dir_all(dir.join("open")).unwrap();
-        assert!(claim(1, "/a") && !claim(2, "/a"));
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(dir.join("open")).unwrap();
+            assert!(claim(1, "/a") && !claim(2, "/a"));
+        }
         assert!(Claims::default().get(Path::new("/a")).is_some());
+        drop((one, two));
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
