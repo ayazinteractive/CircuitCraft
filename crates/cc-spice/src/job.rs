@@ -30,6 +30,7 @@ impl Folder {
     pub fn new() -> io::Result<Self> {
         let name = format!("{PREFIX}{}", String::from(SheetId::new()));
         let path = std::env::temp_dir().join(name);
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut private = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
@@ -79,14 +80,23 @@ struct Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            windows::watch(self.child.id(), None);
+            if matches!(self.child.try_wait(), Ok(None)) {
+                windows::end(self.child.id());
+            }
+        }
         for c in self.guard.iter_mut().chain([&mut self.child]) {
             let _ = c.kill();
             let _ = c.wait();
         }
     }
 }
-/// Its input ends when this program does. `None` on Windows, where the next start only removes the folder.
+/// Its input ends when this program does. `None` on Windows, where one guard watches all runs.
 fn guard(child: u32, dir: &Path) -> Option<Child> {
+    #[cfg(windows)]
+    windows::watch(child, Some(dir));
     const WAIT: &str =
         "trap '' HUP INT TERM; read -r _; kill -9 \"$1\"; sleep 0.1; rm -rf -- \"$2\"";
     if !cfg!(unix) {
@@ -147,11 +157,11 @@ fn files(dir: &Path) -> (u64, u64) {
     let size = |p: PathBuf| fs::metadata(p).map_or(0, |m| m.len());
     (all.map(|e| size(e.path())).sum(), size(dir.join("log")))
 }
+#[cfg(windows)]
+use windows::memory;
 /// Bytes of memory of a process; 0 where nobody can tell.
+#[cfg(not(windows))]
 fn memory(child: u32) -> u64 {
-    if !cfg!(unix) {
-        return 0;
-    }
     let mut ps = Command::new("ps");
     let out = ps
         .args(["-o", "rss=", "-p", &child.to_string()])
@@ -166,6 +176,103 @@ fn memory(child: u32) -> u64 {
     kib * 1024
 }
 
+/// Bytes in a line of `tasklist /FO CSV /NH`: "ngspice_con.exe","4711","Console","1","12.345 K". What stands between
+/// the thousands depends on the language of Windows.
+#[cfg(any(windows, test))]
+fn listed(line: &str) -> u64 {
+    let last = line.trim().trim_end_matches('"').rsplit('"').next();
+    let digits: String = last
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u64>().unwrap_or(0).saturating_mul(1024)
+}
+/// What `ps`, `kill` and the guard shell are elsewhere, from programs that every Windows has.
+#[cfg(windows)]
+mod windows {
+    use super::{Child, Command, Path, PathBuf, Stdio};
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    /// No black window for a console program.
+    pub const NO_WINDOW: u32 = 0x0800_0000;
+    fn tool(name: &str) -> Command {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let mut c = Command::new(PathBuf::from(root).join("System32").join(name));
+        c.creation_flags(NO_WINDOW)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    }
+    pub fn memory(child: u32) -> u64 {
+        let filter = format!("PID eq {child}");
+        let out = tool("tasklist.exe")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .output();
+        let text = out.map_or(String::new(), |o| {
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        });
+        // Without such a process it is a sentence.
+        let line = text.lines().find(|l| l.contains(&format!("\"{child}\"")));
+        line.map_or(0, super::listed)
+    }
+    /// Also what it started: the ngspice of a package manager may be a small program that starts the real one.
+    pub fn end(child: u32) {
+        let _ = tool("taskkill.exe")
+            .args(["/T", "/F", "/PID", &child.to_string()])
+            .stdout(Stdio::null())
+            .status();
+    }
+    /// One for the whole program: starting PowerShell takes longer than a simulation. It holds each process it is told
+    /// of, so a number that Windows gives to another program later does no harm. When its input ends, this program is
+    /// gone: it ends the processes and removes their folders.
+    const GUARD: &str = "$all = @{}; \
+        while ($null -ne ($l = [Console]::In.ReadLine())) { \
+          $n, $d = $l -split '\\|', 2; \
+          if ($d) { $p = Get-Process -Id $n -ErrorAction SilentlyContinue; if ($p) { $null = $p.Handle }; $all[$n] = @($p, $d) } \
+          else { $all.Remove($n) } \
+        }; \
+        foreach ($x in $all.Values) { \
+          if ($x[0] -and -not $x[0].HasExited) { taskkill.exe /T /F /PID $x[0].Id 2>$null | Out-Null; Start-Sleep -Milliseconds 200 }; \
+          Remove-Item -Recurse -Force -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) $x[1]) -ErrorAction SilentlyContinue \
+        }";
+    pub fn start() -> Option<Child> {
+        tool("WindowsPowerShell\\v1.0\\powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                GUARD,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .ok()
+    }
+    /// Names of folders are plain ASCII, the path to them need not be.
+    pub fn tell(guard: &mut Child, child: u32, new: Option<&Path>) {
+        let name = new.and_then(Path::file_name).unwrap_or_default();
+        let line = format!("{child}|{}\n", name.to_string_lossy());
+        if let Some(input) = &mut guard.stdin {
+            let _ = input
+                .write_all(line.as_bytes())
+                .and_then(|()| input.flush());
+        }
+    }
+    /// Tells the guard of a new process and its folder, or that one has ended.
+    pub fn watch(child: u32, new: Option<&Path>) {
+        static ONE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+        let one = ONE.get_or_init(|| Mutex::new(start()));
+        let mut one = one.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(g) = one.as_mut() {
+            tell(g, child, new);
+        }
+    }
+}
+
 /// Runs the command in its folder until it ends, is cancelled or takes too much. Its files may be read after that.
 pub(crate) fn run(
     command: &mut Command,
@@ -173,9 +280,13 @@ pub(crate) fn run(
     cancel: &Cancel,
     usage: &mut Usage,
 ) -> Result<ExitStatus, String> {
-    let child = command
-        .spawn()
-        .map_err(|e| format!("Cannot start ngspice: {e}"))?;
+    let child = command.spawn().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => format!(
+            "Cannot start ngspice: it was not found. {}",
+            crate::install()
+        ),
+        _ => format!("Cannot start ngspice: {e}"),
+    })?;
     let guard = guard(child.id(), dir);
     let mut p = Process { child, guard };
     let mut held = 0;
@@ -248,6 +359,56 @@ mod tests {
         assert!(g.wait().unwrap().success());
         assert!(!child.wait().unwrap().success());
         assert!(!f.path.exists());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn the_guard_of_windows_ends_the_process_and_removes_the_folder() {
+        let f = Folder::new().unwrap();
+        fs::write(f.path.join("out.raw"), "x").unwrap();
+        let sleep = || {
+            let mut c = Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
+            c.spawn().unwrap()
+        };
+        let (mut lost, mut done) = (sleep(), sleep());
+        assert!(memory(lost.id()) > 100_000, "{}", memory(lost.id()));
+        let mut g = windows::start().unwrap();
+        let other = std::env::temp_dir().join("cc-not-there");
+        windows::tell(&mut g, lost.id(), Some(&f.path));
+        windows::tell(&mut g, done.id(), Some(&other));
+        windows::tell(&mut g, done.id(), None);
+        // What the end of this program does to it.
+        drop(g.stdin.take());
+        assert!(g.wait().unwrap().success());
+        assert!(!lost.wait().unwrap().success());
+        assert!(!f.path.join("out.raw").exists());
+        assert!(done.try_wait().unwrap().is_none(), "it had ended already");
+        windows::end(done.id());
+        assert!(!done.wait().unwrap().success());
+    }
+    #[test]
+    fn the_memory_in_a_list_of_windows() {
+        for (line, kib) in [
+            (
+                "\"ngspice.exe\",\"4711\",\"Console\",\"1\",\"12,345 K\"\r",
+                12_345,
+            ),
+            (
+                "\"ngspice.exe\",\"4711\",\"Console\",\"1\",\"1.012.345 K\"",
+                1_012_345,
+            ),
+            (
+                "\"a.exe\",\"4711\",\"Services\",\"0\",\"12\u{a0}345 Ko\"",
+                12_345,
+            ),
+            (
+                "INFO: No tasks are running which match the specified criteria.",
+                0,
+            ),
+            ("", 0),
+        ] {
+            assert_eq!(listed(line), kib * 1024, "{line}");
+        }
     }
     #[test]
     fn the_limits_are_for_all_runs_together() {

@@ -1,6 +1,8 @@
 //! Noise, transfer function, spectrum, sweeps, Monte Carlo and what a failure says.
 use super::*;
-use crate::study::{MonteCarlo, Report, Spread, Step, Study, monte_carlo, sweep};
+use crate::study::{
+    self, Goal, MonteCarlo, Report, Spread, Step, Study, monte_carlo, present, seek, sweep,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn divider(v: &str, tolerance: &str) -> Project {
@@ -377,4 +379,382 @@ fn a_failure_names_the_parts_and_what_to_try() {
     .unwrap();
     assert!(h.contains("at Q1, inside Q1."), "{h}");
     assert_eq!(hint("Note: Transient op finished successfully"), None);
+}
+
+fn numbers(v: &[f64]) -> Vec<Step> {
+    v.iter().map(|v| Step::Number(*v)).collect()
+}
+fn amplifier() -> Project {
+    circuit(&[
+        ("V", "V1", "10", &[("1", "vcc"), ("2", "0")]),
+        ("R", "R1", "1M", &[("1", "vcc"), ("2", "b")]),
+        ("R", "R2", "1k", &[("1", "vcc"), ("2", "c")]),
+        ("2N3904", "Q1", "", &[("1", "b"), ("2", "0"), ("3", "c")]),
+    ])
+}
+#[test]
+fn a_sweep_over_two_values_is_a_table() {
+    let p = divider("DC 5 AC 1", "");
+    let m = [measurement(Measure::Value, "v(a/b+)")];
+    let over = |b: &str, second: &[f64]| {
+        let all = [
+            ("R1".to_string(), numbers(&[1e3, 2e3, 3e3])),
+            (b.into(), numbers(second)),
+        ];
+        study(&p, &Analysis::Op, &m, |s| study::sweep_all(s, &all))
+    };
+    let r = over("V1", &[4.0, 8.0]).unwrap();
+    let g = r.grid.unwrap();
+    assert_eq!(
+        (g.columns.name.as_str(), g.rows.at),
+        ("R1", vec![Some(4.0), Some(8.0)])
+    );
+    for (k, run) in r.runs.iter().enumerate() {
+        let (a, v) = ([1e3, 2e3, 3e3][k % 3], [4.0, 8.0][k / 3]);
+        near(run.measures[0].unwrap(), v * 1e3 / (a + 1e3), 1e-6);
+    }
+    assert_eq!(r.runs[4].label, "R1 = 2kΩ, V1 = 8V");
+    assert!(over("r1", &[1.0]).unwrap_err().contains("different"));
+    assert!(over("V1", &[1.0; 700]).unwrap_err().contains("2100"));
+}
+#[test]
+fn parameters_of_models_and_other_models() {
+    let mut p = amplifier();
+    let m = [
+        measurement(Measure::Value, "i(Q1.3)"),
+        measurement(Measure::Value, "i(Q1.1)"),
+    ];
+    let go = |p: &Project, what: &str, steps: &[Step]| {
+        study(p, &Analysis::Op, &m, |s| sweep(s, what, steps))
+    };
+    // Without the Early effect and high injection the ratio of the currents is BF.
+    let card = ".model QX NPN(IS=1e-14 BF=100)";
+    for part in p.parts.values_mut().filter(|q| q.name == "2N3904") {
+        part.spice.as_mut().unwrap().card = Some(card.into());
+    }
+    assert_eq!(present(&p, "Q1.BF"), Some(100.0));
+    assert_eq!(present(&p, "R2"), Some(1e3));
+    let r = go(&p, "Q1.BF", &numbers(&[50.0, 200.0])).unwrap();
+    for (run, bf) in r.runs.iter().zip([50.0, 200.0]) {
+        near(
+            run.measures[0].unwrap() / run.measures[1].unwrap(),
+            bf,
+            0.01 * bf,
+        );
+    }
+    assert_eq!(r.runs[1].label, "Q1.BF = 200");
+    // Two parameters of the same model.
+    let two = [
+        ("Q1.BF".to_string(), numbers(&[50.0, 200.0])),
+        ("Q1.IS".to_string(), numbers(&[1e-15, 1e-12])),
+    ];
+    let r = study(
+        &p,
+        &Analysis::Op,
+        &[measurement(Measure::Value, "v(b)"), m[0].clone()],
+        |s| study::sweep_all(s, &two),
+    )
+    .unwrap();
+    let v = |k: usize, m: usize| r.runs[k].measures[m].unwrap();
+    near(v(0, 0) - v(2, 0), 0.02585 * 1000_f64.ln(), 1e-3);
+    assert!(v(3, 1) / v(2, 1) > 3.9);
+    // A name that ngspice does not know changes nothing: said, not drawn as a flat line.
+    let e = go(&p, "Q1.BG", &numbers(&[1.0, 2.0])).unwrap_err();
+    assert!(e.contains("no parameter BG"), "{e}");
+    assert!(
+        go(&p, "Q1.", &numbers(&[1.0]))
+            .unwrap_err()
+            .contains("not the name")
+    );
+    assert!(
+        go(&p, "R1.BF", &numbers(&[1.0]))
+            .unwrap_err()
+            .contains("no model")
+    );
+    let cards = [
+        Step::Text(".model A NPN(BF=30)".into()),
+        Step::Text("2n3904".into()),
+        Step::Model("B".into(), ".model A NPN(BF=60)".into()),
+    ];
+    let r = go(&p, "Q1", &cards).unwrap();
+    let ratio = |k: usize| r.runs[k].measures[0].unwrap() / r.runs[k].measures[1].unwrap();
+    for (k, bf) in [30.0, 100.0, 60.0].into_iter().enumerate() {
+        near(ratio(k), bf, 0.01 * bf);
+    }
+    assert_eq!(r.runs[0].label, "Q1 = A");
+    assert!(
+        go(&p, "Q1", &[Step::Text("R".into())])
+            .unwrap_err()
+            .contains("R has no model")
+    );
+    let evil = [Step::Text(".include /etc/passwd".into())];
+    assert!(go(&p, "Q1", &evil).unwrap_err().contains("not allowed"));
+}
+#[test]
+fn the_value_that_gives_a_number_or_why_there_is_none() {
+    let p = divider("DC 5 AC 1", "");
+    let find =
+        |p: &Project, signal: &str, vary: &str, (from, to): (f64, f64), log: bool, goal: f64| {
+            let m = [measurement(Measure::Value, signal)];
+            let g = Goal {
+                vary,
+                from,
+                to,
+                log,
+                goal,
+            };
+            study(p, &Analysis::Op, &m, |s| seek(s, &g))
+        };
+    // 5 V * R2 / (1k + R2) = 3.3 V
+    let (r, a) = find(&p, "v(a/b+)", "R2", (10.0, 1e6), true, 3.3).unwrap();
+    near(a.at.unwrap(), 3300.0 / 1.7, 1.0);
+    assert!(
+        a.problem.is_none() && a.others.is_empty() && a.unit == "V",
+        "{a:?}"
+    );
+    assert!(r.runs.len() < 60 && r.runs.windows(2).all(|w| w[0].at < w[1].at));
+    let (_, a) = find(&p, "v(a/b+)", "R2", (10.0, 1e3), false, 3.3).unwrap();
+    let why = a.problem.unwrap();
+    assert!(
+        why.contains("never is 3.3V") && why.contains("2.5V"),
+        "{why}"
+    );
+    near(a.at.unwrap(), 1e3, 1e-6);
+    // The power in R2 has its peak of 6.25 mW at 1k: two answers below it, none above.
+    let power = "v(a/b+)*i(R2.1)";
+    let (_, a) = find(&p, power, "R2", (10.0, 1e5), true, 5e-3).unwrap();
+    assert_eq!((a.others.len(), a.problem), (1, None));
+    let (_, a) = find(&p, power, "R2", (10.0, 1e5), true, 7e-3).unwrap();
+    assert!(a.problem.is_some());
+    // A comparator jumps over the goal.
+    let q = circuit(&[
+        ("V", "V1", "0", &[("1", "a"), ("2", "0")]),
+        ("R", "R1", "1k", &[("1", "a"), ("2", "0")]),
+        ("R", "R2", "{V(a)}", &[("1", "a"), ("2", "0")]),
+    ]);
+    let step = "abs(v(a)-1.2345)/(v(a)-1.2345)";
+    let (_, a) = find(&q, step, "V1", (0.0, 5.0), false, 0.5).unwrap_or_else(|e| panic!("{e}"));
+    assert!(a.problem.as_ref().unwrap().contains("jumps"), "{a:?}");
+    near(a.at.unwrap(), 1.2345, 1e-3);
+}
+
+#[test]
+fn the_impedance_of_a_port() {
+    // 50 Ω in series with 1 µF; the AC of the source must not count.
+    let p = circuit(&[
+        ("V", "V1", "DC 5 AC 3", &[("1", "in"), ("2", "0")]),
+        ("R", "R1", "50", &[("1", "in"), ("2", "a/b+")]),
+        ("C", "C1", "1u", &[("1", "a/b+"), ("2", "temper")]),
+        ("R", "R2", "1", &[("1", "temper"), ("2", "0")]),
+    ]);
+    let ac = Analysis::Ac {
+        points_per_decade: 5,
+        from_hz: 10.0,
+        to_hz: 1e6,
+    };
+    let go = |net: &str, to: Option<&str>| {
+        impedance(&p, net, to, &ac, &Settings::default(), &Cancel::default())
+    };
+    let d = go("A/B+", None).unwrap();
+    for (f, z) in d.x.iter().zip(&d.vectors["z(a/b+)"]) {
+        // 50 || (1 + 1/jwC)
+        let x = -1.0 / (2.0 * std::f64::consts::PI * f * 1e-6);
+        near(*z, 50.0 * 1.0_f64.hypot(x) / 51.0_f64.hypot(x), 1e-6 * z);
+    }
+    assert!(d.phase["z(a/b+)"][5] < 0.0);
+    // Across the capacitor both resistors are in series.
+    let d = go("a/b+", Some("temper")).unwrap();
+    near(
+        d.vectors["z(a/b+)"][0],
+        51.0 / 1.0_f64.hypot(51.0 * 2.0 * std::f64::consts::PI * 10.0 * 1e-6),
+        1e-4,
+    );
+    assert!(go("nowhere", None).unwrap_err().contains("not a net"));
+    assert!(go("in", Some("IN")).unwrap_err().contains("differ"));
+}
+#[test]
+fn power_and_ratings() {
+    let mut p = divider("SIN(0 10 1k)", "");
+    for s in p.sheets.values_mut().flat_map(|s| s.symbols.values_mut()) {
+        let power = match s.designator.as_str() {
+            "R1" => "10m",
+            "R2" => "1/4W",
+            _ => "lots",
+        };
+        s.fields.insert("power".into(), power.into());
+    }
+    let a = Analysis::Transient {
+        step: 1e-6,
+        stop: 5e-3,
+        start: 0.0,
+    };
+    let (all, notes) = power::parts(&p, &solve(&p, &a)).unwrap();
+    let of = |n: &str| all.iter().find(|q| q.part == n).unwrap();
+    // 5 V peak over 1k: 12.5 mW, 25 mW at the peak.
+    near(of("R1").average, 12.5e-3, 2e-5);
+    near(of("R1").peak, 25e-3, 2e-5);
+    near(of("V1").average, -25e-3, 4e-5);
+    assert!(of("R1").over() && !of("R2").over() && of("R2").rating == Some(0.25));
+    assert!(notes.len() == 1 && notes[0].starts_with("V1"), "{notes:?}");
+    near(power::efficiency(&all, &["r2".into()]).unwrap(), 0.5, 1e-6);
+    assert!(
+        power::parts(
+            &p,
+            &solve(
+                &p,
+                &Analysis::Ac {
+                    points_per_decade: 1,
+                    from_hz: 1.0,
+                    to_hz: 10.0
+                }
+            )
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_parameter_and_other_models_of_one_part_in_any_order() {
+    let p = amplifier();
+    let m = [
+        measurement(Measure::Value, "i(Q1.3)"),
+        measurement(Measure::Value, "i(Q1.1)"),
+    ];
+    let card = |n: &str| Step::Text(format!(".model {n} NPN(IS=1e-14 BF=100)"));
+    let go = |a: (&str, Vec<Step>), b: (&str, Vec<Step>)| {
+        let all = [(a.0.to_string(), a.1), (b.0.to_string(), b.1)];
+        study(&p, &Analysis::Op, &m, |s| study::sweep_all(s, &all))
+    };
+    let bf = || ("Q1.BF", numbers(&[50.0, 200.0]));
+    let models = || ("Q1", vec![card("A"), card("B")]);
+    let ratio = |r: &study::Run| r.measures[0].unwrap() / r.measures[1].unwrap();
+    for (r, want) in [
+        (go(bf(), models()).unwrap(), [50.0, 200.0, 50.0, 200.0]),
+        (go(models(), bf()).unwrap(), [50.0, 50.0, 200.0, 200.0]),
+    ] {
+        for (run, want) in r.runs.iter().zip(want) {
+            near(ratio(run), want, 0.01 * want);
+        }
+    }
+    // An unknown one is said in both places.
+    for (a, b) in [
+        ("Q1.NOSUCH", "Q1.IS"),
+        ("Q1.IS", "Q1.NOSUCH"),
+        ("Q1.NOSUCH", "R2"),
+    ] {
+        let e = go((a, numbers(&[1e-15, 2e-15])), (b, numbers(&[1e-14, 2e-14]))).unwrap_err();
+        assert!(e.contains("no parameter NOSUCH"), "{a} {b}: {e}");
+    }
+    let name = p
+        .parts
+        .values()
+        .find(|q| q.name == "2N3904")
+        .unwrap()
+        .spice
+        .as_ref()
+        .unwrap();
+    let name = models::list(name.card.as_ref().unwrap()).unwrap()[0]
+        .name
+        .clone();
+    let e = go(bf(), (&format!("Q1.{name}.bf"), numbers(&[1.0]))).unwrap_err();
+    assert!(e.contains("same parameter"), "{e}");
+}
+#[test]
+fn close_values_have_labels_of_their_own() {
+    let p = divider("DC 5 AC 1", "");
+    let r = sample_sweep(&p, "R1", &numbers(&[1000.0, 1000.01, 2000.0])).unwrap();
+    let labels: Vec<_> = r.runs.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["R1 = 1000", "R1 = 1000.01", "R1 = 2kΩ"]);
+    let q = amplifier();
+    let m = [measurement(Measure::Value, "v(c)")];
+    let cards = [30, 60].map(|b| Step::Text(format!(".model A NPN(BF={b})")));
+    let r = study(&q, &Analysis::Op, &m, |s| sweep(s, "Q1", &cards)).unwrap();
+    assert_eq!(
+        (r.runs[0].label.as_str(), r.runs[1].label.as_str()),
+        ("Q1 = A", "Q1 = A (2)")
+    );
+}
+#[test]
+fn a_loose_device_in_a_model_is_not_silent() {
+    let mut p = amplifier();
+    let card = ".model A NPN(BF=30)\nR9 c 0 1";
+    let m = [measurement(Measure::Value, "v(c)")];
+    let e = study(&p, &Analysis::Op, &m, |s| {
+        sweep(s, "Q1", &[Step::Text(card.into())])
+    })
+    .unwrap_err();
+    assert!(e.contains("R9 c 0 1") && e.contains("join"), "{e}");
+    for part in p.parts.values_mut().filter(|q| q.name == "2N3904") {
+        part.spice.as_mut().unwrap().card = Some(card.into());
+    }
+    let r = solve(&p, &Analysis::Op);
+    assert!(
+        r.log
+            .iter()
+            .any(|l| l.contains("Q1") && l.contains("R9 c 0 1")),
+        "{:?}",
+        r.log
+    );
+    // Devices inside a subcircuit are its own.
+    let inside = [".subckt s a", "R1 a 0 1", ".ends", ".param x=1"].map(String::from);
+    assert_eq!(models::loose(&inside), None);
+}
+#[test]
+fn a_search_accepts_what_only_touches_the_goal() {
+    let p = divider("DC 5 AC 1", "");
+    let find = |signal: &str, vary: &str, (from, to): (f64, f64), goal: f64| {
+        let m = [measurement(Measure::Value, signal)];
+        let g = Goal {
+            vary,
+            from,
+            to,
+            log: false,
+            goal,
+        };
+        study(&p, &Analysis::Op, &m, |s| seek(s, &g)).unwrap().1
+    };
+    // Rounded just below the goal at the bound.
+    let a = find("v(in)*2.4*(1-1e-15)", "V1", (0.0, 5.0), 12.0);
+    assert!(a.problem.is_none() && a.at == Some(5.0), "{a:?}");
+    // A minimum and a sharp corner that touch it between the first points.
+    let a = find("(v(in)-1.2345)*(v(in)-1.2345)+2", "V1", (0.0, 5.0), 2.0);
+    near(a.at.unwrap(), 1.2345, 0.02);
+    assert!(a.problem.is_none() && a.others.is_empty(), "{a:?}");
+    let a = find("abs(v(in)-1.2345)", "V1", (0.0, 5.0), 0.0);
+    near(a.at.unwrap(), 1.2345, 1e-4);
+    assert!(a.problem.is_none(), "{a:?}");
+    // One that stays above it does not.
+    let a = find("(v(in)-1.2345)*(v(in)-1.2345)+2", "V1", (0.0, 5.0), 1.9);
+    assert!(a.problem.unwrap().contains("never"));
+    // The same everywhere: one answer and why.
+    let a = find("v(in)", "R1", (1e3, 2e3), 5.0);
+    assert!(
+        a.problem.is_none() && a.others.is_empty() && a.note.is_some(),
+        "{a:?}"
+    );
+}
+#[test]
+fn an_impedance_with_ac_in_the_name_of_a_net() {
+    let p = circuit(&[
+        ("V", "V1", "5", &[("1", "x.ac y"), ("2", "0")]),
+        ("R", "R1", "50", &[("1", "x.ac y"), ("2", "o.ac z")]),
+        ("R", "R2", "50", &[("1", "o.ac z"), ("2", "0")]),
+    ]);
+    let d = impedance(
+        &p,
+        "o.ac z",
+        None,
+        &ac_band(),
+        &Settings::default(),
+        &Cancel::default(),
+    )
+    .unwrap();
+    near(d.vectors["z(o.ac z)"][0], 25.0, 1e-6);
+}
+fn ac_band() -> Analysis {
+    Analysis::Ac {
+        points_per_decade: 1,
+        from_hz: 1.0,
+        to_hz: 10.0,
+    }
 }

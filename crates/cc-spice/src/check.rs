@@ -1,6 +1,8 @@
 //! What may be in a deck. An allow-list: ngspice has devices that load a library or read a file (XSPICE, OSDI) and
 //! dot cards that run commands, so what is not known to be harmless is refused.
 
+use crate::laplace;
+
 const MODELS: [&str; 24] = [
     "r", "c", "l", "d", "npn", "pnp", "lpnp", "njf", "pjf", "nmf", "pmf", "nhfet", "phfet", "nmos",
     "pmos", "vdmos", "vdmosn", "vdmosp", "sw", "csw", "vswitch", "iswitch", "ltra", "txl",
@@ -89,19 +91,30 @@ pub(crate) fn clean(text: &str, analyses: bool) -> Result<Vec<String>, String> {
     if let Some(l) = command {
         return Err(format!("Deck has a line that is not allowed: {l}"));
     }
-    let lines = logical(text).into_iter();
-    lines
-        .map(|l| {
-            card(&l, analyses).ok_or_else(|| {
-                let why = if temper(&l.to_ascii_lowercase()) {
-                    " (a node or model called \"temper\" crashes the simulator; rename it)"
-                } else {
-                    ""
-                };
-                format!("Deck has a line that is not allowed{why}: {l}")
-            })
+    let check = |l: &str| {
+        card(l, analyses).ok_or_else(|| {
+            let why = if temper(&l.to_ascii_lowercase()) {
+                " (a node or model called \"temper\" crashes the simulator; rename it)"
+            } else {
+                ""
+            };
+            format!("Deck has a line that is not allowed{why}: {l}")
         })
-        .collect()
+    };
+    let mut out = Vec::new();
+    for l in logical(text) {
+        let l = check(&l)?;
+        match laplace::expand(&l)? {
+            // What is made of it passes the same check.
+            Some(cards) => {
+                for c in cards {
+                    out.push(check(&c)?);
+                }
+            }
+            None => out.push(l),
+        }
+    }
+    Ok(out)
 }
 
 /// A line from [`logical`] as ngspice gets it: the result is what is checked. `None` when it is not allowed.

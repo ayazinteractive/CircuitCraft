@@ -5,15 +5,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Once;
 mod check;
 pub mod expr;
 mod job;
+mod laplace;
 pub mod measure;
 pub mod models;
 mod names;
+pub mod power;
 mod raw;
 mod source;
 pub mod study;
@@ -93,13 +95,99 @@ const WARNING: &str = "* cc:warning ";
 /// "<window> <start> <last sample> <step>": the spectrum of the transient is the result.
 const SPECTRUM: &str = "* cc:spectrum ";
 
+/// How to get ngspice on this system.
+pub fn install() -> &'static str {
+    if cfg!(windows) {
+        "Download the 64-bit zip or 7z of ngspice from https://ngspice.sourceforge.io/download.html and unpack its folder \
+         Spice64 to C:\\Spice64, or set NGSPICE_PATH to ngspice_con.exe in its folder bin."
+    } else if cfg!(target_os = "macos") {
+        "Install it with \"brew install ngspice\", or set NGSPICE_PATH to its program file."
+    } else {
+        "Install the package ngspice, for example with \"sudo apt install ngspice\", or set NGSPICE_PATH to its program file."
+    }
+}
+/// The program files that may be ngspice, the best first. On Windows ngspice.exe opens a window, ngspice_con.exe does not.
+fn candidates(windows: bool, path: &[PathBuf], usual: &[PathBuf]) -> Vec<PathBuf> {
+    let names: &[&str] = if windows {
+        &["ngspice_con.exe", "ngspice.exe"]
+    } else {
+        &["ngspice"]
+    };
+    // Chocolatey and Scoop put small programs into the PATH that start the real one, which then outlives them.
+    let small = |p: &&PathBuf| {
+        let p = p.to_string_lossy().to_lowercase().replace('\\', "/");
+        let p = p.trim_end_matches('/');
+        windows && (p.ends_with("chocolatey/bin") || p.ends_with("scoop/shims"))
+    };
+    let real = path.iter().filter(|p| !small(p));
+    let folders: Vec<_> = real.chain(usual).chain(path.iter().filter(small)).collect();
+    let of = |n: &&str| folders.iter().map(|f| f.join(n)).collect::<Vec<_>>();
+    names.iter().flat_map(of).collect()
+}
+/// Where it is usually installed. A program started from the desktop of macOS has not the PATH of a terminal.
+fn usual_folders() -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        let all = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/local/bin",
+            "/usr/bin",
+        ];
+        return all.map(PathBuf::from).into();
+    }
+    let bin = |p: PathBuf| p.join("Spice64").join("bin");
+    let of = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let mut out = Vec::new();
+    for root in [
+        "SystemDrive",
+        "ProgramFiles",
+        "ProgramW6432",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+    ] {
+        let Some(mut root) = of(root) else { continue };
+        if root.as_os_str().len() == 2 {
+            // "C:" alone is the current folder of the drive.
+            root.push("\\");
+        }
+        out.extend([
+            bin(root.clone()),
+            bin(root.join("ngspice")),
+            root.join("ngspice").join("bin"),
+        ]);
+    }
+    out.extend(of("ChocolateyInstall").map(|p| bin(p.join("lib").join("ngspice").join("tools"))));
+    let scoop =
+        of("USERPROFILE").map(|p| p.join("scoop").join("apps").join("ngspice").join("current"));
+    out.extend(scoop.into_iter().flat_map(|p| [p.join("bin"), bin(p)]));
+    out
+}
 fn program() -> OsString {
-    std::env::var_os("NGSPICE_PATH").unwrap_or_else(|| "ngspice".into())
+    if let Some(own) = std::env::var_os("NGSPICE_PATH").filter(|p| !p.is_empty()) {
+        // Without the window, if that is there too.
+        let quiet = Path::new(&own).with_file_name("ngspice_con.exe");
+        let window = Path::new(&own).file_name();
+        let window = window.is_some_and(|n| n.eq_ignore_ascii_case("ngspice.exe"));
+        return if cfg!(windows) && window && quiet.is_file() {
+            quiet.into()
+        } else {
+            own
+        };
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path: Vec<_> = std::env::split_paths(&path)
+        .filter(|p| p.is_absolute())
+        .collect();
+    let all = candidates(cfg!(windows), &path, &usual_folders());
+    let found = all.into_iter().find(|p| p.is_file());
+    found.map_or_else(|| "ngspice".into(), Into::into)
 }
 
 /// ngspice without the settings of the user: no .spiceinit and none of the variables that change its folders.
 fn ngspice() -> Command {
     let mut c = Command::new(program());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
     c.env_clear().env("LC_ALL", "C").arg("-n");
     for k in ["PATH", "SYSTEMROOT"] {
         c.envs(std::env::var_os(k).map(|v| (k, v)));
@@ -341,6 +429,7 @@ pub fn deck_with(p: &Project, a: &Analysis, set: &Settings) -> Result<String, Ve
     let lead = |id: &SymbolId| leads.get(id).copied().unwrap_or(*id);
     let mut node_of: BTreeMap<(SymbolId, String), String> = BTreeMap::new();
     let mut lines = Vec::new();
+    let mut notes = Vec::new();
     let mut nodes: HashMap<String, String> = HashMap::new();
     let noisy = match a {
         Analysis::Noise { source, .. } => deck_names(source),
@@ -472,7 +561,15 @@ pub fn deck_with(p: &Project, a: &Analysis, set: &Settings) -> Result<String, Ve
             }
             // Checked alone: in a card an analysis is not allowed.
             let card = match check::clean(model.card.as_deref().unwrap_or_default(), false) {
-                Ok(lines) => Some(lines.join("\n")).filter(|c| !c.is_empty()),
+                Ok(lines) => {
+                    if let Some(l) = models::loose(&lines) {
+                        let d = d.replace(char::is_control, " ");
+                        notes.push(format!(
+                            "{WARNING}{d}: the line \"{l}\" of its model is a part of its own and joins the circuit"
+                        ));
+                    }
+                    Some(lines.join("\n")).filter(|c| !c.is_empty())
+                }
                 Err(e) => {
                     fail("spice.forbidden", format!("{d}: {e}"));
                     continue;
@@ -659,6 +756,7 @@ pub fn deck_with(p: &Project, a: &Analysis, set: &Settings) -> Result<String, Ve
     }
     let mut out = vec!["* CircuitCraft".to_string()];
     out.extend(lines);
+    out.extend(notes);
     out.extend(separated.notes.iter().map(|n| format!("{WARNING}{n}")));
     out.extend(separated.names.iter().map(|(c, n)| names::rename(c, n)));
     out.extend(settings);
@@ -688,6 +786,102 @@ pub fn run(deck: &str, cancel: &Cancel) -> Result<RunData, String> {
     OLD.call_once(|| job::sweep(&std::env::temp_dir()));
     let dir = job::Folder::new().map_err(|e| format!("Cannot create temporary folder: {e}"))?;
     run_in(&dir.path, deck, &cards, plot, cancel)
+}
+
+/// The impedance between two nets over frequency: magnitude and phase of "z(net)". `None`: against ground.
+pub fn impedance(
+    p: &Project,
+    net: &str,
+    against: Option<&str>,
+    ac: &Analysis,
+    set: &Settings,
+    cancel: &Cancel,
+) -> Result<RunData, String> {
+    if !matches!(ac, Analysis::Ac { .. }) {
+        return Err("An impedance needs an AC analysis".into());
+    }
+    let plain = deck_with(p, ac, set).map_err(|f| {
+        let all: Vec<_> = f.into_iter().map(|f| f.message).collect();
+        all.join("; ")
+    })?;
+    let (nets, _) = cc_net::extract(&p.expanded());
+    // The result it is shown under, and the node in the deck.
+    let find = |name: &str| {
+        let n = name.trim().to_lowercase();
+        let n = n
+            .strip_prefix("v(")
+            .and_then(|n| n.strip_suffix(')'))
+            .unwrap_or(&n)
+            .trim();
+        let net = nets.iter().find(|q| q.name.0.to_lowercase() == n);
+        let net = net.filter(|q| !q.is_ground);
+        let net = net.ok_or_else(|| {
+            format!(
+                "\"{}\" is not a net of the schematic, or it is ground",
+                name.trim()
+            )
+        })?;
+        let shown = format!("v({})", net.name.0.replace(char::is_control, " "));
+        let node = plain
+            .lines()
+            .filter_map(|l| l.strip_prefix(VECTOR))
+            .find_map(|l| {
+                let (node, rest) = l.split_once(' ')?;
+                (rest.strip_prefix("+ ")? == shown)
+                    .then(|| node.get(2..node.len() - 1).map(String::from))?
+            });
+        Ok::<_, String>((
+            shown.to_lowercase(),
+            node.unwrap_or_else(|| net.name.0.clone()),
+        ))
+    };
+    let high = find(net)?;
+    let low = against.map(find).transpose()?;
+    if low.as_ref() == Some(&high) {
+        return Err("The two nets of an impedance must differ".into());
+    }
+    // The circuit is linear here, so the change that 1 A makes is the impedance, whatever its own sources do.
+    let from = low.as_ref().map_or("0", |l| l.1.as_str());
+    let line = format!("\nI{}port {from} {} DC 0 AC 1\n.ac ", laplace::MARK, high.1);
+    // At the start of a line: a net or a part may have it in its name.
+    let with = plain.replacen("\n.ac ", &line, 1);
+    let (idle, driven) = (run(&plain, cancel)?, run(&with, cancel)?);
+    let voltage = |d: &RunData, i: usize| {
+        let one = |name: &str| {
+            let m = d
+                .vectors
+                .get(name)
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or(f64::NAN);
+            let p = d
+                .phase
+                .get(name)
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or_default();
+            (m * p.to_radians().cos(), m * p.to_radians().sin())
+        };
+        let (a, b) = (one(&high.0), low.as_ref().map_or((0.0, 0.0), |l| one(&l.0)));
+        (a.0 - b.0, a.1 - b.1)
+    };
+    let z = (0..driven.x.len()).map(|i| {
+        let (a, b) = (voltage(&driven, i), voltage(&idle, i));
+        let (re, im) = (a.0 - b.0, a.1 - b.1);
+        (re.hypot(im), im.atan2(re).to_degrees())
+    });
+    let (size, phase): (Vec<f64>, Vec<f64>) = z.unzip();
+    let name = high.0.replacen('v', "z", 1);
+    let first = size.first().copied().unwrap_or(f64::NAN);
+    Ok(RunData {
+        axis: driven.axis,
+        x: driven.x,
+        figures: BTreeMap::from([(name.clone(), figure(first, "Ω"))]),
+        vectors: BTreeMap::from([(name.clone(), size)]),
+        phase: BTreeMap::from([(name, phase)]),
+        log: driven.log,
+        ..RunData::default()
+    })
 }
 
 /// The name ngspice gives the result of an analysis card.
@@ -936,6 +1130,25 @@ mod tests {
     use std::time::Duration;
     fn near(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() < tol, "{a} != {b}");
+    }
+    #[test]
+    fn the_console_program_comes_first_and_shims_last() {
+        let of = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let path = of(&["/ProgramData/chocolatey/bin", "/tools"]);
+        let all = candidates(true, &path, &of(&["/Spice64/bin"]));
+        let want = ["/tools", "/Spice64/bin", "/ProgramData/chocolatey/bin"];
+        let want = ["ngspice_con.exe", "ngspice.exe"]
+            .iter()
+            .flat_map(|n| want.map(|f| Path::new(f).join(n)));
+        assert_eq!(all, want.collect::<Vec<_>>());
+        let all = candidates(false, &of(&["/a"]), &of(&["/b"]));
+        assert_eq!(
+            all,
+            [
+                Path::new("/a").join("ngspice"),
+                Path::new("/b").join("ngspice")
+            ]
+        );
     }
     #[test]
     fn divider_op() {

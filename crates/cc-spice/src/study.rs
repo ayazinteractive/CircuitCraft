@@ -1,10 +1,15 @@
 //! The same analysis many times: a sweep of one value, or parts within their tolerances.
 use crate::{Figure, RunData, Settings, deck_with, expr, measure, wave::Source};
+mod seek;
+mod vary;
 use cc_geom::units;
 use cc_model::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+pub use seek::{Answer, Goal, seek};
+pub use vary::{compares_models, fits, present};
 
 /// More runs than this take minutes and tell nothing new.
 pub const MAX_RUNS: usize = 2000;
@@ -26,6 +31,8 @@ pub struct Study<'a> {
 pub enum Step {
     Number(f64),
     Text(String),
+    /// The name and the card of a model to compare.
+    Model(String, String),
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,9 +102,25 @@ pub struct Summary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
 }
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Grid {
+    pub columns: Side,
+    pub rows: Side,
+}
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Side {
+    /// What is varied.
+    pub name: String,
+    pub labels: Vec<String>,
+    /// The number of each, where it is one.
+    pub at: Vec<Option<f64>>,
+}
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Report {
     pub axis: String,
+    /// Of a sweep over two values: the runs are the rows of this table one after the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<Grid>,
     pub runs: Vec<Run>,
     pub measurements: Vec<Summary>,
     pub failed: usize,
@@ -113,7 +136,11 @@ struct Case {
     label: String,
     at: Option<f64>,
     values: BTreeMap<String, String>,
+    /// Models of parts by designator.
+    cards: BTreeMap<String, String>,
     temperature: Option<f64>,
+    /// The parameters of models that change: ngspice leaves out one that it does not know.
+    parameters: Vec<String>,
 }
 /// A run before it is reported: its figures with their units.
 struct Got {
@@ -152,63 +179,49 @@ fn with_dc(el: char, text: &str, v: f64) -> Result<String, &'static str> {
 }
 
 pub fn sweep(s: &Study, what: &str, steps: &[Step]) -> Result<Report, String> {
-    if steps.is_empty() || steps.len() > MAX_RUNS {
-        return Err(format!("A sweep needs 1 to {MAX_RUNS} values"));
+    sweep_all(s, &[(what.into(), steps.to_vec())])
+}
+/// Over one value, or over every pair of two.
+pub fn sweep_all(s: &Study, over: &[(String, Vec<Step>)]) -> Result<Report, String> {
+    let runs: usize = over.iter().map(|o| o.1.len()).product();
+    if over.is_empty() || over.len() > 2 || runs == 0 || runs > MAX_RUNS {
+        return Err(format!(
+            "A sweep needs 1 to {MAX_RUNS} runs, over one or two values; this is {runs}"
+        ));
     }
-    let part = symbols(s.project).find(|y| y.designator.eq_ignore_ascii_case(what.trim()));
-    let heat = part.is_none() && what.trim().eq_ignore_ascii_case("temperature");
-    let found = part.and_then(|y| Some((y, value_of(s.project, y)?)));
-    if found.is_none() && !heat {
-        return Err(match part {
-            Some(y) => format!(
-                "{} has no value that can be swept; use a resistor, capacitor, inductor, source or \"temperature\"",
-                y.designator
-            ),
-            None => format!(
-                "\"{what}\" is not a part of the schematic; use a designator or \"temperature\""
-            ),
-        });
-    }
-    let case = |step: &Step| -> Result<Case, String> {
-        let at = match step {
-            Step::Number(v) => Some(*v),
-            Step::Text(_) => None,
-        };
-        let Some((y, (el, text))) = found else {
-            let t = at.ok_or("Temperatures are numbers in °C")?;
-            return Ok(Case {
-                label: format!("{t} °C"),
-                at,
-                temperature: at,
-                ..Case::default()
+    let (what, steps) = &over[0];
+    let columns = vary::cases(s.project, what, steps)?;
+    let mut grid = None;
+    let cases = match over.get(1) {
+        None => columns,
+        Some((other, more)) => {
+            if other.trim().eq_ignore_ascii_case(what.trim()) {
+                return Err(format!("Both values are {what}; vary two different ones"));
+            }
+            let rows = vary::cases(s.project, other, more)?;
+            let side = |name: &str, all: &[Case]| Side {
+                name: name.trim().into(),
+                labels: all.iter().map(|c| c.label.clone()).collect(),
+                at: all.iter().map(|c| c.at).collect(),
+            };
+            grid = Some(Grid {
+                columns: side(what, &columns),
+                rows: side(other, &rows),
             });
-        };
-        let d = &y.designator;
-        let value = match step {
-            Step::Text(t) => t.clone(),
-            Step::Number(v) if "VI".contains(el) => with_dc(el, text, *v)
-                .map_err(|e| format!("{d} cannot be swept with numbers: {e}"))?,
-            Step::Number(v) => format!("{v:e}"),
-        };
-        let unit = match el {
-            'R' => "Ω",
-            'C' => "F",
-            'L' => "H",
-            'V' => "V",
-            _ => "A",
-        };
-        let shown = at.map_or(value.clone(), |v| units::format_value(v, unit));
-        Ok(Case {
-            label: format!("{d} = {shown}"),
-            at: at.or_else(|| units::parse_component(el, &value).map(|v| v.0)),
-            values: BTreeMap::from([(d.clone(), value)]),
-            temperature: None,
-        })
+            let mut all = Vec::new();
+            for (row, step) in rows.iter().zip(more) {
+                for (c, first) in columns.iter().zip(steps) {
+                    all.push(vary::both(s.project, (what, first, c), (other, step, row))?);
+                }
+            }
+            all
+        }
     };
-    let cases = steps.iter().map(case).collect::<Result<Vec<_>, _>>()?;
     s.progress[1].store(cases.len(), Relaxed);
     let got = run_all(s, &cases, true)?;
-    report(s, got, None)
+    let mut out = report(s, got, None)?;
+    out.grid = grid;
+    Ok(out)
 }
 
 /// The tolerance in percent: the field, a "5%" in the value, or the usual one of its kind.
@@ -561,16 +574,11 @@ fn run_one(s: &Study, case: &Case, points: usize) -> Got {
     got
 }
 fn simulate(s: &Study, case: &Case) -> Result<RunData, String> {
-    let mut p;
-    let project = if case.values.is_empty() {
+    let p;
+    let project = if case.values.is_empty() && case.cards.is_empty() {
         s.project
     } else {
-        p = s.project.clone();
-        for y in p.sheets.values_mut().flat_map(|q| q.symbols.values_mut()) {
-            if let Some(v) = case.values.get(&y.designator) {
-                y.spice_override = Some(v.clone());
-            }
-        }
+        p = vary::changed(s.project, case);
         &p
     };
     let set = Settings {
@@ -581,7 +589,18 @@ fn simulate(s: &Study, case: &Case) -> Result<RunData, String> {
         let all: Vec<_> = f.into_iter().map(|f| f.message).collect();
         all.join("; ")
     })?;
-    crate::run(&deck, s.cancel)
+    let got = crate::run(&deck, s.cancel)?;
+    for key in &case.parameters {
+        // Every run would be the same one.
+        let unknown = format!("unrecognized parameter ({key})");
+        if got.log.iter().any(|l| l.to_lowercase().contains(&unknown)) {
+            return Err(format!(
+                "ngspice has no parameter {} for this kind of model",
+                key.to_uppercase()
+            ));
+        }
+    }
+    Ok(got)
 }
 /// Fewer samples, with every peak: the smallest and the largest value of each stretch stay.
 fn keep(run: &mut Run, d: &RunData, signals: &[String], points: usize) {
@@ -590,6 +609,10 @@ fn keep(run: &mut Run, d: &RunData, signals: &[String], points: usize) {
         if let Ok((_, y, phase)) = expr::calculate(d, name) {
             all.push((name.to_lowercase(), y, phase));
         }
+    }
+    if all.is_empty() {
+        // An axis alone would look like curves that are all zero.
+        return;
     }
     let n = d.x.len();
     let mut kept: Vec<usize> = (0..n).collect();

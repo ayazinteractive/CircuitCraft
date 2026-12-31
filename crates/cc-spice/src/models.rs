@@ -46,6 +46,18 @@ pub(crate) fn keyword(line: &str) -> String {
     let word = line.split_whitespace().next().unwrap_or_default();
     word.to_ascii_lowercase()
 }
+/// The first device outside of every subcircuit: it is a piece of a circuit, not of a model.
+pub(crate) fn loose(lines: &[String]) -> Option<&String> {
+    let mut depth = 0_usize;
+    lines.iter().find(|l| {
+        match keyword(l).as_str() {
+            ".subckt" => depth += 1,
+            ".ends" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && !l.starts_with('.')
+    })
+}
 /// "a=1 b = 2" gives a and b.
 fn assigned(text: &str) -> Vec<String> {
     let parts: Vec<&str> = text.split('=').collect();

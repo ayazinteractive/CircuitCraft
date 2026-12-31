@@ -6,13 +6,19 @@ use std::collections::BTreeMap;
 pub(crate) type Names = BTreeMap<String, Vec<(String, f64)>>;
 
 pub(crate) fn parse(bytes: &[u8], shown: &Names, plot: &str) -> Result<RunData, String> {
-    const MARK: &[u8] = b"Binary:\n";
+    const MARK: &[u8] = b"\nBinary:";
     let at = bytes
         .windows(MARK.len())
         .position(|w| w == MARK)
         .ok_or("result file has no binary section")?;
+    // On Windows the line may end with "\r\n".
+    let end = if bytes[at + MARK.len()..].starts_with(b"\r") {
+        2
+    } else {
+        1
+    };
     let header = String::from_utf8_lossy(&bytes[..at]);
-    let body = &bytes[at + MARK.len()..];
+    let body = bytes.get(at + MARK.len() + end..).unwrap_or_default();
     let field = |k: &str| {
         header
             .lines()
@@ -85,6 +91,9 @@ pub(crate) fn parse(bytes: &[u8], shown: &Names, plot: &str) -> Result<RunData, 
             Some(n) => format!("i({n})"),
             None => format!("v({name})"),
         };
+        if own.contains(crate::laplace::MARK) {
+            continue;
+        }
         let name = &own;
         let same = vec![(name.clone(), 1.0)];
         for (key, sign) in shown.get(name).unwrap_or(&same).clone() {
