@@ -217,7 +217,7 @@ fn a_failed_run_is_explained_in_the_log() {
     // A part without a model and an AC run without a source are said, too.
     let ac = json!({"axis": "frequency", "x": [1.0, 10.0], "vectors": {"v(in)": [0.0, 0.0]}, "phase": {"v(in)": [0.0, 0.0]}});
     finish_now(&mut s, &ac);
-    assert!(!s.sim.failure && s.sim.log.iter().any(|e| e.text.contains("AC 1")));
+    assert!(!s.sim.failure && s.sim.log.iter().any(|e| e.text.contains("AC amplitude")));
 }
 #[test]
 fn csv_is_not_overwritten_by_one_click() {
