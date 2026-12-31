@@ -266,7 +266,12 @@ fn export(s: &mut AppState, form: &mut Form, go: Go) {
                     )),
                 ),
                 "not_ready" => (
-                    "The panel still has errors.".into(),
+                    // The rest is for callers of the command.
+                    e.message
+                        .split(" Or pass force")
+                        .next()
+                        .unwrap_or_default()
+                        .into(),
                     Some((Go { force: true, ..go }, "Export anyway")),
                 ),
                 _ => (e.message, None),

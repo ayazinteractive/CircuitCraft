@@ -1033,7 +1033,7 @@ fn tabs_keep_clear_of_parts_that_hang_over() {
     let b = p.board.as_mut().unwrap();
     let pad = |n: &str, x: f64| Pad {
         number: n.into(),
-        at: Pt::mm(x, 0.0),
+        at: Pt::mm(x, -2.0),
         rot: Angle(0),
         size: Pt::mm(1.0, 3.0),
         shape: PadShape::Rect,
@@ -1051,6 +1051,15 @@ fn tabs_keep_clear_of_parts_that_hang_over() {
         at: Pt::mm(20.0, up),
         footprint: Footprint {
             pads: vec![pad("1", -w), pad("2", w)],
+            // The body is what hangs over, not the copper.
+            drawings: vec![Drawing {
+                layer: F_SILK,
+                width: Nm(0),
+                kind: DrawingKind::Seg(Seg::Line {
+                    a: Pt::mm(-w - 0.5, -3.5),
+                    b: Pt::mm(w + 0.5, 1.5),
+                }),
+            }],
             ..Default::default()
         },
         ..f.clone()
@@ -1213,4 +1222,244 @@ fn copper_and_parts_beside_a_cut_are_named() {
     let text =
         "A track of VCC is 0.15 mm from the holes of a tab on the bottom side; it needs 0.2 mm";
     assert!(tabs.contains(&(Severity::Warning, text.into())), "{tabs:?}");
+}
+/// A bare board with this outline and one M3 hole.
+fn blank(outline: &[(f64, f64)], cut: &[(f64, f64)], hole: Option<(f64, f64)>) -> Project {
+    let mut p = sample();
+    let b = p.board.as_mut().unwrap();
+    (b.tracks, b.vias, b.zones) = Default::default();
+    let mut f = b.footprints.values().next().unwrap().clone();
+    b.footprints.clear();
+    b.drawings.clear();
+    let ring = |r: &[(f64, f64)]| Drawing {
+        layer: EDGE,
+        width: Nm(0),
+        kind: DrawingKind::Poly(Poly {
+            outer: r.iter().map(|(x, y)| Pt::mm(*x, *y)).collect(),
+            holes: vec![],
+        }),
+    };
+    b.outline = vec![ring(outline)];
+    if !cut.is_empty() {
+        b.outline.push(ring(cut));
+    }
+    if let Some((x, y)) = hole {
+        let size = Pt::mm(3.2, 3.2);
+        (f.symbol, f.at, f.rot, f.back) = (None, Pt::mm(x, y), Angle(0), false);
+        f.designator = "H1".into();
+        f.nets.clear();
+        f.footprint.drawings.clear();
+        f.footprint.pads = vec![Pad {
+            number: String::new(),
+            at: Pt::default(),
+            rot: Angle(0),
+            size,
+            shape: PadShape::Round,
+            drill: Some(Drill {
+                size,
+                plated: false,
+            }),
+            layers: vec![F_MASK, B_MASK],
+            margin: Default::default(),
+        }];
+        b.footprints.insert(FootprintId(1), f);
+    }
+    p
+}
+fn box_of(w: f64, h: f64) -> [(f64, f64); 4] {
+    [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+}
+fn scored() -> Panel {
+    Panel {
+        separation: Separation::VScore,
+        gap: Nm(0),
+        ..Default::default()
+    }
+}
+fn said(plan: &cc_fab::Plan, severity: Severity, text: &str) -> bool {
+    let mut all = plan.findings.iter();
+    all.any(|f| f.severity == severity && f.message.contains(text))
+}
+#[test]
+fn what_lies_beside_the_board_is_not_on_the_next_one() {
+    let mut p = blank(&box_of(60.0, 30.0), &[], Some((30.0, 15.0)));
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        DrawingKind::Seg(Seg::Line {
+            a: Pt::mm(a.0, a.1),
+            b: Pt::mm(b.0, b.1),
+        })
+    };
+    let beside = line((64.0, 10.0), (80.0, 10.0));
+    let across = line((50.0, 20.0), (80.0, 20.0));
+    let b = p.board.as_mut().unwrap();
+    let mut n = 0;
+    for layer in [F_CU, F_MASK, F_SILK, F_PASTE] {
+        for kind in [beside.clone(), across.clone()] {
+            n += 1;
+            let width = Nm(500_000);
+            b.drawings
+                .insert(ShapeId(n), Drawing { layer, width, kind });
+        }
+    }
+    // A part, a track and a via that wait beside the board.
+    let mut f = b.footprints[&FootprintId(1)].clone();
+    f.at = Pt::mm(75.0, 5.0);
+    f.designator = "H2".into();
+    b.footprints.insert(FootprintId(2), f);
+    let net = Some(NetName("VCC".into()));
+    let seg = Seg::Line {
+        a: Pt::mm(70.0, 25.0),
+        b: Pt::mm(75.0, 25.0),
+    };
+    b.tracks.insert(
+        TrackId(1),
+        Track {
+            net: net.clone(),
+            layer: B_CU,
+            width: Nm(200_000),
+            seg,
+            locked: false,
+        },
+    );
+    b.vias.insert(
+        ViaId(1),
+        Via {
+            net,
+            at: Pt::mm(70.0, 25.0),
+            size: Nm(600_000),
+            drill: Nm(300_000),
+            from: F_CU,
+            to: B_CU,
+            locked: false,
+        },
+    );
+    for panel in [
+        Panel {
+            turn: true,
+            ..scored()
+        },
+        Panel::default(),
+    ] {
+        let (plan, files) = cc_fab::panel_files(&with_panel(p.clone(), panel)).unwrap();
+        for text in [
+            "A drawing on copper lies outside",
+            "A drawing on copper reaches over",
+            "H2 lies outside",
+            "A track of VCC lies outside",
+            "A via of VCC lies outside",
+        ] {
+            assert!(
+                said(&plan, Severity::Error, text),
+                "{text}: {:?}",
+                plan.findings
+            );
+        }
+        assert!(said(&plan, Severity::Info, "Drawings outside the outline"));
+        let file = |n: &str| {
+            &files
+                .iter()
+                .find(|f| f.0 == format!("gerber/{n}"))
+                .unwrap()
+                .1
+        };
+        for name in [
+            "copper-L1.gbr",
+            "mask-top.gbr",
+            "silk-top.gbr",
+            "paste-top.gbr",
+        ] {
+            let plot = read(name, file(name));
+            // Every line across the edge is one shape that ends on it, 10 mm long.
+            assert_eq!(plot.regions.len(), 4, "{name}");
+            for (_, r) in &plot.regions {
+                let on = |b: &Vec<Pt>| {
+                    r.iter().all(|q| {
+                        let (x, y) = (b.iter().map(|p| p.x), b.iter().map(|p| p.y));
+                        (x.clone().min() <= Some(q.x) && Some(q.x) <= x.max())
+                            && (y.clone().min() <= Some(q.y) && Some(q.y) <= y.max())
+                    })
+                };
+                assert!(plan.boards.iter().any(on), "{name}: {r:?}");
+                let x = || r.iter().map(|q| q.x);
+                assert_eq!(x().max().unwrap() - x().min().unwrap(), Nm(10_250_000));
+            }
+            if name.starts_with("paste") || name.starts_with("copper") {
+                assert!(plot.draws.is_empty(), "{name}");
+            }
+        }
+        let big = holes_in(file("drill-npth.drl"))
+            .iter()
+            .filter(|h| h.0 == 3_200_000)
+            .count();
+        assert_eq!((big, holes_in(file("drill-pth.drl")).len()), (4, 0));
+        let places = &files
+            .iter()
+            .find(|f| f.0.contains("pick-and-place"))
+            .unwrap()
+            .1;
+        assert_eq!(String::from_utf8_lossy(places).lines().count(), 1);
+    }
+}
+#[test]
+fn tabs_and_grooves_keep_away_from_holes_and_cutouts() {
+    // 0.15 mm from the edge, where the middle of the first tab would be.
+    let hole = blank(&box_of(60.0, 30.0), &[], Some((15.0, 1.75)));
+    let plan = cc_fab::panel_plan(&with_panel(hole.clone(), scored())).unwrap();
+    let text = "The hole of H1 is 0.15 mm from the V-score on the top side";
+    assert!(said(&plan, Severity::Error, text), "{:?}", plan.findings);
+    let plan = cc_fab::panel_plan(&with_panel(hole, Panel::default())).unwrap();
+    assert!(plan.findings.is_empty(), "{:?}", plan.findings);
+    let mounts = || plan.boards.iter().map(|b| b[0] + Pt::mm(15.0, 1.75));
+    let bites = plan.holes.iter().filter(|h| h.1 < Nm::mm(1.0));
+    let near =
+        bites.flat_map(|h| mounts().map(|m| cc_geom::dist(m, h.0) - 1.6e6 - h.1.0 as f64 / 2.0));
+    let near = near.fold(f64::MAX, f64::min);
+    assert!(near >= 1e6 - 1.0, "{near}");
+    // A slot along the whole side leaves no place for a tab; its holes reach 0.25 mm into the board.
+    let cut = [(1.0, 0.4), (59.0, 0.4), (59.0, 4.0), (1.0, 4.0)];
+    let slot = blank(&box_of(60.0, 30.0), &cut, None);
+    for (panel, text) in [
+        (scored(), "0.4 mm from the V-score"),
+        (Panel::default(), "0.15 mm from a tab"),
+    ] {
+        let plan = cc_fab::panel_plan(&with_panel(slot.clone(), panel)).unwrap();
+        let text = format!("A cut-out is {text} on the top side");
+        assert!(said(&plan, Severity::Error, &text), "{:?}", plan.findings);
+    }
+}
+#[test]
+fn no_slot_beside_a_tab_is_too_narrow_for_the_router() {
+    // The wall of the inner corner is where the search from the middle would put a tab right beside it.
+    for x in [11.7, 12.0, 14.0, 20.0, 27.0, 27.3, 27.5, 27.8, 30.0] {
+        let l = [
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 12.0),
+            (x, 12.0),
+            (x, 30.0),
+            (0.0, 30.0),
+        ];
+        for turn in [false, true] {
+            let panel = Panel {
+                turn,
+                ..Default::default()
+            };
+            let plan = cc_fab::panel_plan(&with_panel(blank(&l, &[], None), panel)).unwrap();
+            // What a tool of 0.9 mm cannot reach, apart from the rounding of the corners.
+            let grown = cc_geom::ops::offset(&plan.material, Nm::mm(0.45));
+            let closed = cc_geom::ops::offset(&grown, Nm::mm(-0.45));
+            let missed = cc_geom::ops::difference(&closed, &plan.material);
+            let size = |q: &Poly| {
+                let next = q.outer.iter().cycle().skip(1);
+                let all = q.outer.iter().zip(next);
+                all.map(|(a, b)| cc_geom::cross(Pt::default(), *a, *b))
+                    .sum::<i128>()
+                    .abs() as f64
+                    / 2e12
+            };
+            let worst = missed.iter().map(size).fold(0.0, f64::max);
+            assert!(worst < 0.1, "{x} {turn}: {worst} mm²");
+            assert_eq!(plan.errors().count(), 0, "{:?}", plan.findings);
+        }
+    }
 }

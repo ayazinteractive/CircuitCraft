@@ -94,6 +94,27 @@ params! {
     StepP { path: PathBuf, #[serde(default)] overwrite: bool, parts: Option<bool>, #[serde(default)] vias: bool }
     AllP { path: PathBuf, #[serde(default)] overwrite: bool, #[serde(default)] force: bool }
 }
+/// Says for which parts the lists have no value, because only the board knows them.
+pub(crate) fn unknown_parts(p: &Project) -> Option<String> {
+    let mut all: Vec<&str> = cc_fab::without_symbol(p)
+        .map(|f| f.designator.as_str())
+        .collect();
+    all.sort_unstable();
+    let n = all.len();
+    let first = all.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+    let more = if n > 5 { ", ..." } else { "" };
+    (n > 0).then(|| {
+        format!(
+            "{n} parts have no symbol in the schematic ({first}{more}); the lists have their designator and footprint, but no value and no part number"
+        )
+    })
+}
+fn listed(p: &Project, mut out: Value) -> Value {
+    if let Some(text) = unknown_parts(p) {
+        out["note"] = json!(text);
+    }
+    out
+}
 /// `None` if the command is not one of this module's.
 pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Option<Res<Value>> {
     Some(match id {
@@ -102,7 +123,10 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
         "export.pick_place" => parse(v).and_then(|q: PickP| {
             board(next)?;
             let text = cc_fab::pick_place_csv(next);
-            one(access, &q.path, text.into_bytes(), q.overwrite)
+            Ok(listed(
+                next,
+                one(access, &q.path, text.into_bytes(), q.overwrite)?,
+            ))
         }),
         "export.ipc356" => parse(v).and_then(|q: PickP| {
             board(next)?;
@@ -137,14 +161,17 @@ fn bom(q: BomP, p: &Project, access: &Access) -> Res<Value> {
         if q.format == Some(Format::Html) {
             return Err(bad("path", "The html BOM is a file; pass a path for it"));
         }
-        return Ok(json!({"csv": table.csv()}));
+        return Ok(listed(p, json!({"csv": table.csv()})));
     };
     let page = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("html"));
     let html = q.format.map_or(page, |f| f == Format::Html);
     let text = if html { table.html(p) } else { table.csv() };
-    one(access, path, text.into_bytes(), q.overwrite)
+    Ok(listed(
+        p,
+        one(access, path, text.into_bytes(), q.overwrite)?,
+    ))
 }
 fn pdf(q: PdfP, p: &Project, access: &Access) -> Res<Value> {
     let layers = match (q.what, q.layers) {
@@ -298,15 +325,78 @@ fn safe_name(name: &str) -> String {
     }
 }
 /// What speaks against sending the board out.
-struct State {
+pub(crate) struct State {
     errors: usize,
+    /// The first of the errors.
+    first: Option<String>,
     open: usize,
     differences: Vec<String>,
     empty: Vec<String>,
 }
 impl State {
+    pub(crate) fn of(p: &Project, drc: &cc_drc::Drc, access: &Access) -> Res<Self> {
+        let b = board(p)?;
+        let mut errors = drc.check(&access.cancel);
+        stop(access)?;
+        errors.retain(|f| f.severity == Severity::Error);
+        Ok(State {
+            errors: errors.len(),
+            first: errors.into_iter().next().map(|f| f.message),
+            open: cc_net::ratsnest(b).len(),
+            differences: differences(p),
+            empty: empty_pours(b),
+        })
+    }
     fn clean(&self) -> bool {
         self.errors + self.open + self.differences.len() + self.empty.len() == 0
+    }
+    fn why(&self) -> String {
+        let mut why = Vec::new();
+        if let Some(first) = self.differences.first() {
+            why.push(format!(
+                "{} differences from the schematic (first: {first}); run board.update_from_schematic",
+                self.differences.len()
+            ));
+        }
+        if !self.empty.is_empty() {
+            why.push(format!(
+                "pours without any copper: {}; connect their net there or delete them",
+                self.empty.join(", ")
+            ));
+        }
+        if self.errors + self.open > 0 {
+            let first = self.first.as_ref().map(|f| format!(" (first: {f})"));
+            why.push(format!(
+                "{} DRC errors{} and {} unrouted connections; run drc.run and fix them",
+                self.errors,
+                first.unwrap_or_default(),
+                self.open
+            ));
+        }
+        why.join(". ")
+    }
+    /// The one check before files leave for the manufacturer.
+    pub(crate) fn ready(&self) -> Res<()> {
+        if self.clean() {
+            return Ok(());
+        }
+        Err(err(
+            "not_ready",
+            format!(
+                "The board is not ready: {}. Or pass force: true to export anyway",
+                self.why()
+            ),
+        ))
+    }
+    /// For files that are written all the same: the counts, and a sentence if one is not zero.
+    pub(crate) fn tell(&self, out: &mut Value) {
+        out["drc_errors"] = json!(self.errors);
+        out["unrouted"] = json!(self.open);
+        out["differences"] = json!(self.differences.len());
+        out["empty_pours"] = json!(self.empty.len());
+        if !self.clean() {
+            out["note"] = json!(format!("The board is not ready: {}", self.why()));
+        }
     }
 }
 /// What `board.update_from_schematic` would change. A board that was drawn without a schematic has nothing to compare.
@@ -335,49 +425,13 @@ fn empty_pours(b: &Board) -> Vec<String> {
         .collect()
 }
 fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
-    let b = board(p)?;
+    board(p)?;
     // Refuses fills that are out of date, so nothing below runs on an old pour.
     let gerbers = cc_fab::gerbers(p).map_err(failed)?;
     let drc = cc_drc::Drc::new(p);
-    let mut errors = drc.check(&access.cancel);
-    stop(access)?;
-    errors.retain(|f| f.severity == Severity::Error);
-    let state = State {
-        errors: errors.len(),
-        open: cc_net::ratsnest(b).len(),
-        differences: differences(p),
-        empty: empty_pours(b),
-    };
-    if !q.force && !state.clean() {
-        let mut why = Vec::new();
-        if let Some(first) = state.differences.first() {
-            why.push(format!(
-                "{} differences from the schematic (first: {first}); run board.update_from_schematic",
-                state.differences.len()
-            ));
-        }
-        if !state.empty.is_empty() {
-            why.push(format!(
-                "pours without any copper: {}; connect their net there or delete them",
-                state.empty.join(", ")
-            ));
-        }
-        if state.errors + state.open > 0 {
-            let first = errors.first().map(|f| format!(" (first: {})", f.message));
-            why.push(format!(
-                "{} DRC errors{} and {} unrouted connections; run drc.run and fix them",
-                state.errors,
-                first.unwrap_or_default(),
-                state.open
-            ));
-        }
-        return Err(err(
-            "not_ready",
-            format!(
-                "The board is not ready: {}. Or pass force: true to export anyway",
-                why.join(". ")
-            ),
-        ));
+    let state = State::of(p, &drc, access)?;
+    if !q.force {
+        state.ready()?;
     }
     let table = cc_fab::bom(p, &[]).map_err(failed)?;
     let layers = cc_fab::board_layers(p);
@@ -465,7 +519,7 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
     ];
     let mut out = write_folder(access, &dir, files, &folders, q.overwrite)?;
     out["left_out"] = json!(left_out);
-    Ok(out)
+    Ok(listed(p, out))
 }
 /// The board for KiCad, and beside it the rules its check needs, by extension.
 fn kicad_files(p: &Project, drc: &cc_drc::Drc, stem: &str) -> Res<[(&'static str, String); 3]> {
@@ -533,8 +587,9 @@ pub(crate) fn kicad(q: PickP, p: &Project, access: &Access) -> Res<Value> {
 /// Our design rules for KiCad: without them its check uses its own limits and reports copper that keeps ours.
 fn kicad_project(p: &Project, drc: &cc_drc::Drc, file: &str) -> String {
     let own = drc.board_limits();
+    let firm: Vec<Limits> = p.classes.values().map(NetClass::firm).collect();
     let all: Vec<&Limits> = (p.rules.values().map(|r| &r.limits))
-        .chain(p.classes.values().map(|c| &c.limits))
+        .chain(&firm)
         .chain([own])
         .collect();
     let least = |f: &dyn Fn(&Limits) -> Option<Nm>| all.iter().filter_map(|l| f(l)).min();
@@ -657,6 +712,7 @@ fn readme(
         }
         text + "; exported anyway"
     };
+    let incomplete = unknown_parts(p);
     let mut rows = vec![
         ("Copper layers", f.copper_layers.to_string()),
         (
@@ -710,6 +766,7 @@ fn readme(
         ("Differences from the schematic", &state.differences[..]),
         ("Pours without copper", &state.empty),
         ("Left out", left_out),
+        ("Parts lists", incomplete.as_slice()),
     ] {
         if lines.is_empty() {
             continue;

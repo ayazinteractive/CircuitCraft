@@ -2,12 +2,13 @@
 //! The panel has its lower left corner at 0, 0; the y axis of the model points down, so the panel lies above it.
 use crate::bom::not_fitted;
 use crate::common::{bounds, outline};
-use crate::features::{Owner, Shape, features, on_board};
+use crate::features::{Owner, Shape, features, holes, on_board};
 use crate::handoff::rings;
 use crate::layers::{body, corners, length};
 use crate::sheet::{info, title};
 use crate::{Art, art};
 mod files;
+mod trim;
 use cc_geom::{dist_seg_seg, in_ring, ops, place, segments_touch};
 use cc_model::*;
 pub use files::panel_files;
@@ -22,6 +23,8 @@ const ROUTER: Nm = Nm(MM);
 /// Copper from the line of a V-score: closer than the first is cut, closer than the second is at risk.
 const SCORE_COPPER: (f64, f64) = (0.2e6, 0.4e6);
 const BITE_COPPER: (f64, f64) = (0.1e6, 0.2e6);
+/// Board between a hole or a cut-out and where the board is separated: less than the first breaks out.
+const WEB: (f64, f64) = (0.5e6, 1e6);
 /// Parts closer than this to where the board is broken can crack.
 const PART: f64 = 1e6;
 /// Board that is left around a tooling hole.
@@ -99,6 +102,23 @@ impl Plan {
             });
         }
     }
+    /// Too little board between a hole and a cut.
+    fn web(&mut self, near: f64, what: &str, cut: &str, side: &str) {
+        if near < WEB.1 {
+            let severity = if near < WEB.0 {
+                Severity::Error
+            } else {
+                Severity::Warning
+            };
+            let message = format!(
+                "{} is {} from {cut} on the {side} side; it needs {} mm of board between",
+                capital(what),
+                about(near),
+                WEB.1 / 1e6
+            );
+            self.say(severity, "panel.hole", message);
+        }
+    }
     fn lo(&self) -> Pt {
         Pt::new(0, -self.size.y.0)
     }
@@ -127,6 +147,10 @@ struct One {
     /// Pieces of the edges of all copper: ends, half the width and the index of the name.
     copper: Vec<(Pt, Pt, f64, usize)>,
     names: Vec<String>,
+    /// Holes without copper: both ends of the tool's way, its radius and the name.
+    holes: Vec<(Pt, Pt, f64, String)>,
+    said: Vec<(Severity, String)>,
+    over: Vec<(String, f64, bool)>,
 }
 fn area(ring: &[Pt]) -> f64 {
     crate::area(ring) as f64 / 2.0
@@ -172,7 +196,8 @@ fn cast(edges: impl Iterator<Item = (Pt, Pt)>, p: Pt, dir: usize) -> Option<i64>
         .filter(|t| *t >= 0)
         .min()
 }
-fn one(art: &Art, absent: &BTreeSet<SymbolId>) -> Result<One, String> {
+/// The outer edge and the cut-outs.
+fn edge(art: &Art) -> Result<(Vec<Pt>, Vec<Vec<Pt>>), String> {
     let mut all = rings(&art.edges)?.into_iter().map(|r| {
         let mut path: Vec<Pt> = r.iter().flat_map(flatten).collect();
         path.dedup();
@@ -182,16 +207,54 @@ fn one(art: &Art, absent: &BTreeSet<SymbolId>) -> Result<One, String> {
         path
     });
     let outer = all.next().ok_or("the board has no outline")?;
+    Ok((outer, all.collect()))
+}
+/// The board as every copy has it, without what lies outside its outline, and its measures.
+fn copy(art: &Art, absent: &BTreeSet<SymbolId>) -> Result<(trim::Trimmed, One), String> {
+    let (outer, cutouts) = edge(art)?;
+    let mut own = trim::trim(art, &outer);
+    let cut = Art {
+        b: &own.board,
+        copper: art.copper.clone(),
+        drawings: std::mem::take(&mut own.drawings),
+        edges: art.edges.clone(),
+    };
+    let mut one = one(&cut, absent, outer, cutouts)?;
+    own.drawings = cut.drawings;
+    one.said = std::mem::take(&mut own.said);
+    one.over = std::mem::take(&mut own.over);
+    Ok((own, one))
+}
+fn one(
+    art: &Art,
+    absent: &BTreeSet<SymbolId>,
+    outer: Vec<Pt>,
+    cutouts: Vec<Vec<Pt>>,
+) -> Result<One, String> {
     let (lo, hi) = bounds(outer.iter()).unwrap_or_default();
     let mut out = One {
-        cutouts: all.collect(),
+        cutouts,
         lo,
         hi,
         parts: Vec::new(),
         copper: Vec::new(),
         names: Vec::new(),
+        holes: Vec::new(),
+        said: Vec::new(),
+        over: Vec::new(),
         outer,
     };
+    for h in holes(art.b, &art.copper)?.iter().filter(|h| !h.plated) {
+        let of = match &h.owner {
+            Owner::Pin(id, _) => art.b.footprints.get(id).map_or("", |f| &f.designator),
+            _ => "",
+        };
+        let name = match of {
+            "" => "a hole".into(),
+            d => format!("the hole of {d}"),
+        };
+        out.holes.push((h.a, h.b, h.tool.0 as f64 / 2.0, name));
+    }
     for f in art
         .b
         .footprints
@@ -318,6 +381,8 @@ struct Bite {
     bad: u8,
     copper: Option<(usize, f64)>,
     part: Option<usize>,
+    /// The nearest hole or cut-out and the board that is left before it.
+    web: Option<(f64, String)>,
 }
 fn bite(one: &One, panel: &Panel, side: usize, at: Nm) -> Result<Bite, String> {
     let t = &panel.tabs;
@@ -347,6 +412,21 @@ fn bite(one: &One, panel: &Panel, side: usize, at: Nm) -> Result<Bite, String> {
         out(ends[1], panel.gap.0),
         out(ends[0], panel.gap.0),
     ];
+    // The slot on both sides of the tab needs room for the tool. Seen from outside, a wall is a jump of the edge.
+    const STEP: i64 = MM / 10;
+    let wide = panel.gap.max(ROUTER).0 / STEP;
+    for (foot, sign) in [(&ends[0], -1), (&ends[1], 1)] {
+        let mut last = depth(foot);
+        for i in 1..=wide {
+            let Some(p) = along(sign * (half + i * STEP)) else {
+                break;
+            };
+            if depth(&p) - last > 3 * STEP {
+                return Err("an inner corner is too close for the router".into());
+            }
+            last = depth(&p);
+        }
+    }
     if let Some(p) = one.parts.iter().find(|p| p.over && meet(&p.ring, &strip)) {
         return Err(format!("{} reaches over the edge there", p.name));
     }
@@ -361,8 +441,29 @@ fn bite(one: &One, panel: &Panel, side: usize, at: Nm) -> Result<Bite, String> {
                 .any(|(a, b)| holes.iter().any(|h| dist_seg_seg(a, b, *h, *h) - r < PART))
         };
         let part = one.parts.iter().position(close);
+        let web = |a: Pt, b: Pt| {
+            let edge = feet.windows(2).map(|w| dist_seg_seg(w[0], w[1], a, b));
+            let drill = holes.iter().map(|h| dist_seg_seg(a, b, *h, *h) - r);
+            edge.chain(drill).fold(f64::MAX, f64::min)
+        };
+        let drills = one.holes.iter().map(|h| (web(h.0, h.1) - h.2, &h.3[..]));
+        let cutouts = one.cutouts.iter().flat_map(|r| closed(r));
+        let web = drills
+            .chain(cutouts.map(|(a, b)| (web(a, b), "a cut-out")))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .filter(|w| w.0 < WEB.1)
+            .map(|(d, n)| (d, n.to_owned()));
+        // An error counts more than any number of warnings.
+        let weight = |near: Option<f64>, least: f64| match near {
+            None => 0,
+            Some(d) if d < least => 12,
+            Some(_) => 2,
+        };
         Bite {
-            bad: 2 * u8::from(copper.is_some()) + u8::from(part.is_some()),
+            bad: weight(copper.map(|c| c.1), BITE_COPPER.0)
+                + weight(web.as_ref().map(|w| w.0), WEB.0)
+                + u8::from(part.is_some()),
+            web,
             feet: feet.clone(),
             holes,
             copper,
@@ -444,20 +545,20 @@ fn fits(size: Pt, limit: Pt) -> bool {
     within(limit.x, limit.y) || within(limit.y, limit.x)
 }
 
+fn wanted(p: &Project) -> Result<Panel, String> {
+    p.panel
+        .ok_or_else(|| "the project has no panel; run panel.set or panel.auto first".into())
+}
 /// The panel of the project. An error is an arrangement that cannot be made at all; `findings` tells what is wrong
 /// with one that can.
 pub fn panel_plan(p: &Project) -> Result<Plan, String> {
-    let panel = p
-        .panel
-        .ok_or("the project has no panel; run panel.set or panel.auto first")?;
-    let art = art(p)?;
-    let one = one(&art, &not_fitted(p))?;
+    let panel = wanted(p)?;
+    let one = copy(&art(p)?, &not_fitted(p))?.1;
     plan(p, &panel, &one)
 }
 /// A panel that suits the board: V-score if its shape allows it, otherwise tabs.
 pub fn panel_default(p: &Project) -> Result<Panel, String> {
-    let art = art(p)?;
-    let one = one(&art, &not_fitted(p))?;
+    let one = copy(&art(p)?, &not_fitted(p))?.1;
     let scored = Panel {
         separation: Separation::VScore,
         gap: Nm(0),
@@ -469,7 +570,10 @@ pub fn panel_default(p: &Project) -> Result<Panel, String> {
 /// As many boards as fit on a panel of this size, in either orientation; of those the smallest panel.
 pub fn panel_auto(p: &Project, panel: Panel, limit: Pt) -> Result<Panel, String> {
     let art = art(p)?;
-    let size = one(&art, &BTreeSet::new())?.size();
+    let size = {
+        let (lo, hi) = bounds(edge(&art)?.0.iter()).unwrap_or_default();
+        hi - lo
+    };
     let mut best: Option<(u32, std::cmp::Reverse<i128>, Panel)> = None;
     for room in [
         limit,
@@ -543,6 +647,29 @@ fn plan(p: &Project, panel: &Panel, one: &One) -> Result<Plan, String> {
             out.spots.push(Spot { turned, by });
         }
     }
+    for (severity, message) in &one.said {
+        out.say(*severity, "panel.outside", message.clone());
+    }
+    for (what, far, cut) in &one.over {
+        // A plated hole that is cut in half is a way to solder the board onto another.
+        let half = *cut && panel.separation == Separation::Tabs && *far < panel.gap.0 as f64;
+        let (severity, more) = if half {
+            (
+                Severity::Warning,
+                "; it is cut through there, tell the fab about it",
+            )
+        } else if what.starts_with("a hole") {
+            (Severity::Error, "")
+        } else {
+            (Severity::Error, "; copper must end before it")
+        };
+        let message = format!(
+            "{} reaches {} over the outline{more}",
+            capital(what),
+            about(*far)
+        );
+        out.say(severity, "panel.outside", message);
+    }
     let limit = panel.limit.unwrap_or(FAB_MAX);
     if !fits(size, limit) {
         let severity = if panel.limit.is_some() {
@@ -589,7 +716,7 @@ fn plan(p: &Project, panel: &Panel, one: &One) -> Result<Plan, String> {
         Separation::Tabs => route(&mut out, one, sheet, &cutouts)?,
     }
     reach(&mut out, one);
-    rails(&mut out, p);
+    rails(&mut out, p, one);
     out.findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
     Ok(out)
 }
@@ -649,6 +776,14 @@ fn score(out: &mut Plan, one: &One) {
                     SCORE_COPPER.1 / 1e6
                 ),
             );
+        }
+        let cutouts = one.cutouts.iter().map(|r| (&r[..], 0.0, "a cut-out"));
+        let drills: Vec<_> = one.holes.iter().map(|h| ([h.0, h.1], h.2, &h.3)).collect();
+        let drills = drills.iter().map(|(p, r, n)| (&p[..], *r, n.as_str()));
+        for (ring, r, name_) in cutouts.chain(drills) {
+            let far = ring.iter().map(|p| one.beyond(*p, side)).max();
+            let near = -far.unwrap_or(i64::MIN / 2) as f64 - r;
+            out.web(near, name_, "the V-score", name);
         }
         for q in &one.parts {
             let near = -q
@@ -797,6 +932,9 @@ fn route(out: &mut Plan, one: &One, sheet: Poly, cutouts: &[Poly]) -> Result<(),
                                 "{} is {} from the holes of a tab on the {side} side; it needs {} mm",
                                 capital(&one.names[who]), about(near), BITE_COPPER.1 / 1e6
                             ));
+                        }
+                        if let Some((near, what)) = &b.web {
+                            out.web(*near, what, "a tab", side);
                         }
                         if let Some(q) = b.part {
                             out.say(Severity::Warning, "panel.part", format!(
@@ -1029,7 +1167,7 @@ fn reach(out: &mut Plan, one: &One) {
     }
 }
 /// Tooling holes, fiducials and the text on the rails.
-fn rails(out: &mut Plan, p: &Project) {
+fn rails(out: &mut Plan, p: &Project, one: &One) {
     let panel = out.panel;
     if panel.tooling.0 == 0 && !panel.fiducials && !panel.text {
         return;
@@ -1141,6 +1279,24 @@ fn rails(out: &mut Plan, p: &Project) {
                 .max(Nm(wide.0 / 2));
             out.fiducials.push(on(side, along, across));
         }
+    }
+    let marks = out.fiducials.iter().map(|c| (*c, FIDUCIAL_MASK.0));
+    let marks = marks.chain(out.holes.iter().map(|(c, d)| (*c, d.0 / 2)));
+    let marks: Vec<Vec<Pt>> = marks
+        .map(|(c, r)| boxed(c - Pt::new(r, r), c + Pt::new(r, r)))
+        .collect();
+    let over = |s: &Spot, q: &Part| {
+        let ring = s.ring(&q.ring);
+        q.over && marks.iter().any(|m| meet(&ring, m))
+    };
+    let hidden: Vec<String> = one
+        .parts
+        .iter()
+        .filter(|q| out.spots.iter().any(|s| over(s, q)))
+        .map(|q| format!("{} covers a fiducial or a tooling hole on a rail", q.name))
+        .collect();
+    for m in hidden {
+        out.say(Severity::Error, "panel.overhang", m);
     }
     if end.0 * 2 > long.0 {
         out.say(

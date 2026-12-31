@@ -1,5 +1,5 @@
 //! Several copies of the board on one panel for the assembly house.
-use crate::outputs::write_all;
+use crate::outputs::{State, unknown_parts, write_all};
 use crate::run::{Empty, Res, bad, board, err, failed, params, parse};
 use crate::{Access, CommandSpec, Effect};
 use cc_model::*;
@@ -80,7 +80,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Export panel",
         "gerber",
         File,
-        r#"{"type":"object","properties":{"path":{"type":"string","description":"Folder for the panel: gerber/ with drill, paste and V-score files, assembly/ with parts list and pick and place (R1 on the second board is R1_2), docs/panel.pdf"},"overwrite":{"type":"boolean"},"force":{"type":"boolean","description":"Export even if panel.check has errors"}},"required":["path"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Folder for the panel: gerber/ with drill, paste and V-score files, assembly/ with parts list and pick and place (R1 on the second board is R1_2), docs/panel.pdf"},"overwrite":{"type":"boolean"},"force":{"type":"boolean","description":"Export even if the board is not ready or panel.check has errors"}},"required":["path"],"additionalProperties":false}"#
     ),
 ];
 /// `None` if the command is not one of this module's.
@@ -192,6 +192,11 @@ pub(crate) fn files(p: &Project, force: bool) -> Res<(cc_fab::Plan, Files)> {
     Ok((plan, files))
 }
 fn export(p: &Project, q: ExportP, access: &Access) -> Res<Value> {
+    board(p)?;
+    let state = State::of(p, &cc_drc::Drc::new(p), access)?;
+    if !q.force {
+        state.ready()?;
+    }
     let (plan, files) = files(p, q.force)?;
     let dir = access.check(&q.path)?;
     let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
@@ -214,6 +219,10 @@ fn export(p: &Project, q: ExportP, access: &Access) -> Res<Value> {
     let mut out = report(&plan);
     out["files"] = json!(names);
     out["other_files"] = json!(other);
+    state.tell(&mut out);
+    if let Some(text) = unknown_parts(p) {
+        out["parts_note"] = json!(text);
+    }
     Ok(out)
 }
 
@@ -313,6 +322,40 @@ mod tests {
             .unwrap();
         let text = std::fs::read_to_string(dir.join("q/project.ccraft")).unwrap();
         assert!(!text.contains("panel"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_panel_is_as_ready_as_its_board() {
+        let dir = std::env::temp_dir().join(format!("cc-panel-ready-{}", std::process::id()));
+        // Nothing is routed yet.
+        let mut s = Session::new(samples::divider());
+        let open = s.execute("drc.run", &json!({})).unwrap()["unrouted"].clone();
+        assert!(open.as_u64() > Some(0));
+        s.execute("panel.set", &json!({})).unwrap();
+        let mut q = json!({"path": dir});
+        let e = s.execute("export.panel", &q).unwrap_err();
+        assert!(
+            e.code == "not_ready" && e.message.contains("unrouted connections"),
+            "{e:?}"
+        );
+        assert!(!dir.exists());
+        q["force"] = json!(true);
+        let v = s.execute("export.panel", &q).unwrap();
+        assert_eq!(v["unrouted"], open);
+        // This one has no force, so its answer says it.
+        let q = json!({"path": dir.join("g")});
+        let v = s.execute("export.gerber", &q).unwrap();
+        assert_eq!((&v["unrouted"], &v["drc_errors"]), (&open, &json!(0)));
+        assert!(v["note"].as_str().unwrap().contains("not ready"), "{v}");
+        // Without a schematic the lists say what they lack.
+        let mut p = (**s.project()).clone();
+        p.sheets.clear();
+        let b = p.board.as_mut().unwrap();
+        b.footprints.values_mut().for_each(|f| f.symbol = None);
+        let v = Session::new(p).execute("export.bom", &json!({})).unwrap();
+        let note = v["note"].as_str().unwrap();
+        assert!(note.contains("no value") && note.contains("R1"), "{v}");
+        assert!(v["csv"].as_str().unwrap().contains("R1"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

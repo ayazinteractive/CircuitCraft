@@ -266,3 +266,31 @@ fn shapes_and_text_reach_every_layer() {
     let other = after.iter().find(|f| f.0 == "layer-41.gbr").unwrap();
     assert!(String::from_utf8_lossy(&other.1).contains("OtherDrawing,Layer 41*"));
 }
+#[test]
+fn a_board_without_a_schematic_still_has_a_parts_list() {
+    let mut p = samples::divider();
+    p.sheets.clear();
+    let b = p.board.as_mut().unwrap();
+    b.footprints.values_mut().for_each(|f| f.symbol = None);
+    let r2 = b.footprints.values_mut().find(|f| f.designator == "R2");
+    r2.unwrap().not_fitted = true;
+    let bom = cc_fab::bom(&p, &[]).unwrap();
+    let find = |d: &str| bom.lines.iter().find(|l| l.designators == [d]).unwrap();
+    assert!(find("R1").fitted && !find("R2").fitted);
+    assert_eq!(find("R1").cells[..2], ["", "0805"]);
+    // The same parts as in pick and place.
+    let places = cc_fab::pick_place_csv(&p);
+    let fitted = bom.lines.iter().filter(|l| l.fitted);
+    assert_eq!(
+        fitted.map(|l| l.designators.len()).sum::<usize>(),
+        places.lines().count() - 1
+    );
+    p.panel = Some(Panel::default());
+    let (_, files) = cc_fab::panel_files(&p).unwrap();
+    let list = &files
+        .iter()
+        .find(|f| f.0 == "assembly/bom-panel.csv")
+        .unwrap()
+        .1;
+    assert!(String::from_utf8_lossy(list).contains("\"R1_1,R1_2,R1_3,R1_4\",4,,0805"));
+}

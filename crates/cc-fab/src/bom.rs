@@ -106,6 +106,12 @@ pub struct Line {
     pub cells: Vec<String>,
     pub fitted: bool,
 }
+/// Parts of the board that no symbol of the schematic stands for: only their footprint is known.
+pub fn without_symbol(p: &Project) -> impl Iterator<Item = &Placed> {
+    let known: BTreeSet<&SymbolId> = p.sheets.values().flat_map(|s| s.symbols.keys()).collect();
+    let all = p.board.iter().flat_map(|b| b.footprints.values());
+    all.filter(move |f| f.symbol.is_none_or(|id| !known.contains(&id)) && !crate::handoff::bare(f))
+}
 /// Bill of materials. Without `group`, parts with the same value, footprint, part number and kind of designator share a line.
 pub fn bom(p: &Project, group: &[String]) -> Result<Bom, String> {
     // The units of a component are bought once.
@@ -158,8 +164,7 @@ pub fn bom(p: &Project, group: &[String]) -> Result<Bom, String> {
             )
         })?);
     }
-    type Member<'a> = (&'a Symbol, Vec<String>);
-    let mut groups: BTreeMap<(bool, Vec<String>), Vec<Member>> = BTreeMap::new();
+    let mut members: Vec<(&str, bool, Vec<String>)> = Vec::new();
     for (s, part) in symbols {
         let cells: Vec<String> = columns
             .iter()
@@ -168,21 +173,33 @@ pub fn bom(p: &Project, group: &[String]) -> Result<Bom, String> {
                 field(s, part, &names).to_owned()
             })
             .collect();
+        members.push((&s.designator, is_dnp(s), cells));
+    }
+    let mut placed: Vec<&Placed> = without_symbol(p).collect();
+    placed.sort_by_key(|f| natural(&f.designator));
+    for f in placed {
+        let mut cells = vec![String::new(); columns.len()];
+        cells[1].clone_from(&f.footprint.name);
+        members.push((&f.designator, !is_fitted(f, &BTreeSet::new()), cells));
+    }
+    type Member<'a> = (&'a str, Vec<String>);
+    let mut groups: BTreeMap<(bool, Vec<String>), Vec<Member>> = BTreeMap::new();
+    for (name, dnp, cells) in members {
         let pick = |i: &usize| cells.get(*i).cloned().unwrap_or_default();
         let key = if group.is_empty() {
             // A 10 nH coil and a 10 ohm resistor may both read "10".
             let mut key: Vec<String> = [0, 1, 4].iter().map(pick).collect();
-            key.push(natural(&s.designator).0);
+            key.push(natural(name).0);
             key
         } else {
             keys.iter().map(pick).collect()
         };
-        groups.entry((is_dnp(s), key)).or_default().push((s, cells));
+        groups.entry((dnp, key)).or_default().push((name, cells));
     }
     let mut lines: Vec<Line> = groups
         .into_iter()
         .map(|((dnp, _), members)| Line {
-            designators: members.iter().map(|m| m.0.designator.clone()).collect(),
+            designators: members.iter().map(|m| m.0.into()).collect(),
             cells: (0..columns.len())
                 .map(|i| {
                     let mut all: Vec<&str> = Vec::new();

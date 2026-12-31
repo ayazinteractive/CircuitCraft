@@ -147,9 +147,16 @@ fn repeat(art: &Art, plan: &Plan) -> Board {
 
 /// The files of the panel, by folder: `gerber`, `assembly` and `docs`. The plan tells what speaks against sending them.
 pub fn panel_files(p: &Project) -> Result<(Plan, Files), String> {
-    let plan = panel_plan(p)?;
-    let single = art(p)?;
-    check_fills(single.b)?;
+    let whole = art(p)?;
+    check_fills(whole.b)?;
+    let (own, one) = copy(&whole, &not_fitted(p))?;
+    let plan = plan(p, &wanted(p)?, &one)?;
+    let single = Art {
+        b: &own.board,
+        copper: whole.copper,
+        drawings: own.drawings,
+        edges: whole.edges,
+    };
     let board = repeat(&single, &plan);
     let edge = |q: &Poly| Drawing {
         layer: EDGE,
