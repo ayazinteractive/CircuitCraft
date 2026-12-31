@@ -482,8 +482,8 @@ fn tools() -> Value {
         ),
         tool(
             "autoroute",
-            "Autoroute the board",
-            json!({"nets": {"type": "array", "items": text}, "seed": {"type": "integer"}}),
+            "Autoroute what is still open; copper that is there stays. improve lays finished nets again with fewer vias; rip may move unlocked tracks to close nets that stay open",
+            json!({"nets": {"type": "array", "items": text}, "seed": {"type": "integer"}, "improve": {"type": "boolean"}, "rip": {"type": "boolean"}, "via_in_pad": {"type": "boolean"}}),
             json!([])
         ),
         tool(

@@ -145,6 +145,7 @@ fn board_sync_and_ratsnest() {
                 from: F_CU,
                 to: B_CU,
                 locked: false,
+                finish: Default::default(),
             },
         );
     }
@@ -186,6 +187,7 @@ fn copper_follows_renamed_nets() {
             name: "x".into(),
             nets: vec![name("in")],
             limits: Limits::default(),
+            vias: Default::default(),
         },
     );
     for w in p.sheets.values_mut().flat_map(|s| s.wires.values_mut()) {
@@ -629,7 +631,7 @@ fn sheet_findings_point_at_the_sheet() {
 }
 
 fn bus(name: &str) -> String {
-    bus_members(name).map_or("-".into(), |m| m.join(" "))
+    bus_members(&Harnesses::new(), name).map_or("-".into(), |m| m.join(" "))
 }
 #[test]
 fn bus_names() {
@@ -637,7 +639,13 @@ fn bus_names() {
     assert_eq!(bus(" D[2..0]_N "), "D2_N D1_N D0_N");
     assert_eq!(bus("{SDA SCL, D[0..1] SDA}"), "SDA SCL D0 D1");
     for plain in ["D3", "D[3]", "~{RST}", "A..B", ""] {
-        assert_eq!((bus(plain).as_str(), super::bus::fault(plain)), ("-", None));
+        assert_eq!(
+            (
+                bus(plain).as_str(),
+                super::bus::fault(&Harnesses::new(), plain)
+            ),
+            ("-", None)
+        );
     }
     let long = "D[0..4294967295]";
     for bad in [
@@ -651,10 +659,13 @@ fn bus_names() {
         long,
     ] {
         assert_eq!(bus(bad), "-", "{bad}");
-        assert!(super::bus::fault(bad).is_some(), "{bad}");
+        assert!(super::bus::fault(&Harnesses::new(), bad).is_some(), "{bad}");
     }
-    assert_eq!(bus_members("D[0..255]").unwrap().len(), 256);
-    assert!(bus_members("D[0..256]").is_none());
+    assert_eq!(
+        bus_members(&Harnesses::new(), "D[0..255]").unwrap().len(),
+        256
+    );
+    assert!(bus_members(&Harnesses::new(), "D[0..256]").is_none());
     let p = sheet(vec![label(&[(0, 0), (9, 0)], "D[0..x]")], vec![]);
     assert_eq!(
         (names(&p), codes(&p)),
@@ -1066,4 +1077,239 @@ fn a_design_that_would_not_end_or_fit_is_refused_at_once() {
         let e = p.check_channels().expect_err(&i.to_string());
         assert!(e.contains("the channels hold more than"), "{i}: {e}");
     }
+}
+
+/// A pin of its own on a short wire with this label.
+fn pin_on(p: &mut Project, sheet: u128, n: &mut i64, name: &str) {
+    *n += 1;
+    let id = 10_000 + *n as u128;
+    let s = p.sheets.get_mut(&SheetId(sheet)).unwrap();
+    let y = 1000 + *n * 10;
+    s.wires.insert(WireId(id), label(&[(0, y), (50, y)], name));
+    let symbol = Symbol {
+        unit: 0,
+        part: PartId(1),
+        designator: format!("T{n}"),
+        at: Pt::new(0, y),
+        rot: Angle(0),
+        mirror: false,
+        fields: BTreeMap::new(),
+        spice_override: None,
+    };
+    s.symbols.insert(SymbolId(id), symbol);
+}
+type Ports = Vec<(String, (i64, i64))>;
+/// Random hierarchies with harnesses, and the same ones with every member drawn as a wire and a port of its own.
+#[test]
+fn a_harness_is_its_members_drawn_one_by_one() {
+    let mut seed = 7;
+    let mut joined = 0;
+    for round in 0..400 {
+        // Each harness with its members, written out by hand here.
+        let count = 1 + random(&mut seed, 3);
+        let mut a: Vec<String> = ["SCK", "MOSI", "CS"][..count as usize]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        let mut text = a.join(" ");
+        if random(&mut seed, 2) == 0 {
+            text += " D[2..0]";
+            a.extend(["D2", "D1", "D0"].map(String::from));
+        }
+        let mut b = vec!["IRQ".to_string()];
+        b.extend(a.iter().map(|m| format!("X.{m}")));
+        b.push("CS".into());
+        let kinds = [("SPI", a), ("CARD", b)];
+        let part = Part {
+            name: "T".into(),
+            prefix: "T".into(),
+            pins: vec![Pin {
+                unit: 0,
+                hidden: false,
+                number: "1".into(),
+                name: "1".into(),
+                at: Pt::default(),
+                dir: Angle(0),
+                kind: PinKind::Passive,
+            }],
+            ..Part::default()
+        };
+        let mut p = sheet(vec![], vec![]);
+        p.parts.insert(PartId(1), part);
+        p.harnesses.insert("SPI".into(), text);
+        p.harnesses.insert("CARD".into(), "IRQ X{SPI} CS".into());
+        let sheets = 2 + random(&mut seed, 3) as u128;
+        for id in 2..=sheets {
+            add_sheet(&mut p, id, &format!("S{id}"), vec![]);
+        }
+        let mut q = p.clone();
+        q.harnesses.clear();
+        let name = |prefix: &str, m: &str| {
+            if prefix.is_empty() {
+                m.to_string()
+            } else {
+                format!("{prefix}.{m}")
+            }
+        };
+        for id in 2..=sheets {
+            let up = 1 + random(&mut seed, id as u64 - 1) as u128;
+            let (mut harness, mut single): (Ports, Ports) = Default::default();
+            for k in 0..=random(&mut seed, 2) {
+                let (kind, members) = &kinds[random(&mut seed, 2) as usize];
+                let inside = ["", "P", "Q"][random(&mut seed, 3) as usize];
+                let outside = ["", "P", "M"][random(&mut seed, 3) as usize];
+                let y = id as i64 * 10_000 + k * 1000;
+                harness.push((format!("{inside}{{{kind}}}"), (0, y)));
+                let w = label(&[(-500, y), (0, y)], &format!("{outside}{{{kind}}}"));
+                let key = WireId(id * 1000 + k as u128 * 100);
+                let s = p.sheets.get_mut(&SheetId(up)).unwrap();
+                s.wires.insert(key, w);
+                for (i, m) in members.iter().enumerate() {
+                    let y = y + i as i64 * 10;
+                    single.push((name(inside, m), (0, y)));
+                    let w = label(&[(-500, y), (0, y)], &name(outside, m));
+                    let s = q.sheets.get_mut(&SheetId(up)).unwrap();
+                    s.wires.insert(WireId(key.0 + i as u128), w);
+                }
+            }
+            for (p, ports) in [(&mut p, &harness), (&mut q, &single)] {
+                let ports: Vec<_> = ports.iter().map(|x| (x.0.as_str(), x.1)).collect();
+                child(p, up, id, &ports);
+                let c = p.sheets.get_mut(&SheetId(up)).unwrap();
+                c.children.last_mut().unwrap().repeat = if id % 3 == 0 { 2 } else { 0 };
+            }
+        }
+        let (mut n, mut m) = (0, 0);
+        for _ in 0..25 {
+            let on = 1 + random(&mut seed, sheets as u64) as u128;
+            let (_, members) = &kinds[random(&mut seed, 2) as usize];
+            let member = &members[random(&mut seed, members.len() as u64) as usize];
+            let prefix = ["", "P", "Q", "M"][random(&mut seed, 4) as usize];
+            pin_on(&mut p, on, &mut n, &name(prefix, member));
+            pin_on(&mut q, on, &mut m, &name(prefix, member));
+        }
+        let pins = |p: &Project| -> BTreeSet<Vec<PinRef>> {
+            let nets = extract(p).0.into_iter();
+            nets.map(|n| {
+                let mut all: Vec<_> = n.pins.into_iter().map(|x| x.1).collect();
+                all.sort();
+                all
+            })
+            .filter(|n| !n.is_empty())
+            .collect()
+        };
+        let (p, q) = (pins(&p), pins(&q));
+        joined += q.iter().filter(|n| n.len() > 1).count();
+        assert_eq!(p, q, "round {round}");
+    }
+    assert!(joined > 1000, "{joined}");
+}
+#[test]
+fn what_is_wrong_with_a_harness_is_said() {
+    let mut p = sheet(
+        vec![
+            label(&[(0, 0), (100, 0)], "A{SPI}"),
+            label(&[(50, 0), (50, 50)], "CS"),
+            label(&[(0, 100), (100, 100)], "A.SKC"),
+            label(&[(0, 200), (100, 200)], "B{I2S}"),
+            label(&[(0, 300), (100, 300)], "~{CS}"),
+        ],
+        vec![],
+    );
+    p.harnesses.insert("SPI".into(), "SCK CS".into());
+    let said = extract(&p).1;
+    let has = |code: &str, text: &str| {
+        let found = said
+            .iter()
+            .any(|f| f.code == code && f.message.contains(text));
+        assert!(found, "{code} {text}: {said:?}");
+    };
+    has("bus-member-missing", "call it A.CS");
+    has("harness-member-unknown", "A.SKC");
+    has("harness-member-missing", "SCK, CS of A{SPI}");
+    has("bus-name", "B{I2S}");
+    assert_eq!(said.iter().filter(|f| f.code == "bus-name").count(), 1);
+    // Signals are joined by what they are, never by their place.
+    let mut p = sheet(vec![label(&[(0, 0), (100, 0)], "{SCK DATA}")], vec![]);
+    p.harnesses.insert("SPI".into(), "SCK CS".into());
+    let inside = vec![label(&[(0, 0), (9, 0)], "A{SPI}")];
+    add_sheet(&mut p, 2, "S", inside);
+    child(&mut p, 1, 2, &[("A{SPI}", (100, 0))]);
+    let said = extract(&p).1;
+    let lost = said.iter().find(|f| f.severity == Severity::Error).unwrap();
+    assert!(lost.message.contains("no member DATA"), "{said:?}");
+}
+
+#[test]
+fn signals_of_a_harness_never_join_by_their_place() {
+    // The port inside, the wire outside, and the pairs that may be together.
+    for (port, outside, pairs) in [
+        ("{SPI}", "{UART}", 0),
+        ("{SPI}", "D[0..3]", 0),
+        ("{SPI}", "{CS MISO MOSI CLK}", 0),
+        ("{SPI}", "{CS MISO MOSI SCK}", 4),
+        ("{SPI}", "X{SPI}", 4),
+        ("{UART SCK}", "D[0..4]", 0),
+        ("{A B}", "D[0..1]", 2),
+    ] {
+        let mut p = sheet(vec![], vec![]);
+        p.harnesses.insert("SPI".into(), "SCK MOSI MISO CS".into());
+        p.harnesses.insert("UART".into(), "TX RX RTS CTS".into());
+        p.parts.insert(
+            PartId(1),
+            Part {
+                name: "T".into(),
+                prefix: "T".into(),
+                pins: vec![Pin {
+                    unit: 0,
+                    hidden: false,
+                    number: "1".into(),
+                    name: "1".into(),
+                    at: Pt::default(),
+                    dir: Angle(0),
+                    kind: PinKind::Passive,
+                }],
+                ..Part::default()
+            },
+        );
+        add_sheet(&mut p, 2, "S", vec![]);
+        child(&mut p, 1, 2, &[(port, (0, 0))]);
+        let s = p.sheets.get_mut(&SheetId(1)).unwrap();
+        s.wires
+            .insert(WireId(1), label(&[(0, 0), (500, 0)], outside));
+        let mut n = 0;
+        for (sheet, name) in [(2, port), (1, outside)] {
+            for m in bus_members(&p.harnesses.clone(), name).unwrap() {
+                pin_on(&mut p, sheet, &mut n, &m);
+            }
+        }
+        let (nets, said) = extract(&p);
+        let joined = nets.iter().filter(|n| n.pins.len() > 1).count();
+        assert_eq!(joined, pairs, "{port} {outside}");
+        let told = said
+            .iter()
+            .any(|f| f.severity == Severity::Error && f.code.contains("harness"));
+        assert_eq!(told, pairs == 0, "{port} {outside}: {said:?}");
+    }
+}
+#[test]
+fn hostile_harnesses_end_at_once() {
+    let mut all = Harnesses::new();
+    let many = |n: &str| vec![format!("X{{{n}}}"); 2000].join(" ");
+    all.insert("E".into(), String::new());
+    for (k, inner) in [
+        ("A", "E"),
+        ("B", "A"),
+        ("C", "B"),
+        ("D", "C"),
+        ("LOOP", "LOOP"),
+    ] {
+        all.insert(k.into(), many(inner));
+    }
+    let start = std::time::Instant::now();
+    for k in ["A", "B", "C", "D", "LOOP"] {
+        assert!(bus_members(&all, &format!("Y{{{k}}}")).is_none());
+        assert!(bus_members(&all, &format!("{{{k} {k}}}")).is_none());
+    }
+    assert!(start.elapsed().as_millis() < 500);
 }

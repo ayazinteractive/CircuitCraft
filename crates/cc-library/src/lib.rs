@@ -586,33 +586,44 @@ fn build(folders: &Folders, cancel: &Cancel) -> Result<Index, String> {
     let cache = cache_file().ok_or("No folder for cached data; set HOME and restart")?;
     Index::open(folders, &cache, cancel)
 }
+static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// Tests and picture runs work in this folder instead of the user's. It counts for the whole program and only once.
+pub fn use_home(dir: PathBuf) {
+    let _ = HOME.set(dir);
+}
+/// The folder that everything of the user is below: the only place that decides it.
+pub fn home() -> Option<PathBuf> {
+    HOME.get().cloned().or_else(std::env::home_dir)
+}
+/// A folder that the system names in the environment; none in place of the user's home.
+fn named(name: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os(name).filter(|_| HOME.get().is_none());
+    dir.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+/// The folder of this system for settings.
+pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Some(home()?.join("Library/Application Support"));
+    }
+    let (name, usual) = match cfg!(windows) {
+        true => ("APPDATA", "AppData/Roaming"),
+        false => ("XDG_CONFIG_HOME", ".config"),
+    };
+    named(name).or_else(|| Some(home()?.join(usual)))
+}
 /// The file with the user's favorite and recent parts. `None` if there is no home folder.
 pub fn marks_file() -> Option<PathBuf> {
-    let env = |name| std::env::var_os(name).map(PathBuf::from);
-    let home = std::env::home_dir;
-    let dir = if cfg!(target_os = "macos") {
-        home()?.join("Library/Application Support")
-    } else if cfg!(windows) {
-        env("APPDATA")?
-    } else {
-        env("XDG_CONFIG_HOME")
-            .filter(|p| p.is_absolute())
-            .or_else(|| Some(home()?.join(".config")))?
-    };
-    Some(dir.join("CircuitCraft/parts.json"))
+    Some(config_dir()?.join("CircuitCraft/parts.json"))
 }
 fn cache_file() -> Option<PathBuf> {
-    let env = |name| std::env::var_os(name).map(PathBuf::from);
-    let home = std::env::home_dir;
-    let dir = if cfg!(target_os = "macos") {
-        home()?.join("Library/Caches")
+    let (name, usual) = if cfg!(target_os = "macos") {
+        ("", "Library/Caches")
     } else if cfg!(windows) {
-        env("LOCALAPPDATA")?
+        ("LOCALAPPDATA", "AppData/Local")
     } else {
-        env("XDG_CACHE_HOME")
-            .filter(|p| p.is_absolute())
-            .or_else(|| Some(home()?.join(".cache")))?
+        ("XDG_CACHE_HOME", ".cache")
     };
+    let dir = named(name).or_else(|| Some(home()?.join(usual)))?;
     Some(dir.join("CircuitCraft/libraries.json"))
 }
 

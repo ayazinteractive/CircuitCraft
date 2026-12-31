@@ -1,4 +1,5 @@
 //! Command dispatch and shared helpers. `next` changes only through `Arc::make_mut`; on error the caller discards it.
+mod auto;
 use crate::edit_ops::shift;
 use crate::{Access, CommandError, board_ops, library, outputs, rules, sheets, tracks};
 use cc_model::*;
@@ -115,8 +116,8 @@ params! {
     MoveFootprint { id: FootprintId, to: Pt }
     FootprintP { id: FootprintId }
     TrackP { layer: LayerId, net: Option<NetName>, path: Vec<Pt>, width: Option<Nm> }
-    ViaP { at: Pt, net: Option<NetName> }
-    Auto { nets: Option<Vec<NetName>>, #[serde(default)] seed: u64 }
+    ViaP { at: Pt, net: Option<NetName>, finish: Option<crate::finish::FinishP> }
+    Auto { nets: Option<Vec<NetName>>, area: Option<Vec<Pt>>, #[serde(default)] seed: u64, #[serde(default)] via_in_pad: bool, #[serde(default)] improve: bool, #[serde(default)] rip: bool }
     Pour { net: NetName, layer: LayerId }
 }
 
@@ -243,13 +244,25 @@ pub(crate) fn on_wire(p: Pt, path: &[Pt]) -> bool {
             .any(|w| cc_geom::strictly_inside(p, w[0], w[1]))
 }
 /// Orthogonal wire from a to b (L first, then Z). The best candidate touches no foreign pin or wire and, when it
-/// replaces `old`, loses nothing that touched the old path; the last resort extends the old path.
+/// replaces `old`, loses nothing that touched the old path; the last resort extends the old path. Of equally good ones
+/// that is the one drawn through the fewest bodies.
 pub(crate) fn elbow(
     p: &Project,
     sheet: SheetId,
     a: Pt,
     b: Pt,
     old: Option<(WireId, &[Pt])>,
+) -> Vec<Pt> {
+    elbow_past(p, sheet, a, b, old, &BTreeSet::new())
+}
+/// `fresh`: pins that just arrived; the old path may lie on one by chance, and that is nothing to keep.
+pub(crate) fn elbow_past(
+    p: &Project,
+    sheet: SheetId,
+    a: Pt,
+    b: Pt,
+    old: Option<(WireId, &[Pt])>,
+    fresh: &BTreeSet<Pt>,
 ) -> Vec<Pt> {
     let pt = |x, y| Pt { x, y };
     let mut c = vec![vec![a, pt(b.x, a.y), b], vec![a, pt(a.x, b.y), b]];
@@ -300,7 +313,8 @@ pub(crate) fn elbow(
     let mut foreign: Vec<Pt> = pins(p, sheet).into_iter().map(|x| x.1).collect();
     foreign.extend(s.iter().flat_map(|s| &s.junctions));
     foreign.extend(wires.iter().copied().flatten());
-    foreign.retain(|q| near(*q, *q) && !ends.contains(q));
+    foreign.retain(|q| near(*q, *q) && *q != a && *q != b);
+    foreign.retain(|q| !ends.contains(q) || fresh.contains(q));
     // Corners of one path that touch another wire, but only where the other path does not pass.
     let corners = |path: &[Pt], other: &[Pt]| {
         path.iter()
@@ -311,12 +325,44 @@ pub(crate) fn elbow(
     let changes = |path: &Vec<Pt>| {
         foreign
             .iter()
-            .filter(|q| on_wire(**q, path) != on_wire(**q, was))
+            .filter(|q| on_wire(**q, path) != (on_wire(**q, was) && !fresh.contains(q)))
             .count()
             + corners(path, was)
             + corners(was, path)
     };
-    c.into_iter().min_by_key(changes).unwrap_or_default()
+    let bodies = cc_net::bodies(p, sheet);
+    let price = |path: &Vec<Pt>| (changes(path), cc_net::bodies_crossed(&bodies, path));
+    let best = c
+        .into_iter()
+        .map(|path| (price(&path), path))
+        .min_by_key(|x| x.0);
+    let Some((cost, path)) = best else {
+        return Vec::new();
+    };
+    if cost == (0, 0) {
+        return path;
+    }
+    // Nothing simple fits: look for a way around, and for one that keeps the old path between its ends.
+    let skip: BTreeSet<WireId> = old.iter().map(|o| o.0).collect();
+    let way = |a: Pt, b: Pt| {
+        if a == b {
+            Some(vec![a])
+        } else {
+            cc_net::route_wire(p, sheet, a, b, &skip)
+        }
+    };
+    let mut more = Vec::from_iter(way(a, b));
+    if let [first, .., last] = was
+        && let (Some(mut head), Some(tail)) = (way(a, *first), way(*last, b))
+    {
+        head.extend(was);
+        head.extend(tail);
+        head.dedup();
+        more.push(head);
+    }
+    let more = more.into_iter().map(|path| (price(&path), path));
+    let more = more.min_by_key(|x| x.0).filter(|x| x.0 < cost);
+    more.map_or(path, |x| x.1)
 }
 /// Edits the symbol and pulls the wires attached to it to the new pin positions.
 fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol)) -> Res<Value> {
@@ -332,7 +378,7 @@ fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol
         f(s);
     }
     follow(p, sheet, before, |r| r.symbol == id);
-    let cut = disconnected(p, &nets, sheet, id);
+    let cut = disconnected(p, &nets, sheet, id)?;
     let mut out = json!({});
     if !cut.is_empty() {
         out["disconnected"] = json!(cut);
@@ -370,20 +416,32 @@ pub(crate) fn field_key(key: String) -> String {
 }
 /// Pins of the symbol that lost a pin they were connected to, such as "R1.2 from net out". Moving a part off a pin or
 /// the middle of a wire is allowed, but it is never silent.
-fn disconnected(p: &Project, before: &[cc_net::Net], sheet: SheetId, id: SymbolId) -> Vec<String> {
+fn disconnected(
+    p: &Project,
+    before: &[cc_net::Net],
+    sheet: SheetId,
+    id: SymbolId,
+) -> Res<Vec<String>> {
     let after = cc_net::extract(p).0;
     let name = p.sheets.get(&sheet).and_then(|s| s.symbols.get(&id));
     let name = name.map_or("?", |s| s.designator.as_str());
+    let uses: BTreeMap<SheetId, Use> = (crate::channels::shown(p, sheet)?.into_iter())
+        .map(|u| (u.id, u))
+        .collect();
     let mut out = Vec::new();
     for net in before {
-        for pin in net.pins.iter().filter(|(_, r)| r.symbol == id) {
+        for pin in &net.pins {
+            let Some(u) = uses.get(&pin.0).filter(|u| u.symbol(id) == pin.1.symbol) else {
+                continue;
+            };
             let now = after.iter().find(|n| n.pins.contains(pin));
             if now.is_none_or(|n| net.pins.iter().any(|q| !n.pins.contains(q))) {
-                out.push(format!("{name}.{} from net {}", pin.1.pin, net.name.0));
+                let (suffix, net) = (&u.suffix, &net.name.0);
+                out.push(format!("{name}{suffix}.{} from net {net}", pin.1.pin));
             }
         }
     }
-    out
+    Ok(out)
 }
 /// Pulls wire ends from where the `moved` pins were (`before`) to where they are now. An end whose pin is gone
 /// stays put.
@@ -415,6 +473,9 @@ pub(crate) fn follow(
             }
         }
     }
+    let was: BTreeSet<Pt> = gone.iter().chain(&still).map(|x| x.1).collect();
+    let fresh = at.iter().filter(|x| moved(x.0)).map(|x| *x.1);
+    let fresh: BTreeSet<Pt> = fresh.filter(|q| !was.contains(q)).collect();
     let mut redo = Vec::new();
     for (wid, w) in p.sheets.get(&sheet).iter().flat_map(|s| &s.wires) {
         let end = |r: &Option<PinRef>, old: Option<&Pt>| {
@@ -431,7 +492,7 @@ pub(crate) fn follow(
         }
     }
     for (wid, old, a, b) in redo {
-        let path = elbow(p, sheet, a, b, Some((wid, &old)));
+        let path = elbow_past(p, sheet, a, b, Some((wid, &old)), &fresh);
         if let Some(s) = p.sheets.get_mut(&sheet) {
             if path.len() < 2 {
                 s.wires.remove(&wid);
@@ -483,10 +544,9 @@ fn find_pin(p: &Project, name: &str, field: &str) -> Res<(SheetId, PinRef, Pt)> 
     })
 }
 fn designator_used(p: &Project, d: &str) -> bool {
-    p.sheets
-        .values()
-        .flat_map(|s| s.symbols.values())
-        .any(|s| s.designator == d)
+    // R1_CH2 may also be the name that R1 has in a channel.
+    let used = |p: &Project| p.symbols().any(|x| x.1.designator == d);
+    used(p) || (d.contains('_') && p.has_channels() && used(&p.expanded()))
 }
 pub(crate) fn check_designator(p: &Project, d: &str, field: &str) -> Res<()> {
     if d.trim().is_empty() {
@@ -570,6 +630,15 @@ pub(crate) fn copy_component(p: &mut Project, from: SymbolId, to: &[SymbolId]) {
     } else {
         vec![(from, to.to_vec())]
     };
+    for (from, to) in &pairs {
+        let own = p.channels.get(from).cloned();
+        for id in to {
+            match &own {
+                Some(f) => p.channels.insert(*id, f.clone()),
+                None => p.channels.remove(id),
+            };
+        }
+    }
     for v in p.variants.values_mut() {
         for (from, to) in &pairs {
             let fields = v.fields.get(from).cloned();
@@ -978,11 +1047,15 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         crate::library::run,
         crate::outputs::run,
         crate::panel::run,
+        crate::jobs::run,
         crate::import::run,
         crate::variants::run,
+        crate::finish::run,
         crate::layout::run,
         crate::sim_ops::run,
         crate::channels::run,
+        crate::harness::run,
+        crate::integrity::run,
     ] {
         if let Some(r) = module(id, v, next, access) {
             if id == "board.outline_path" && r.is_ok() {
@@ -1090,7 +1163,16 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                 ));
             }
             let nets = cc_net::extract(next).0;
-            let own = [(sa, ra.clone()), (sb, rb.clone())];
+            // In every channel that shows this sheet.
+            let uses = crate::channels::shown(next, sa)?;
+            let of = |r: &PinRef| -> Vec<(SheetId, PinRef)> {
+                let one = |u: &Use| PinRef {
+                    symbol: u.symbol(r.symbol),
+                    pin: r.pin.clone(),
+                };
+                uses.iter().map(|u| (u.id, one(u))).collect()
+            };
+            let own = [of(&ra), of(&rb)].concat();
             let w = Wire {
                 path: elbow(next, sa, a, b, None),
                 from: Some(ra),
@@ -1105,8 +1187,15 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             // The route is ours, so it must not join a net nobody asked for.
             let net_of = |nets: &[cc_net::Net], pin| nets.iter().position(|n| n.pins.contains(pin));
             let after = cc_net::extract(next).0;
-            let allowed = own.each_ref().map(|p| net_of(&nets, p));
-            let joined = net_of(&after, &own[0]).map_or(&[][..], |i| &after[i].pins);
+            let allowed: BTreeSet<Option<usize>> = own.iter().map(|p| net_of(&nets, p)).collect();
+            let mut joined = BTreeSet::new();
+            for pin in &own {
+                let net = net_of(&after, pin).ok_or_else(|| missing("net of the pins"))?;
+                joined.extend(&after[net].pins);
+            }
+            if allowed.contains(&None) {
+                return Err(missing("net of the pins"));
+            }
             if let Some(i) = joined
                 .iter()
                 .map(|p| net_of(&nets, p))
@@ -1137,6 +1226,10 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                 each(p, &own, |s| {
                     s.fields.insert(q.key.clone(), q.value.clone());
                 });
+                let other = crate::channels::own::hidden(p, &own, &[&q.key]);
+                if !other.is_empty() {
+                    out["different_in_channel"] = json!(other);
+                }
             }
         }
         "schematic.junction" => {
@@ -1275,6 +1368,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         }
         "route.via" => {
             let q: ViaP = parse(v)?;
+            let finish = crate::finish::given(&q.finish)?;
             board(next)?;
             let (size, drill) = cc_drc::Drc::new(next)
                 .limits_for(q.net.as_ref(), F_CU, q.at)
@@ -1306,6 +1400,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                 from: F_CU,
                 to: B_CU,
                 locked: false,
+                finish,
             };
             b.vias.insert(id, via);
             out = json!({"id": id});
@@ -1314,35 +1409,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         "route.pair" => out = tracks::pair(next, parse(v)?)?,
         "route.tune" => out = tracks::tune(next, parse(v)?)?,
         "route.auto" => {
-            let q: Auto = parse(v)?;
-            // The router uses filled zones as connections; one that is not filled would be routed with tracks.
-            let pour = !board(next)?.zones.is_empty();
-            if pour {
-                fill_zones(next, rev)?;
-            }
-            let r = cc_route::autoroute(
-                next,
-                &cc_route::RouteRequest {
-                    scope: q
-                        .nets
-                        .map_or(cc_route::RouteScope::All, cc_route::RouteScope::Nets),
-                    seed: q.seed,
-                    via_cost: 10,
-                    max_passes: 20,
-                },
-                &mut |_| {},
-                cancel,
-            );
-            cancelled(cancel)?;
-            out = json!({"tracks": r.tracks.len(), "vias": r.vias.len(), "failed": r.failed,
-                "open": r.open, "messages": r.messages});
-            let b = board_mut(next)?;
-            b.tracks
-                .extend(r.tracks.into_iter().map(|t| (TrackId::new(), t)));
-            b.vias.extend(r.vias.into_iter().map(|t| (ViaId::new(), t)));
-            if pour {
-                fill_zones(next, rev)?;
-            }
+            out = auto::run(next, parse(v)?, rev, cancel)?;
         }
         "route.unroute" => {
             none()?;
@@ -1386,12 +1453,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             let dir = access.check(&q.path)?;
             let files = cc_fab::gerbers(next).map_err(failed)?;
             let state = outputs::State::of(next, &cc_drc::Drc::new(next), access)?;
-            let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
-            let files = files
-                .into_iter()
-                .map(|(name, bytes)| (dir.join(name), bytes));
-            outputs::write_all(&files.collect::<Vec<_>>(), q.overwrite)?;
-            out = json!({"files": names});
+            out = outputs::write_folder(access, &dir, files, &[], q.overwrite)?;
             state.tell(&mut out);
         }
         "export.kicad_pcb" => out = outputs::kicad(parse(v)?, next, access)?,

@@ -97,13 +97,15 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, _access: &Access) -> Op
 /// The design an output or simulation command works on; `None` if that is the project as it is.
 pub fn output(id: &str, p: &Project) -> Option<Arc<Project>> {
     let sim = id.starts_with("sim.");
-    if !sim && !id.starts_with("export.") {
+    // A job has a variant of its own.
+    if !sim && (!id.starts_with("export.") || id == "export.job") {
         return None;
     }
     // Without changes left it is applied already, or it never had any.
     let v = p.active_variant.and_then(|id| p.variants.get(&id));
     let v = v.filter(|v| !v.not_fitted.is_empty() || !v.fields.is_empty());
-    if v.is_none() && !p.has_channels() {
+    let vias = p.classes.values().any(|c| !c.vias.is_default());
+    if v.is_none() && !p.has_channels() && !vias {
         return None;
     }
     let mut out = p.resolved().into_owned();
@@ -148,6 +150,19 @@ fn set(next: &mut Arc<Project>, q: Set) -> Res<Value> {
     p.variants.entry(id).or_default().name = name.into();
     Ok(json!({ "id": id }))
 }
+pub(crate) fn may_differ<'a>(what: &str, keys: impl Iterator<Item = &'a String>) -> Res<()> {
+    for k in keys {
+        if k.trim().is_empty()
+            || ["dnp", "designator", "footprint"].contains(&k.to_lowercase().as_str())
+        {
+            return Err(bad(
+                "fields",
+                format!("\"{k}\" cannot differ in {what}; use fitted to leave a part out"),
+            ));
+        }
+    }
+    Ok(())
+}
 fn assign(next: &mut Arc<Project>, mut q: Assign) -> Res<Value> {
     q.fields = crate::edit_ops::known_keys(q.fields);
     variant(next, q.id)?;
@@ -157,16 +172,7 @@ fn assign(next: &mut Arc<Project>, mut q: Assign) -> Res<Value> {
     if q.fitted.is_none() && q.fields.is_empty() {
         return Err(bad("fields", "Give fitted or at least one field"));
     }
-    for k in q.fields.keys() {
-        if k.trim().is_empty()
-            || ["dnp", "designator", "footprint"].contains(&k.to_lowercase().as_str())
-        {
-            return Err(bad(
-                "fields",
-                format!("\"{k}\" cannot differ in a variant; use fitted to leave a part out"),
-            ));
-        }
-    }
+    may_differ("a variant", q.fields.keys())?;
     let mut absent = BTreeMap::new();
     // Each channel can differ, so these are the symbols of the channels.
     let flat = next.expanded().into_owned();

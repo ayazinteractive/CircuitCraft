@@ -1,4 +1,5 @@
 mod edits;
+mod routing;
 mod units;
 use super::*;
 use cc_model::*;
@@ -1106,6 +1107,22 @@ fn links_and_foreign_files_are_left_alone() {
         "mine"
     );
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn the_autorouter_takes_an_area_and_improves_what_is_there() {
+    let mut s = Session::new(samples::divider());
+    let corner = |x: f64, y: f64| json!(Pt::mm(x, y));
+    let far = json!([corner(900., 900.), corner(901., 900.), corner(901., 901.)]);
+    let r = run(&mut s, "route.auto", json!({"area": far}));
+    assert_eq!((&r["tracks"], &r["failed"]), (&json!(0), &json!([])));
+    let e = s.execute("route.auto", &json!({"area": [corner(0., 0.)]}));
+    assert_eq!(e.unwrap_err().field.as_deref(), Some("area"));
+    run(&mut s, "route.auto", json!({"via_in_pad": true}));
+    let r = run(&mut s, "route.auto", json!({"improve": true}));
+    assert!(r["removed"]["tracks"].is_u64(), "{r}");
+    let b = s.project().board.as_ref().unwrap();
+    assert!(cc_net::ratsnest(b).is_empty());
 }
 
 #[test]

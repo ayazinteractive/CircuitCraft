@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 params! {
-    SetP { items: Vec<Item>, net: Option<NetName>, width: Option<Nm>, layer: Option<LayerId>, size: Option<Nm>, drill: Option<Nm>, from: Option<LayerId>, to: Option<LayerId> }
+    SetP { items: Vec<Item>, net: Option<NetName>, width: Option<Nm>, layer: Option<LayerId>, size: Option<Nm>, drill: Option<Nm>, from: Option<LayerId>, to: Option<LayerId>, finish: Option<crate::finish::FinishP> }
     ConnectedP { items: Vec<Item>, #[serde(default)] through_pads: bool }
 }
 fn chosen(p: &Project, items: &[Item]) -> Res<Selection> {
@@ -47,6 +47,7 @@ pub fn set(next: &mut Arc<Project>, q: SetP) -> Res<Value> {
         ("drill", q.drill.is_some()),
         ("from", q.from.is_some()),
         ("to", q.to.is_some()),
+        ("finish", q.finish.is_some()),
     ] {
         if given && on.vias.is_empty() {
             return Err(nothing(field, "via"));
@@ -64,6 +65,9 @@ pub fn set(next: &mut Arc<Project>, q: SetP) -> Res<Value> {
         v.drill = q.drill.unwrap_or(v.drill);
         let (a, z) = (q.from.unwrap_or(v.from), q.to.unwrap_or(v.to));
         (v.from, v.to) = (a.min(z), a.max(z));
+        if let Some(q) = &q.finish {
+            q.apply("finish", &mut v.finish)?;
+        }
         v.net = q.net.clone().or(v.net.take());
         if v.from == v.to {
             return Err(bad("to", "A via joins two different copper layers"));

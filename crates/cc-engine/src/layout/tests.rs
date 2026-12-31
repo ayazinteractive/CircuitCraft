@@ -185,6 +185,24 @@ fn a_group_keeps_the_tracks_between_its_parts() {
     }
 }
 #[test]
+fn many_drags_leave_few_tracks() {
+    let mut s = routed();
+    let id = part(board_of(&s), "R1");
+    let first = board_of(&s).tracks.len();
+    let mut n = 0x4242_4242_u64;
+    let mut most = 0;
+    for _ in 0..500 {
+        let by = [0, 1].map(|_| (dice(&mut n) % 9 - 4) * 500_000);
+        let q = json!({"items": [Item::Footprint(id)], "by": Pt::new(by[0], by[1])});
+        s.execute("board.shift", &q).unwrap();
+        most = most.max(board_of(&s).tracks.len());
+    }
+    println!("{first} tracks, at most {most} during 500 drags");
+    assert_eq!(open(board_of(&s)), 0);
+    // 64 without joining; short pieces that turn away stay, since taking them out can cut the next drag.
+    assert!(most <= 2 * first + 8, "{first} {most}");
+}
+#[test]
 fn locked_and_flipped_copper_is_not_left_silently() {
     let mut s = routed();
     let id = part(board_of(&s), "R1");

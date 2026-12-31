@@ -3,15 +3,17 @@ mod board;
 mod bus;
 mod erc;
 mod peers;
+mod wire;
 pub use board::{ratsnest, update_board};
-pub use bus::bus_members;
 use bus::{Bus, Lines};
+pub use bus::{Harnesses, bus_members, group_items, harness_members};
 use cc_geom::{place, strictly_inside};
 use cc_model::*;
 pub use erc::erc;
 pub use peers::other_channels;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
+pub use wire::{bodies, bodies_crossed, route_wire};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Net {
@@ -220,8 +222,8 @@ fn points_inside(
     }
 }
 
-fn bus_name(name: &str, at: Option<Pt>, item: Item) -> Option<Finding> {
-    let why = bus::fault(name)?;
+fn bus_name(all: &Harnesses, name: &str, at: Option<Pt>, item: Item) -> Option<Finding> {
+    let why = bus::fault(all, name)?;
     let message = format!("\"{name}\" is not read as a bus: {why}");
     Some(finding(
         "bus-name",
@@ -230,6 +232,68 @@ fn bus_name(name: &str, at: Option<Pt>, item: Item) -> Option<Finding> {
         at,
         vec![item],
     ))
+}
+
+/// Members of harnesses that lead nowhere, and labels such as `FLASH.SKC` that no harness has.
+fn harness_members_used(
+    buses: &BTreeMap<usize, Bus>,
+    members: &[Member],
+    names: &[(usize, SheetId, String, bool)],
+    dsu: &mut Dsu,
+    findings: &mut Vec<Finding>,
+) {
+    let on = |b: &Bus| match (&b.item, b.port) {
+        (Item::Wire(sheet, _), false) => Some(*sheet),
+        _ => None,
+    };
+    if !buses
+        .values()
+        .any(|b| b.prefix().is_some() && on(b).is_some())
+    {
+        return;
+    }
+    let pins = members.iter().enumerate();
+    let pins = pins.filter(|m| matches!(m.1, Member::Pin(..)));
+    let live: HashSet<usize> = pins.map(|m| dsu.find(m.0)).collect();
+    let mut known: HashMap<(SheetId, &str), HashSet<&str>> = HashMap::new();
+    let mut told: HashSet<usize> = HashSet::new();
+    for b in buses.values() {
+        let (Some(prefix), Some(sheet)) = (b.prefix(), on(b)) else {
+            continue;
+        };
+        let all = b.members.iter().map(|m| m.0.as_str());
+        known.entry((sheet, prefix)).or_default().extend(all);
+        let open = b.members.iter().filter(|m| {
+            let net = dsu.find(m.1);
+            !live.contains(&net) && told.insert(net)
+        });
+        let open: Vec<&str> = open.map(|m| b.short(&m.0)).collect();
+        if !open.is_empty() {
+            findings.push(finding(
+                "harness-member-missing",
+                Severity::Warning,
+                format!("Nothing is connected to {} of {}", open.join(", "), b.name),
+                None,
+                vec![b.item.clone()],
+            ));
+        }
+    }
+    for (m, sheet, name, _) in names.iter().filter(|n| n.3 && !n.2.contains(['{', '['])) {
+        let ends = name.match_indices('.').map(|x| &name[..x.0]);
+        let own: Vec<_> = ends.filter_map(|p| known.get(&(*sheet, p))).collect();
+        if let (false, Some(Member::Wire(s, w))) = (
+            own.is_empty() || own.iter().any(|x| x.contains(name.as_str())),
+            members.get(*m),
+        ) {
+            findings.push(finding(
+                "harness-member-unknown",
+                Severity::Warning,
+                format!("The harness has no member {name}"),
+                None,
+                vec![Item::Wire(*s, *w)],
+            ));
+        }
+    }
 }
 
 /// `Repeat(IN)`: the name inside the channels and the bus outside.
@@ -327,6 +391,7 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
     (nets, at_the_drawing(p, findings))
 }
 fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
+    let harnesses = &p.harnesses;
     let mut findings = Vec::new();
     let tree = tree(p, &mut findings);
     let mut members = Vec::new();
@@ -390,7 +455,7 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
             let name = w.net_name.as_deref().map_or("", str::trim);
             members.push(Member::Wire(sid, id));
             let mut lines = &mut plain;
-            if let Some(all) = bus_members(name) {
+            if let Some(all) = bus_members(harnesses, name) {
                 lines = &mut thick;
                 let mut node = |n: String| {
                     let m = *virtual_of.entry(n.clone()).or_insert_with(|| {
@@ -404,6 +469,7 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
                     name,
                     members: all.into_iter().map(&mut node).collect(),
                     port: false,
+                    harness: bus::holds_harness(harnesses, name),
                     item: Item::Wire(sid, id),
                 };
                 buses.insert(m, bus);
@@ -414,7 +480,7 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
             if !name.is_empty() {
                 names.push((m, sid, name.into(), true));
                 let at = w.path.first().copied();
-                findings.extend(bus_name(name, at, Item::Wire(sid, id)));
+                findings.extend(bus_name(harnesses, name, at, Item::Wire(sid, id)));
             }
         }
         // The bus that the channels of a repeated box share at a port: (its place, the first of its members).
@@ -424,7 +490,7 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
                 for (name, at) in &c.ports {
                     let name = name.trim();
                     if let Some((own, bus)) = repeated(name, c.channel)
-                        && bus_members(own).is_none()
+                        && bus_members(harnesses, own).is_none()
                     {
                         let item = Item::Sheet(sid, c.sheet);
                         let (n, of) = c.channel.unwrap_or_default();
@@ -437,6 +503,7 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
                                 name,
                                 members: of.collect(),
                                 port: true,
+                                harness: false,
                                 item,
                             };
                             buses.insert(m, bus);
@@ -449,8 +516,8 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
                     ports.push((m, sid, c.sheet, name, *at));
                     members.push(Member::Port);
                     let item = Item::Sheet(sid, c.sheet);
-                    findings.extend(bus_name(name, Some(*at), item.clone()));
-                    let Some(all) = bus_members(name) else {
+                    findings.extend(bus_name(harnesses, name, Some(*at), item.clone()));
+                    let Some(all) = bus_members(harnesses, name) else {
                         plain.points.push((*at, m));
                         continue;
                     };
@@ -461,6 +528,7 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
                         name,
                         members: all.into_iter().zip(first..).collect(),
                         port: true,
+                        harness: bus::holds_harness(harnesses, name),
                         item,
                     };
                     buses.insert(m, bus);
@@ -494,12 +562,11 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
         let (Some(a), Some(b)) = (buses.get(b), buses.get(x)) else {
             return true;
         };
-        match bus::pair(a, b) {
-            Ok(all) => joins.extend(all),
-            Err((code, why)) => {
-                let both = vec![a.item.clone(), b.item.clone()];
-                findings.push(finding(code, Severity::Error, why, Some(*at), both));
-            }
+        let (all, fault) = bus::pair(a, b);
+        joins.extend(all);
+        if let Some((code, severity, why)) = fault {
+            let both = vec![a.item.clone(), b.item.clone()];
+            findings.push(finding(code, severity, why, Some(*at), both));
         }
         false
     });
@@ -572,6 +639,7 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
     for (a, b) in joins {
         dsu.union(a, b);
     }
+    harness_members_used(&buses, &members, &names, &mut dsu, &mut findings);
     // Shown names: global ones as written, the others behind the name of their sheet.
     let mut taken = HashSet::new();
     let prefix: HashMap<SheetId, String> = p
@@ -640,10 +708,15 @@ fn flat_nets(p: &Project) -> (Vec<Net>, Vec<Finding>) {
         let (code, why) = match here.and_then(|n| n.first()) {
             Some(n) => (
                 "bus-member-missing",
-                format!(
-                    "Bus {} has no member {n}; a net with that name touches it",
-                    bus.name
-                ),
+                match bus.members.iter().find(|m| bus.short(&m.0) == n) {
+                    Some((full, _)) => {
+                        format!("{n} touches {}; call it {full} to join it", bus.name)
+                    }
+                    None => format!(
+                        "Bus {} has no member {n}; a net with that name touches it",
+                        bus.name
+                    ),
+                },
             ),
             None => (
                 "bus-plain-net",

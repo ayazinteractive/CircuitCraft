@@ -687,3 +687,284 @@ fn a_repeated_port_has_one_net_in_each_channel_and_a_shared_one_has_none() {
     assert_eq!(others("VPS"), Value::Null);
     assert_eq!(others("0"), Value::Null);
 }
+fn cell(s: &mut Session, name: &str) -> String {
+    let csv = ok(s, "export.bom", json!({}))["csv"].clone();
+    let csv = csv.as_str().unwrap().to_owned();
+    let line = csv.lines().find(|l| l.contains(name));
+    line.unwrap_or_else(|| panic!("{name}: {csv}")).to_owned()
+}
+#[test]
+fn one_channel_differs_without_a_variant() {
+    let (mut s, sheet) = channels();
+    let drawn = s.project().sheets.clone();
+    let q = json!({"symbols": ["R2_CH3"], "fields": {"value": "22k", "MPN": "X-3"}});
+    ok(&mut s, "channel.assign", q);
+    let q = json!({"symbols": ["C1_CH1"], "fitted": false});
+    ok(&mut s, "channel.assign", q);
+    assert_eq!(s.project().sheets, drawn, "the drawing stays");
+    let line = cell(&mut s, "22k");
+    assert!(line.contains("R2_CH3") && !line.contains("R2_CH1") && line.contains("X-3"));
+    assert!(cell(&mut s, "C1_CH1").contains(",no"));
+    assert!(!cell(&mut s, "C1_CH2").contains(",no"));
+    let deck = ok(&mut s, "sim.deck", json!({}))["deck"].to_string();
+    assert!(deck.contains("22k") && deck.contains("100k"), "{deck}");
+    if cc_spice::version().is_some() {
+        let v = figures(&mut s);
+        assert!((v["v(out3)"] + 0.066).abs() < 1e-3, "{v:?}");
+        assert!((v["v(out2)"] + 0.2).abs() < 1e-3, "{v:?}");
+    }
+    // An edit of the drawing says which channel keeps its own.
+    let q = json!({"ids": ["R2"], "fields": {"value": "47k"}});
+    let out = ok(&mut s, "schematic.set_fields", q);
+    assert_eq!(out["different_in_channel"], json!(["R2_CH3"]));
+    assert!(cell(&mut s, "R2_CH3").contains("22k") && cell(&mut s, "R2_CH4").contains("47k"));
+    // A variant goes on top of it.
+    let id = ok(&mut s, "variant.set", json!({"name": "V"}))["id"].clone();
+    let q = json!({"id": id, "symbols": ["R2_CH3"], "fields": {"value": "1k"}});
+    ok(&mut s, "variant.assign", q);
+    let q = json!({"id": id, "symbols": ["C1_CH1"], "fitted": true});
+    ok(&mut s, "variant.assign", q);
+    ok(&mut s, "variant.activate", json!({"id": id}));
+    assert!(cell(&mut s, "R2_CH3").contains("1k") && !cell(&mut s, "C1_CH1").contains(",no"));
+    ok(&mut s, "variant.activate", json!({"id": null}));
+
+    let dir = std::env::temp_dir().join(format!("cc-own-{}", std::process::id()));
+    io::save(s.project(), &dir).unwrap();
+    assert_eq!(io::load(&dir).unwrap(), **s.project());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // The value of the drawing is no difference.
+    let q = json!({"symbols": ["R2_CH3"], "fields": {"value": "47k", "MPN": null}});
+    ok(&mut s, "channel.assign", q);
+    let q = json!({"symbols": ["C1_CH1"], "fitted": true});
+    ok(&mut s, "channel.assign", q);
+    assert!(s.project().channels.is_empty());
+    // It goes with its channel, and into the drawing when only that channel is left.
+    for d in ["R1_CH1", "R1_CH3"] {
+        let q = json!({"symbols": [d], "fields": {"value": "5k"}});
+        ok(&mut s, "channel.assign", q);
+    }
+    let q = json!({"sheet": sheet, "channels": 2});
+    ok(&mut s, "schematic.sheet_set", q);
+    assert_eq!(s.project().channels.len(), 1);
+    let q = json!({"sheet": sheet, "channels": 1});
+    ok(&mut s, "schematic.sheet_set", q);
+    assert!(s.project().channels.is_empty());
+    assert!(cell(&mut s, "R1").contains("5k"));
+    ok(&mut s, "edit.undo", json!({}));
+    for q in [
+        json!({"symbols": ["R1_CH1"], "fields": {"designator": "R9"}}),
+        json!({"symbols": ["R1"], "fields": {"value": "1"}}),
+        json!({"symbols": ["V1"], "fields": {"value": "1"}}),
+        json!({"symbols": ["R1_CH1"]}),
+    ] {
+        no(&mut s, "channel.assign", q);
+    }
+}
+type Unchanged = (
+    BTreeSet<Vec<String>>,
+    String,
+    Vec<(FootprintId, String, Pt)>,
+    usize,
+    usize,
+);
+/// What a separated channel must not change: the net list by name, the parts list, and the board.
+fn whole(s: &mut Session) -> Unchanged {
+    let bom = ok(s, "export.bom", json!({}))["csv"].to_string();
+    let nets = netlist(s);
+    let b = s.project().board.as_ref().unwrap();
+    let parts = b.footprints.iter();
+    let parts = parts
+        .map(|(k, f)| (*k, f.designator.clone(), f.at))
+        .collect();
+    (nets, bom, parts, b.tracks.len(), cc_net::ratsnest(b).len())
+}
+#[test]
+fn a_channel_gets_a_sheet_of_its_own_and_the_board_stays() {
+    let (mut s, sheet) = channels();
+    ok(&mut s, "board.update_from_schematic", json!({}));
+    let q = json!({"symbols": ["R2_CH2"], "fields": {"value": "22k"}});
+    ok(&mut s, "channel.assign", q);
+    ok(
+        &mut s,
+        "board.outline",
+        json!({"width": 100_000_000, "height": 80_000_000}),
+    );
+    for (name, x) in [("U1", 15.0), ("R1", 8.0), ("R2", 24.0), ("C1", 30.0)] {
+        for (n, y) in [(1, 15.0), (2, 35.0)] {
+            let q = json!({"id": format!("{name}_CH{n}"), "to": Pt::mm(x, y)});
+            ok(&mut s, "board.move", q);
+        }
+    }
+    let q = json!({"nets": ["CH2/FB", "OUT2", "CH1/FB"]});
+    ok(&mut s, "route.auto", q);
+    let before = whole(&mut s);
+    assert!(before.3 > 0);
+    for (name, left) in [("CH2", 3), ("CH1", 2), ("CH4", 1)] {
+        let old = s.project().clone();
+        let out = ok(&mut s, "channel.separate", json!({"channel": name}));
+        assert_eq!(out["name"], name);
+        assert_eq!(whole(&mut s), before, "{name}");
+        let again = ok(&mut s, "board.update_from_schematic", json!({}));
+        assert_eq!(again["changes"], json!([]), "{name}");
+        let uses = s.project().uses();
+        assert_eq!(uses.iter().filter(|u| u.drawing == sheet).count(), left);
+        ok(&mut s, "edit.undo", json!({}));
+        assert_eq!(**s.project(), *old);
+        ok(&mut s, "edit.redo", json!({}));
+        let errors = ok(&mut s, "erc.run", json!({}))["findings"].clone();
+        let errors = errors.as_array().unwrap().iter();
+        assert_eq!(errors.filter(|f| f["severity"] == "Error").count(), 0);
+    }
+    assert!(s.project().channels.is_empty());
+    let text = no(&mut s, "channel.separate", json!({"channel": "CH3"}));
+    assert!(text.contains("only channel"), "{text}");
+    // It is alone now: an edit of it reaches nothing else.
+    let q = json!({"ids": ["R2_CH4"], "fields": {"value": "9k"}});
+    ok(&mut s, "schematic.set_fields", q);
+    let line = cell(&mut s, "9k");
+    assert!(line.contains("R2_CH4") && !line.contains("CH3"), "{line}");
+    let text = no(&mut s, "channel.separate", json!({"channel": "XX"}));
+    assert!(text.contains("CH3"), "{text}");
+}
+/// Random designs of sheets in sheets, repeated and used again, taken apart one by one.
+#[test]
+fn random_designs_are_taken_apart_without_a_change() {
+    let mut seed = 11u64;
+    let mut random = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 33) % n) as i64
+    };
+    let (mut done, mut refused) = (0, BTreeMap::<String, usize>::new());
+    for round in 0..12 {
+        let mut s = Session::new(Project::default());
+        ok(&mut s, "project.new", json!({}));
+        let root = json!(s.project().root);
+        let mut parts = 0;
+        let mut fill = |s: &mut Session, sheet: &Value| {
+            for net in ["A", "B", "C", "A"] {
+                parts += 1;
+                let name = format!("R{parts}");
+                let q = json!({"part": "R", "designator": name, "value": "1k",
+                    "at": at(100 + 20 * parts, 60), "sheet": sheet});
+                ok(s, "schematic.place", q);
+                ok(
+                    s,
+                    "schematic.net",
+                    json!({"name": net, "pins": [format!("{name}.1")]}),
+                );
+                let q = json!({"name": "GND", "pins": [format!("{name}.2")]});
+                ok(s, "schematic.net", q);
+            }
+        };
+        fill(&mut s, &root);
+        let mut sheets = vec![root];
+        let mut y = 0;
+        for k in 0..3 {
+            let up = sheets[random(sheets.len() as u64) as usize].clone();
+            y += 30;
+            let q =
+                json!({"name": format!("S{k}"), "at": at(0, y), "size": at(20, 20), "parent": up});
+            let id = ok(&mut s, "schematic.sheet_add", q)["id"].clone();
+            fill(&mut s, &id);
+            let mut boxes = vec![(id.clone(), up)];
+            if random(2) == 0 {
+                // The same drawing on another sheet; one inside itself is refused.
+                let up = sheets[random(sheets.len() as u64) as usize].clone();
+                y += 30;
+                let q = json!({"name": format!("T{k}"), "at": at(0, y), "size": at(20, 20), "parent": up, "same_as": id});
+                boxes.push((ok(&mut s, "schematic.sheet_add", q)["id"].clone(), up));
+            }
+            for (id, up) in boxes {
+                let n = [1, 1, 2, 3][random(4) as usize];
+                let q = json!({"sheet": id, "channels": n});
+                ok(&mut s, "schematic.sheet_set", q);
+                let p = s.project();
+                let own: SheetId = serde_json::from_value(id.clone()).unwrap();
+                let mut all = p.sheets.values().flat_map(|x| &x.children);
+                let top = all.find(|c| c.sheet == own).unwrap().at;
+                let top = top.y.0 / 1_270_000;
+                for (i, name) in ["A", "B"].iter().enumerate() {
+                    let bus = n > 1 && random(2) == 0;
+                    let port = if bus {
+                        format!("Repeat({name})")
+                    } else {
+                        (*name).into()
+                    };
+                    let to = at(0, top + 3 + 5 * i as i64);
+                    let q = json!({"sheet": id, "name": port, "at": to});
+                    ok(&mut s, "schematic.sheet_port", q);
+                    let wire = if bus {
+                        format!("{name}[1..{n}]")
+                    } else {
+                        ["A", "B", "C", ""][random(4) as usize].into()
+                    };
+                    let q = json!({"sheet": up, "net_name": wire,
+                        "path": [to, at(-10, top + 3 + 5 * i as i64)]});
+                    ok(&mut s, "schematic.wire", q);
+                }
+            }
+            sheets.push(id);
+        }
+        ok(&mut s, "board.update_from_schematic", json!({}));
+        let names: Vec<String> = {
+            let flat = s.project().expanded().into_owned();
+            let all = flat.symbols().map(|x| x.1.designator.clone());
+            all.filter(|d| d.starts_with('R') && d.contains('_'))
+                .collect()
+        };
+        for d in names.iter().step_by(3) {
+            let q = json!({"symbols": [d], "fields": {"value": format!("{}k", 2 + random(5))}});
+            ok(&mut s, "channel.assign", q);
+        }
+        let before = whole(&mut s);
+        let mut open = true;
+        while open {
+            open = false;
+            let uses = s.project().uses();
+            for u in uses.iter().filter(|u| !u.suffix.is_empty()) {
+                match s.execute("channel.separate", &json!({"channel": u.name})) {
+                    Ok(_) => {
+                        assert_eq!(whole(&mut s), before, "{round} {}", u.name);
+                        io::check_tree(s.project()).unwrap();
+                        done += 1;
+                        open = true;
+                        break;
+                    }
+                    Err(e) => {
+                        let known = ["is inside", "only channel", "without a wire", "would lose"];
+                        let why = known.iter().find(|w| e.message.contains(**w));
+                        let why =
+                            why.unwrap_or_else(|| panic!("{round} {}: {}", u.name, e.message));
+                        *refused.entry(why.to_string()).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("{done} {refused:?}");
+    assert!(done > 30, "{done} {refused:?}");
+}
+#[test]
+fn a_class_on_the_outer_net_of_one_use_names_that_of_the_other() {
+    let (mut s, sheet) = high_voltage();
+    let q = json!({"name": "CH B", "at": at(60, 20), "same_as": sheet});
+    let other = ok(&mut s, "schematic.sheet_add", q)["id"].clone();
+    for (id, x, wire) in [(&sheet, 20, "VIN1"), (&other, 60, "VIN2")] {
+        let q = json!({"sheet": id, "name": "HV", "at": at(x, 25)});
+        ok(&mut s, "schematic.sheet_port", q);
+        let q = json!({"path": [at(x, 25), at(x - 10, 25)], "net_name": wire});
+        ok(&mut s, "schematic.wire", q);
+    }
+    let q = json!({"name": "In", "nets": ["VIN1"], "limits": {"clearance": 1_000_000}});
+    let out = ok(&mut s, "class.set", q);
+    assert_eq!(out["not_in_other_channels"], json!([["VIN2"]]));
+    let id = &out["id"];
+    let q = json!({"id": id, "name": "In", "nets": ["VIN1", "VIN2"], "limits": {"clearance": 1_000_000}});
+    assert_eq!(
+        ok(&mut s, "class.set", q)["not_in_other_channels"],
+        Value::Null
+    );
+}

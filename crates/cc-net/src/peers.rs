@@ -106,6 +106,10 @@ impl<'a> Peers<'a> {
     }
     /// The net that is in the use `to` what this one is in the use `from`.
     fn moved(&self, from: usize, to: usize, net: usize) -> Option<usize> {
+        self.there(from, to, net).filter(|n| self.owns(to, *n))
+    }
+    /// The same, also for a net that reaches out of the use.
+    fn there(&self, from: usize, to: usize, net: usize) -> Option<usize> {
         let touched = self.touched[net].iter();
         let (here, mark, steps) = touched
             .filter_map(|(t, mark)| {
@@ -120,8 +124,7 @@ impl<'a> Peers<'a> {
             let u = &self.uses[i];
             there = *self.child.get(&(there, u.parent?.1, u.number))?;
         }
-        let found = *self.at.get(&(there, mark.clone()))?;
-        self.owns(to, found).then_some(found)
+        self.at.get(&(there, mark.clone())).copied()
     }
     /// The same nets in the next channel after `from` that has them.
     fn next(&self, from: usize, nets: &[usize]) -> Option<Vec<usize>> {
@@ -149,6 +152,25 @@ impl<'a> Peers<'a> {
             })
             .collect()
         })
+    }
+    /// Nets outside that go into the other uses of a sheet where this one goes into one of them, such as VIN2 for VIN1.
+    /// Whether they are alike is for the user to say: a class does not follow them.
+    fn outer(&self, net: usize) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        if self.nets[net].is_ground {
+            return out;
+        }
+        for t in self.touched[net].keys() {
+            for from in self.way(*t) {
+                let Some(same) = self.same.get(&self.uses[from].drawing) else {
+                    continue;
+                };
+                let others = same.iter().filter(|to| **to != from);
+                out.extend(others.filter_map(|to| self.there(from, *to, net)));
+            }
+        }
+        out.retain(|n| *n != net && !self.nets[*n].is_ground);
+        out
     }
     /// These nets and the same ones of every other channel; `None` when there are too many.
     fn all(&self, names: &[NetName]) -> Option<BTreeSet<Names>> {
@@ -244,6 +266,14 @@ pub fn other_channels(p: &Project, scopes: &[Vec<NetName>]) -> Vec<Vec<NetName>>
         for x in peers.all(names).into_iter().flatten() {
             if done.insert(sorted(x.clone())) {
                 out.push(x);
+            }
+        }
+        for net in names.iter().filter_map(|n| peers.by_name.get(n)) {
+            for n in peers.outer(*net) {
+                let n = vec![nets[n].name.clone()];
+                if names.len() == 1 && done.insert(n.clone()) {
+                    out.push(n);
+                }
             }
         }
     }

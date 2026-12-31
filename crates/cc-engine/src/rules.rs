@@ -8,7 +8,7 @@ use std::sync::Arc;
 params! {
     RuleSet { id: Option<RuleId>, name: String, scope: Scope, limits: Limits }
     RuleP { id: RuleId }
-    ClassSet { id: Option<ClassId>, name: String, nets: Vec<NetName>, limits: Limits }
+    ClassSet { id: Option<ClassId>, name: String, nets: Vec<NetName>, limits: Limits, vias: Option<crate::finish::FinishP> }
     ClassP { id: ClassId }
 }
 /// The trimmed name, if it is not empty and nobody else uses it.
@@ -179,12 +179,17 @@ pub fn set_class(next: &mut Arc<Project>, q: ClassSet) -> Res<Value> {
     let id = q.id.unwrap_or_else(ClassId::new);
     // An imported value that only new copper gets stays one until it is changed.
     let old = next.classes.get(&id);
+    let mut vias = old.map(|c| c.vias).unwrap_or_default();
+    if let Some(q) = &q.vias {
+        q.apply("vias", &mut vias)?;
+    }
     let class = NetClass {
         soft_width: old.is_some_and(|c| c.soft_width && c.limits.width == q.limits.width),
         soft_via: old.is_some_and(|c| c.soft_via && c.limits.via == q.limits.via),
         name,
         nets: q.nets,
         limits: q.limits,
+        vias,
     };
     let scopes: Vec<_> = class.nets.iter().map(|n| vec![n.clone()]).collect();
     let nets: Vec<_> = class.nets.iter().collect();

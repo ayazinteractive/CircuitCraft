@@ -19,6 +19,22 @@ pub struct Clip {
     sheets: BTreeMap<SheetId, Sheet>,
     parts: BTreeMap<PartId, Part>,
     board: Board,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    harnesses: cc_net::Harnesses,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    own: Vec<Own>,
+}
+/// What a part has of its own in one channel.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Own {
+    /// The use of the copied sheet, whether it is the first, and the way down from it: boxes with their channel.
+    on: SheetId,
+    first: bool,
+    way: Vec<(usize, u16)>,
+    /// As it is drawn.
+    symbol: SymbolId,
+    fields: BTreeMap<String, String>,
 }
 pub enum Spot {
     /// Where the top left corner goes.
@@ -70,6 +86,8 @@ fn pick(p: &Project, items: &[Item]) -> Res<Clip> {
         sheets: BTreeMap::new(),
         parts: BTreeMap::new(),
         board: Board::default(),
+        harnesses: BTreeMap::new(),
+        own: Vec::new(),
     };
     if let Some((k, on)) = sel.sheets.iter().next()
         && let Some(s) = p.sheets.get(k)
@@ -102,6 +120,15 @@ fn pick(p: &Project, items: &[Item]) -> Res<Clip> {
             }
         }
         clip.sheet = out;
+        clip.own = own_values(p, *k, on);
+        let inside = Project {
+            sheets: (clip.sheets.iter().map(|(k, s)| (*k, s.clone())))
+                .chain([(*k, clip.sheet.clone())])
+                .collect(),
+            harnesses: p.harnesses.clone(),
+            ..Default::default()
+        };
+        clip.harnesses = crate::harness::in_use(&inside);
     }
     let symbols = clip.sheets.values().chain([&clip.sheet]);
     for y in symbols.flat_map(|s| s.symbols.values()) {
@@ -139,6 +166,44 @@ fn pick(p: &Project, items: &[Item]) -> Res<Clip> {
         ));
     }
     Ok(clip)
+}
+/// Boxes are counted as they are in the clip: only the copied ones.
+fn own_values(p: &Project, sheet: SheetId, on: &shift::Picked) -> Vec<Own> {
+    let mut out = Vec::new();
+    if p.channels.is_empty() {
+        return out;
+    }
+    let children = p.sheets.get(&sheet).map_or(&[][..], |s| &s.children);
+    let copied = children.iter().enumerate();
+    let copied = copied.filter(|c| on.boxes.contains(&c.1.sheet));
+    let place: BTreeMap<usize, usize> = copied.enumerate().map(|(i, c)| (c.0, i)).collect();
+    let uses = p.uses();
+    for (n, top) in uses.iter().filter(|u| u.drawing == sheet).enumerate() {
+        for (mut way, u) in crate::channels::below(&uses, top.id) {
+            if let Some(first) = way.first_mut() {
+                let Some(i) = place.get(&first.0) else {
+                    continue;
+                };
+                first.0 = *i;
+            }
+            let drawn = p.sheets.get(&u.drawing);
+            for k in drawn.iter().flat_map(|s| s.symbols.keys()) {
+                if way.is_empty() && !on.symbols.contains(k) {
+                    continue;
+                }
+                if let Some(f) = p.channels.get(&u.symbol(*k)) {
+                    out.push(Own {
+                        on: top.id,
+                        first: n == 0,
+                        way: way.clone(),
+                        symbol: *k,
+                        fields: f.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 fn part_of<K: Ord + Copy, V: Clone>(
     all: &BTreeMap<K, V>,
@@ -216,6 +281,8 @@ pub fn paste(
 ) -> Res<Value> {
     // The clip as a project of its own: its bounds and its sheet tree are read with the same code.
     let mut clip = clip;
+    crate::harness::adopt(next, std::mem::take(&mut clip.harnesses))?;
+    let own = std::mem::take(&mut clip.own);
     let inside: BTreeSet<SheetId> = clip.sheets.keys().copied().collect();
     // Another use of a sheet that is not in the clip stays one, if that sheet is here.
     let mut again: BTreeMap<SheetId, SheetId> = BTreeMap::new();
@@ -277,6 +344,12 @@ pub fn paste(
     let mut names = Names::default();
     let symbols = p.sheets.values().flat_map(|s| s.symbols.values());
     names.used.extend(symbols.map(|y| y.designator.clone()));
+    let flat = p.expanded();
+    // R1_CH2 may also be the name that R1 has in a channel.
+    names
+        .used
+        .extend(flat.symbols().map(|x| x.1.designator.clone()));
+    drop(flat);
     let placed = p.board.iter().flat_map(|b| b.footprints.values());
     for f in placed {
         names.used.insert(f.designator.clone());
@@ -337,6 +410,7 @@ pub fn paste(
                 return Err(wrong("Two symbols have the same id"));
             }
         }
+        let boxes = p.sheets.get(&target).map_or(0, |s| s.children.len());
         let mut fresh: BTreeMap<SheetId, SheetId> = BTreeMap::new();
         for (old, of) in again {
             if let Some(new) = sheet_ids.get(&old) {
@@ -350,6 +424,7 @@ pub fn paste(
                 p.sheets.entry(id).or_insert(Sheet {
                     name: s.name,
                     paper: s.paper,
+                    apart: s.apart,
                     same_as: match s.same_as {
                         Some(of) => sheet_ids.get(&of).copied(),
                         None => fresh.get(&id).copied(),
@@ -397,6 +472,27 @@ pub fn paste(
             to.no_connects.extend(s.no_connects);
         }
         p.check_channels().map_err(wrong)?;
+        let uses = if own.is_empty() { Vec::new() } else { p.uses() };
+        for top in uses.iter().filter(|u| u.drawing == target) {
+            let below = crate::channels::below(&uses, top.id);
+            // The same channel has its own values; in another place the first one is the pattern.
+            let known = own.iter().any(|x| x.on == top.id);
+            for x in &own {
+                if x.on != top.id && (known || !x.first || x.way.is_empty()) {
+                    continue;
+                }
+                let mut way = x.way.clone();
+                if let Some(first) = way.first_mut() {
+                    first.0 = first.0.saturating_add(boxes);
+                }
+                let Some(u) = below.get(&way) else { continue };
+                let id = symbol_ids.get(&x.symbol).map_or(x.symbol, |k| k.0);
+                let there = p.sheets.get(&u.drawing);
+                if there.is_some_and(|s| s.symbols.contains_key(&id)) {
+                    p.channels.insert(u.symbol(id), x.fields.clone());
+                }
+            }
+        }
     }
     if sel.on_board()
         && let Some(mut b) = from.board

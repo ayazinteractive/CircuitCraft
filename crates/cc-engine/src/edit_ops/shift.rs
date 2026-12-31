@@ -1,6 +1,6 @@
 //! Moving a selection. Wires to the rest of the sheet stay attached, and no net is joined or cut.
 use super::*;
-use crate::run::{GRID, MAX_POINT, elbow, on_wire, pins};
+use crate::run::{GRID, MAX_POINT, elbow, elbow_past, on_wire, pins};
 
 /// Items of one sheet.
 #[derive(Default)]
@@ -396,6 +396,11 @@ fn shift_sheet(p: &mut Project, sheet: SheetId, on: &Picked, by: Pt, tidy: bool)
             w.path = path;
         }
     };
+    let fresh = moving
+        .iter()
+        .map(|q| *q + by)
+        .filter(|q| !moving.contains(q));
+    let fresh: BTreeSet<Pt> = fresh.filter(|q| !fixed.contains(q)).collect();
     for (id, old) in &theirs {
         let (Some(a), Some(b)) = (old.first(), old.last()) else {
             continue;
@@ -403,7 +408,7 @@ fn shift_sheet(p: &mut Project, sheet: SheetId, on: &Picked, by: Pt, tidy: bool)
         let end = |q: &Pt| if pull.contains(q) { *q + by } else { *q };
         if pull.contains(a) || pull.contains(b) {
             let path = if tidy {
-                elbow(p, sheet, end(a), end(b), Some((*id, old)))
+                elbow_past(p, sheet, end(a), end(b), Some((*id, old)), &fresh)
             } else {
                 let own = Some((*id, &[][..]));
                 let mut path = elbow(p, sheet, end(a), *a, own);

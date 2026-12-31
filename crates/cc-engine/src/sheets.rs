@@ -1,5 +1,6 @@
 //! Child sheets, their ports and net names.
 use crate::CommandError;
+use crate::channels::own;
 use crate::edit_ops::shift;
 use crate::rules::free_name;
 use crate::run::{GRID, Res, bad, missing, params, sheet_mut};
@@ -92,6 +93,7 @@ pub fn add(next: &mut Arc<Project>, q: SheetAdd) -> Res<Value> {
 }
 pub fn port(next: &mut Arc<Project>, q: PortP) -> Res<Value> {
     let p = Arc::make_mut(next);
+    let harnesses = &p.harnesses;
     let r = p
         .sheets
         .values_mut()
@@ -102,7 +104,8 @@ pub fn port(next: &mut Arc<Project>, q: PortP) -> Res<Value> {
     if q.name.contains("Repeat(") {
         let own = (q.name.trim().strip_prefix("Repeat(")).and_then(|n| n.strip_suffix(')'));
         if r.repeat == 0
-            || own.is_none_or(|n| n.trim().is_empty() || cc_net::bus_members(n).is_some())
+            || own
+                .is_none_or(|n| n.trim().is_empty() || cc_net::bus_members(harnesses, n).is_some())
         {
             return Err(bad(
                 "name",
@@ -148,16 +151,16 @@ pub fn set(next: &mut Arc<Project>, q: SheetSet) -> Res<Value> {
             .ok_or_else(|| missing("sheet"))?
             .name = name;
     }
+    let mut out = json!({});
     if let Some(n) = q.channels {
         if !(1..=MAX_REPEAT).contains(&n) {
             return Err(bad("channels", format!("From 1 to {MAX_REPEAT} channels")));
         }
-        let r = box_of(p, q.sheet)?;
-        r.repeat = if n == 1 { 0 } else { n };
+        out = own::set_count(p, q.sheet, n)?;
         p.check_channels().map_err(|m| bad("channels", m))?;
     }
     if q.at.is_none() && q.size.is_none() {
-        return Ok(json!({}));
+        return Ok(out);
     }
     // Moving the box takes its wires along, like any other move.
     let at = box_of(p, q.sheet)?.at;
@@ -187,13 +190,16 @@ pub fn set(next: &mut Arc<Project>, q: SheetSet) -> Res<Value> {
         *port = at + Pt { x, y };
     }
     r.size = size;
-    // A port that followed an edge may have left its wire.
-    Ok(match shift::mixed(&cc_net::extract(p).0, &nets) {
-        Some((i, _)) => {
-            json!({ "disconnected": [format!("sheet box from net {}", nets[i].name.0)] })
-        }
-        None => json!({}),
-    })
+    // A port that followed an edge may have left its wire, or arrived on another one.
+    let after = cc_net::extract(p).0;
+    if let Some((i, _)) = shift::mixed(&after, &nets) {
+        out["disconnected"] = json!([format!("sheet box from net {}", nets[i].name.0)]);
+    }
+    if let Some((_, all)) = shift::mixed(&nets, &after) {
+        let names: Vec<&NetName> = all.into_iter().map(|i| &nets[i].name).collect();
+        out["joined"] = json!(names);
+    }
+    Ok(out)
 }
 pub fn delete_port(next: &mut Arc<Project>, q: PortDelete) -> Res<Value> {
     let r = box_of(Arc::make_mut(next), q.sheet)?;
@@ -233,14 +239,20 @@ pub fn rename_net(next: &mut Arc<Project>, q: NetRename) -> Res<Value> {
     if !name.is_empty() {
         free_name("name", name, std::iter::empty())?;
         let nets = cc_net::extract(next).0;
-        let own = nets.iter().find(|n| n.wires.contains(&(q.sheet, q.wire)));
-        labels.extend(
-            own.iter()
-                .flat_map(|n| &n.wires)
-                .filter(|(s, _)| *s == q.sheet)
-                .map(|x| x.1)
-                .filter(|w| sheet.wires.get(w).is_some_and(|w| w.net_name.is_some())),
-        );
+        let uses = crate::channels::shown(next, q.sheet)?;
+        // Labels of one net in every channel: what only one of them joins outside stays apart in the others.
+        let mut same: std::collections::BTreeSet<WireId> = (sheet.wires.iter())
+            .filter(|(_, w)| w.net_name.is_some())
+            .map(|x| *x.0)
+            .collect();
+        for u in &uses {
+            let own = nets
+                .iter()
+                .find(|n| n.wires.contains(&(u.id, u.wire(q.wire))));
+            let own = own.ok_or_else(|| missing("net of the wire"))?;
+            same.retain(|w| own.wires.contains(&(u.id, u.wire(*w))));
+        }
+        labels.extend(same);
         let ports: Vec<&str> = next
             .sheets
             .values()

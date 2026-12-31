@@ -90,7 +90,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: "schematic.move",
         label: "Move symbol",
         icon: "select",
-        shortcut: Some("M"),
+        shortcut: None,
         effect: Effect::Edit,
         input: r#"{"type":"object","properties":{"id":{"type":"string"},"to":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}},"required":["id","to"],"additionalProperties":false}"#,
     },
@@ -146,7 +146,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: "schematic.junction",
         label: "Add junction",
         icon: "junction",
-        shortcut: Some("J"),
+        shortcut: None,
         effect: Effect::Edit,
         input: r#"{"type":"object","properties":{"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"sheet":{"type":"string"}},"required":["at"],"additionalProperties":false}"#,
     },
@@ -228,7 +228,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         icon: "via",
         shortcut: Some("V"),
         effect: Effect::Edit,
-        input: r#"{"type":"object","properties":{"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"net":{"type":"string"}},"required":["at"],"additionalProperties":false}"#,
+        input: concat!(
+            r#"{"type":"object","properties":{"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"net":{"type":"string"},"finish":"#,
+            crate::finish::finish_schema!(),
+            r#"},"required":["at"],"additionalProperties":false}"#
+        ),
     },
     CommandSpec {
         id: "route.auto",
@@ -236,7 +240,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         icon: "autoroute",
         shortcut: None,
         effect: Effect::Edit,
-        input: r#"{"type":"object","properties":{"nets":{"type":"array","items":{"type":"string"}},"seed":{"type":"integer","minimum":0}},"additionalProperties":false}"#,
+        input: r#"{"type":"object","properties":{"nets":{"type":"array","items":{"type":"string"},"description":"Only these nets. Without it every open connection is routed; copper that is there stays."},"area":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"minItems":3,"description":"Corners; only the pads inside are joined, with each other"},"seed":{"type":"integer","minimum":0},"via_in_pad":{"type":"boolean","description":"Allow vias in surface pads of their own net; they are marked as filled and capped"},"improve":{"type":"boolean","description":"Lay finished nets again where that takes fewer vias or less track. Locked copper, pairs and tuned lengths stay."},"rip":{"type":"boolean","description":"When nets stay open, take up unlocked tracks of other nets and lay them again. Pairs, tuned lengths and tracks of a special width stay."}},"additionalProperties":false}"#,
     },
     CommandSpec {
         id: "route.unroute",
@@ -397,6 +401,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         input: concat!(
             r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"nets":{"type":"array","items":{"type":"string"}},"limits":"#,
             schema!(limits),
+            r#","vias":"#,
+            crate::finish::finish_schema!(),
             r#"},"required":["name","nets","limits"],"additionalProperties":false}"#
         ),
     },
@@ -461,7 +467,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             schema!(pt),
             r#","plated":{"type":"boolean"}},"required":["size","plated"]},"layers":{"type":"array","items":{"type":"integer"}}},"required":["number","at","rot","size","shape","layers"],"additionalProperties":false}},"drawings":"#,
             schema!(drawings),
-            r#","height":{"type":"integer"},"models":{"type":"array","description":"3D bodies: millimetres and degrees","items":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotate":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"required":["path","offset","scale","rotate"]}}},"required":["name","pads","drawings","height"],"additionalProperties":false},"spice":{"type":["object","null"],"properties":{"element":{"type":"string","minLength":1,"maxLength":1},"nodes":{"type":"array","items":{"type":"string"}},"card":{"type":["string","null"]}},"required":["element","nodes"],"additionalProperties":false},"fields":{"type":"object","additionalProperties":{"type":"string"}}},"required":["name","prefix","pins","drawings","fields"],"additionalProperties":false}},"required":["part"],"additionalProperties":false}"#
+            r#","height":{"type":"integer"},"models":{"type":"array","description":"3D bodies: millimeters and degrees","items":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"scale":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3},"rotate":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"required":["path","offset","scale","rotate"]}}},"required":["name","pads","drawings","height"],"additionalProperties":false},"spice":{"type":["object","null"],"properties":{"element":{"type":"string","minLength":1,"maxLength":1},"nodes":{"type":"array","items":{"type":"string"}},"card":{"type":["string","null"]}},"required":["element","nodes"],"additionalProperties":false},"fields":{"type":"object","additionalProperties":{"type":"string"}}},"required":["name","prefix","pins","drawings","fields"],"additionalProperties":false}},"required":["part"],"additionalProperties":false}"#
         ),
     },
 ];

@@ -786,6 +786,10 @@ fn random_call(d: &mut Dice, s: &Session, clip: &Value) -> (&'static str, Value)
             json!({"items": aligned, "how": *d.pick(&["left", "center_y", "distribute_x", "bottom"])}),
         ),
         (
+            "edit.tidy",
+            json!({"items": ids.iter().map(|k| Item::Symbol(sheet, *k)).collect::<Vec<_>>()}),
+        ),
+        (
             "schematic.annotate",
             json!({"scope": if flag { "all" } else { "missing" }, "order": "across"}),
         ),

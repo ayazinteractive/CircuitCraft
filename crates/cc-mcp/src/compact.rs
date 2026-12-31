@@ -49,7 +49,7 @@ pub fn result(id: &str, v: Value) -> Value {
             json!({"marks": v["marks"], "notes": v["notes"], "hint": "The look tool returns this as an image"})
         }
         "erc.run" | "drc.run" => mark(findings(vec![(id, v)])),
-        "sim.sweep" | "sim.monte_carlo" => mark(family(v)),
+        "sim.sweep" | "sim.monte_carlo" | "sim.seek" => mark(family(v)),
         "measure.list" => mark(v),
         "library.search"
         | "library.footprints"

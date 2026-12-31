@@ -60,7 +60,8 @@ impl Use {
     pub fn shape(&self, id: ShapeId) -> ShapeId {
         ShapeId(self.of(id.0))
     }
-    fn write_out(&self, drawn: &Sheet) -> Sheet {
+    /// The sheet as it is in this use, without its boxes.
+    pub fn write_out(&self, drawn: &Sheet) -> Sheet {
         let mut s = drawn.clone();
         s.name.clone_from(&self.name);
         s.children.clear();
@@ -123,6 +124,18 @@ fn cost(s: &Sheet) -> (usize, usize) {
     }
     (n, text)
 }
+impl Symbol {
+    /// Sets fields; an empty value removes one.
+    pub fn change(&mut self, fields: &BTreeMap<String, String>) {
+        for (k, x) in fields {
+            if x.is_empty() {
+                self.fields.remove(k);
+            } else {
+                self.fields.insert(k.clone(), x.clone());
+            }
+        }
+    }
+}
 impl Project {
     /// The sheet that holds the drawing of this one: itself, unless it is another use of a sheet.
     pub fn drawing(&self, id: SheetId) -> SheetId {
@@ -168,6 +181,7 @@ impl Project {
         // Of every use, the place in `out` of the one it is on.
         let mut above: Vec<Option<usize>> = vec![None; out.len()];
         // "CH 2" and the second channel of "CH" must not both make a U1_CH2.
+        let mut ids: BTreeSet<SheetId> = out.iter().map(|u| u.id).collect();
         let mut taken: BTreeSet<String> = out.iter().map(|u| u.name.to_lowercase()).collect();
         let mut suffixes: BTreeSet<(SheetId, String)> = BTreeSet::new();
         while let Some(here) = out.get(next).cloned() {
@@ -201,6 +215,9 @@ impl Project {
                     return Err("a sheet contains itself");
                 }
                 for n in 1..=c.repeat.max(1) {
+                    if c.repeat > 0 && child.apart.contains(&n) {
+                        continue;
+                    }
                     if out.len() >= MAX_USES {
                         return Err("the channels make more than 1000 sheets");
                     }
@@ -237,8 +254,12 @@ impl Project {
                     taken.insert(name.to_lowercase());
                     suffixes.insert((drawing, suffix.to_lowercase()));
                     above.push(Some(at));
+                    let id = SheetId(here.of(own));
+                    if !ids.insert(id) {
+                        return Err("two channels or sheets have the same id");
+                    }
                     out.push(Use {
-                        id: SheetId(here.of(own)),
+                        id,
                         drawing,
                         name,
                         suffix,
@@ -267,7 +288,15 @@ impl Project {
         let mut sheets: BTreeMap<SheetId, Sheet> = BTreeMap::new();
         for u in &uses {
             if let Some(s) = self.sheets.get(&u.drawing) {
-                sheets.insert(u.id, u.write_out(s));
+                let mut s = u.write_out(s);
+                if !self.channels.is_empty() {
+                    for (id, y) in &mut s.symbols {
+                        if let Some(f) = self.channels.get(id) {
+                            y.change(f);
+                        }
+                    }
+                }
+                sheets.insert(u.id, s);
             }
             let Some((parent, i)) = u.parent else {
                 continue;
@@ -285,6 +314,8 @@ impl Project {
         }
         let mut p = self.clone();
         p.sheets = sheets;
+        // They are in the sheets now.
+        p.channels.clear();
         Cow::Owned(p)
     }
     /// Where a symbol of `expanded` is drawn: the use, and the symbol on its drawing.
@@ -306,6 +337,7 @@ impl Project {
                 let bare = Sheet {
                     name: s.name.clone(),
                     same_as: s.same_as,
+                    apart: s.apart.clone(),
                     ..Default::default()
                 };
                 if *s != bare {
@@ -320,6 +352,13 @@ impl Project {
                     "sheet {}: a sheet box has more than {MAX_REPEAT} channels",
                     s.name
                 ));
+            }
+            let gone = |c: &SheetRef| {
+                let apart = self.sheets.get(&c.sheet).map_or(&[][..], |x| &x.apart);
+                (1..=c.repeat).all(|n| apart.contains(&n))
+            };
+            if s.children.iter().any(|c| c.repeat > 0 && gone(c)) {
+                return Err(format!("sheet {}: a sheet box has no channel left", s.name));
             }
         }
         if self.has_channels() {

@@ -2,9 +2,11 @@
 //! folder is ever written.
 //!
 //! `Name.kicad_sym` and `Name.pretty` are the library. `Name.versions/<part>/<time>.kicad_sym` (and `.kicad_mod`) hold
-//! what a part was before each change. Version, note, SPICE model and body height are ordinary properties.
+//! what a part was before each change. Version, note, SPICE model, body height and the areas that KiCad's symbols cannot
+//! say as we do are ordinary properties.
 use crate::{Index, folders, parallel, stem, write_atomically};
 use cc_model::*;
+use std::cmp::Ordering::Equal;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -13,13 +15,14 @@ pub const VERSION: &str = "Library version";
 pub const NOTE: &str = "Library note";
 const SPICE: &str = "CircuitCraft.Spice";
 const HEIGHT: &str = "CircuitCraft.Height";
+const AREAS: &str = "CircuitCraft.Areas";
 const HEAD: &str =
     "(kicad_symbol_lib (version 20231120) (generator \"circuitcraft\") (generator_version \"8.0\")";
 
 /// The folder of our libraries; `CIRCUITCRAFT_LIBRARIES` names another one.
 pub fn root() -> Option<PathBuf> {
     let env = std::env::var_os("CIRCUITCRAFT_LIBRARIES").map(PathBuf::from);
-    let home = || Some(std::env::home_dir()?.join("Documents/CircuitCraft/Libraries"));
+    let home = || Some(crate::home()?.join("Documents/CircuitCraft/Libraries"));
     env.filter(|p| p.is_absolute()).or_else(home)
 }
 
@@ -58,18 +61,8 @@ fn drawing(d: &Drawing) -> Result<String, String> {
             xy(*c),
             r.to_mm()
         ),
-        DrawingKind::Poly(p) if !p.holes.is_empty() => {
-            return Err("a filled area with holes has no equivalent in a symbol library".into());
-        }
         DrawingKind::Poly(p) => {
-            let square = |w: &[Pt]| w[0].x == w[1].x || w[0].y == w[1].y;
-            let mut ring = p.outer.clone();
-            // KiCad's own areas are closed already.
-            if ring.first() != ring.last() {
-                ring.extend(p.outer.first());
-            }
-            // The box of a symbol is filled with the background there, an arrow head with the pen's color.
-            let body = ring.len() == 5 && ring.windows(2).all(square);
+            let (ring, body) = area(p);
             line(&ring, if body { "background" } else { "outline" })
         }
         DrawingKind::Text {
@@ -85,6 +78,72 @@ fn drawing(d: &Drawing) -> Result<String, String> {
             h = height.to_mm()
         ),
     })
+}
+/// The closed line that an area is written as; `true`: it is the box of a symbol, which is filled with the background
+/// there, an arrow head with the pen's color.
+fn area(p: &Poly) -> (Vec<Pt>, bool) {
+    let closed = |mut r: Vec<Pt>| {
+        // KiCad's own areas are closed already.
+        if r.first() != r.last() {
+            r.extend(r.first().copied());
+        }
+        r
+    };
+    let mut ring = closed(p.outer.clone());
+    // KiCad knows no holes: a cut leads to each of them and back.
+    for hole in &p.holes {
+        let hole = closed(hole.clone());
+        let long = |i: usize, k: usize| Some(cc_geom::dist(*ring.get(i)?, *hole.get(k)?));
+        let all = (0..ring.len()).flat_map(|i| (0..hole.len()).map(move |k| (i, k)));
+        let near = all.min_by(|a, b| long(a.0, a.1).partial_cmp(&long(b.0, b.1)).unwrap_or(Equal));
+        if let Some((i, k)) = near {
+            let around = hole.iter().skip(k).chain(hole.iter().take(k + 1).skip(1));
+            let cut: Vec<Pt> = around.chain(ring.get(i)).copied().collect();
+            ring.splice(i + 1..i + 1, cut);
+        }
+    }
+    let square = |w: &[Pt]| w[0].x == w[1].x || w[0].y == w[1].y;
+    let body = p.holes.is_empty() && ring.len() == 5 && ring.windows(2).all(square);
+    (ring, body)
+}
+/// What the reader makes of an area.
+fn area_back(p: &Poly) -> Vec<DrawingKind> {
+    let (outer, body) = area(p);
+    if !body {
+        let holes = Vec::new();
+        return vec![DrawingKind::Poly(Poly { outer, holes })];
+    }
+    let line = |w: &[Pt]| DrawingKind::Seg(Seg::Line { a: w[0], b: w[1] });
+    outer.windows(2).map(line).collect()
+}
+/// The unit and the shape of every area that the file says in another way.
+fn areas(part: &Part) -> Vec<(usize, &Poly)> {
+    let units = part.units.iter().map(|u| &u.drawings);
+    let all = std::iter::once(&part.drawings).chain(units).enumerate();
+    all.flat_map(|(unit, v)| v.iter().map(move |d| (unit, d)))
+        .filter_map(|(unit, d)| match &d.kind {
+            k @ DrawingKind::Poly(p) if area_back(p) != std::slice::from_ref(k) => Some((unit, p)),
+            _ => None,
+        })
+        .collect()
+}
+/// Puts the areas back in the place of what the file says. One that somebody changed in KiCad stays as it is there.
+fn restore_areas(part: &mut Part, areas: Vec<(usize, Poly)>) {
+    for (unit, p) in areas {
+        let drawings = match unit {
+            0 => Some(&mut part.drawings),
+            n => part.units.get_mut(n - 1).map(|u| &mut u.drawings),
+        };
+        let Some(drawings) = drawings else { continue };
+        let back = area_back(&p);
+        let same = |w: &[Drawing]| w.iter().map(|d| &d.kind).eq(&back);
+        if let Some(i) = drawings.windows(back.len()).position(same) {
+            let (layer, width) = (drawings[i].layer, drawings[i].width);
+            let kind = DrawingKind::Poly(p);
+            let new = Drawing { layer, width, kind };
+            drawings.splice(i..i + back.len(), [new]);
+        }
+    }
 }
 /// The body of one unit. A line from a pin towards the body is that pin's length.
 fn body(
@@ -184,6 +243,11 @@ fn symbol(part: &Part, more: &[(&str, String)]) -> Result<String, String> {
         let model = serde_json::to_string(&part.spice).map_err(|e| e.to_string())?;
         fields.push((SPICE, model));
     }
+    let areas = areas(part);
+    if !areas.is_empty() {
+        let text = serde_json::to_string(&areas).map_err(|e| e.to_string())?;
+        fields.push((AREAS, text));
+    }
     for (i, (k, v)) in fields.iter().enumerate() {
         let hide = if i < 2 { "" } else { " (hide yes)" };
         let _ = writeln!(
@@ -221,6 +285,10 @@ pub(crate) fn read(text: &str, name: &str) -> Result<Part, String> {
     let mut part = cc_kicad::parse_symbol(text, name)?;
     if let Some(model) = part.fields.remove(SPICE) {
         part.spice = serde_json::from_str(&model).map_err(|e| format!("{name}: {SPICE}: {e}"))?;
+    }
+    if let Some(text) = part.fields.remove(AREAS) {
+        let areas = serde_json::from_str(&text).map_err(|e| format!("{name}: {AREAS}: {e}"))?;
+        restore_areas(&mut part, areas);
     }
     Ok(part)
 }
@@ -341,7 +409,22 @@ fn put(text: &str, name: &str, new: Option<&str>) -> Result<String, String> {
 /// A file or folder name from a part or library name; what a file system refuses becomes "_".
 fn file_name(name: &str) -> String {
     let bad = |c: char| c.is_control() || "/\\:*?\"<>|".contains(c);
-    name.replace(bad, "_").trim_start_matches('.').to_string()
+    let mut name = name.replace(bad, "_").trim_start_matches('.').to_string();
+    // Windows drops these at the end, and takes some names for devices whatever follows a dot.
+    if name.ends_with(['.', ' ']) {
+        name.push('_');
+    }
+    let first = name.split('.').next().unwrap_or_default().trim_end();
+    let first = first.to_ascii_uppercase();
+    let numbered = |d: &str| {
+        let n = first.strip_prefix(d);
+        n.is_some_and(|n| n.len() == 1 && n.bytes().all(|b| (b'1'..=b'9').contains(&b)))
+    };
+    if ["CON", "PRN", "AUX", "NUL"].contains(&first.as_str()) || numbered("COM") || numbered("LPT")
+    {
+        name.insert(0, '_');
+    }
+    name
 }
 /// "20261231T101500": the time in UTC, which also sorts.
 fn now() -> String {
@@ -396,10 +479,10 @@ pub struct Old {
 impl Library {
     /// The library with this name in our folder `root`, whether it exists or not.
     pub fn at(root: &Path, name: &str) -> Result<Self, String> {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 100 || file_name(name) != name || name.ends_with('.') {
+        if name.trim() != name || name.is_empty() || name.len() > 100 || file_name(name) != name {
             return Err(format!(
-                "\"{name}\" is no name for a library: use letters, digits, spaces, - and _"
+                "\"{name}\" is no name for a library: use letters, digits, spaces, - and _, no space or dot at the end \
+                 and no device name of Windows, such as CON or COM1"
             ));
         }
         let file = root.join(format!("{name}.kicad_sym"));
@@ -470,11 +553,21 @@ impl Library {
     }
     pub fn rename(&self, root: &Path, name: &str) -> Result<Self, String> {
         let new = Self::at(root, name)?;
+        let paths = |l: &Self| {
+            [
+                l.folder(),
+                l.file.with_extension("versions"),
+                l.file.clone(),
+            ]
+        };
         // Only the case may change on a file system that ignores it.
         if new.name.to_lowercase() != self.name.to_lowercase()
-            && (new.file.exists() || new.folder().exists())
+            && let Some(p) = paths(&new).iter().find(|p| p.exists())
         {
-            return Err(format!("There is already a library {name}"));
+            return Err(format!(
+                "There is already a library {name}, or something that is left of one: {}",
+                p.display()
+            ));
         }
         // The footprints are named with their library.
         let old = format!("(property \"Footprint\" {}", q(&format!("{}:", self.name)));
@@ -482,15 +575,38 @@ impl Library {
         let text = self
             .text()?
             .replace(old.trim_end_matches('"'), with.trim_end_matches('"'));
-        for kind in ["pretty", "versions"] {
-            let from = self.file.with_extension(kind);
-            if from.exists() {
-                std::fs::rename(&from, new.file.with_extension(kind)).map_err(|e| e.to_string())?;
+        // The new file is written before anything moves, and an error moves everything back.
+        let next = Library {
+            name: new.name.clone(),
+            file: new.file.with_extension("kicad_sym.new"),
+        };
+        next.write(&text)?;
+        let moves = paths(self).into_iter().zip(paths(&new));
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut fault = None;
+        for (from, to) in moves.filter(|m| m.0.exists()) {
+            match std::fs::rename(&from, &to) {
+                Ok(()) => moved.push((from, to)),
+                Err(e) => {
+                    fault = Some(format!("{}: {e}", from.display()));
+                    break;
+                }
             }
         }
-        std::fs::rename(&self.file, &new.file).map_err(|e| e.to_string())?;
-        new.write(&text)?;
-        Ok(new)
+        if fault.is_none() {
+            let done = std::fs::rename(&next.file, &new.file);
+            fault = done.err().map(|e| format!("{}: {e}", new.file.display()));
+        }
+        let Some(mut fault) = fault else {
+            return Ok(new);
+        };
+        let _ = std::fs::remove_file(&next.file);
+        for (from, to) in moved.iter().rev() {
+            if let Err(e) = std::fs::rename(to, from) {
+                fault += &format!("; {} could not be moved back: {e}", to.display());
+            }
+        }
+        Err(format!("The library was not renamed: {fault}"))
     }
     /// The names of its parts.
     pub fn parts(&self) -> Result<Vec<String>, String> {
@@ -666,6 +782,8 @@ impl Library {
         })?;
         let text = std::fs::read_to_string(&old.file).map_err(|e| e.to_string())?;
         let mut x = read(&text, part)?;
+        // A power symbol comes back with the name of its net.
+        x.name = part.into();
         let print = old.file.with_extension("kicad_mod");
         if print.is_file() {
             let text = std::fs::read_to_string(&print).map_err(|e| e.to_string())?;
@@ -878,6 +996,97 @@ mod tests {
         }
     }
     #[test]
+    fn a_rename_is_whole_or_not_at_all() {
+        let dir = crate::tests::folder("rename");
+        let l = Library::create(&dir, "Old").unwrap();
+        let p = soic();
+        l.save(&p, "").unwrap();
+        l.save(&p, "").unwrap();
+        let whole = |l: &Library| {
+            assert!(l.part(&p.name).unwrap().footprint.is_some());
+            assert_eq!(l.versions(&p.name).len(), 1);
+            assert_eq!(Library::all(&dir), std::slice::from_ref(l));
+        };
+        // Something is left of an older library.
+        std::fs::create_dir_all(dir.join("New.versions/x")).unwrap();
+        assert!(l.rename(&dir, "New").unwrap_err().contains("New.versions"));
+        whole(&l);
+        std::fs::remove_dir_all(dir.join("New.versions")).unwrap();
+        let l = l.rename(&dir, "old").unwrap();
+        whole(&l);
+        let l = l.rename(&dir, "New").unwrap();
+        whole(&l);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn names_that_windows_refuses_are_refused_everywhere() {
+        let dir = crate::tests::folder("devices");
+        for bad in [
+            "CON", "nul", "LPT1", "com9", "Aux.x", "Mine.", "Mine ", " Mine",
+        ] {
+            assert!(Library::create(&dir, bad).is_err(), "{bad:?}");
+        }
+        for good in ["Con parts", "COM", "COM10", "Nullable", "LPT0"] {
+            Library::create(&dir, good).unwrap();
+        }
+        // Parts may be called so; their files get another name.
+        let l = Library::open(&dir, "COM").unwrap();
+        for name in ["CON", "x.", "y "] {
+            let mut p = soic();
+            p.name = name.into();
+            p.footprint.as_mut().unwrap().name = name.into();
+            l.save(&p, "").unwrap();
+            l.save(&p, "").unwrap();
+            assert!(l.part(name).unwrap().footprint.is_some());
+            assert_eq!(l.versions(name).len(), 1, "{name}");
+        }
+        assert!(!l.folder().join("CON.kicad_mod").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn boxes_and_areas_come_back_as_they_were() {
+        let ring = |r: i64| [(-r, -r), (r, -r), (r, r), (-r, r)].map(|(x, y)| Pt::new(x, y));
+        let area = |outer: &[Pt], holes: &[&[Pt]]| Drawing {
+            layer: LayerId(0),
+            width: Nm(150_000),
+            kind: DrawingKind::Poly(Poly {
+                outer: outer.to_vec(),
+                holes: holes.iter().map(|h| h.to_vec()).collect(),
+            }),
+        };
+        let mm = 1_000_000;
+        let arrow = [Pt::mm(0.0, 1.0), Pt::mm(1.0, 0.0), Pt::mm(1.0, 2.0)];
+        let mut p = soic();
+        p.drawings = vec![
+            area(&ring(4 * mm), &[]),
+            area(&arrow, &[]),
+            area(&ring(3 * mm), &[&ring(mm), &arrow]),
+        ];
+        let file = |p: &Part| format!("{HEAD}\n{}\n)", symbol(p, &[]).unwrap());
+        let back = read(&file(&p), &p.name).unwrap();
+        assert_eq!(back.drawings, p.drawings);
+        p.footprint = None;
+        assert_eq!(differences(&p, &back).unwrap(), [] as [String; 0]);
+        // In every unit, and what KiCad's own areas say needs no property.
+        p.units = vec![PartUnit::default(), PartUnit::default()];
+        p.units[1].drawings = std::mem::take(&mut p.drawings);
+        p.arrange_units();
+        assert_eq!(read(&file(&p), &p.name).unwrap().units, p.units);
+        p.units.clear();
+        p.drawings = vec![area(&[&arrow[..], &arrow[..1]].concat(), &[])];
+        assert!(!file(&p).contains(AREAS));
+        // Moved in KiCad: the file is right, not the property.
+        p.drawings = vec![area(&ring(4 * mm), &[])];
+        let moved = file(&p).replacen("(xy -4 4)", "(xy -5 4)", 1);
+        let back = read(&moved, &p.name).unwrap();
+        assert!(
+            back.drawings
+                .iter()
+                .all(|d| matches!(d.kind, DrawingKind::Seg(_)))
+        );
+        assert_eq!(back.drawings.len(), 4);
+    }
+    #[test]
     fn a_part_lives_in_an_own_library() {
         let dir = crate::tests::folder("own");
         assert!(
@@ -944,6 +1153,17 @@ mod tests {
         assert!(it.fields["footprint"].ends_with("_2"));
         assert_eq!(it.footprint.unwrap().height, Nm::mm(9.0));
         l.remove("Other").unwrap();
+        let mut ground = samples::parts().remove(0);
+        (ground.name, ground.prefix) = ("Earth".into(), "#PWR".into());
+        ground.fields.insert("value".into(), "0".into());
+        ground.pins.truncate(1);
+        ground.pins[0].kind = PinKind::PowerIn;
+        l.save(&ground, "").unwrap();
+        l.remove("Earth").unwrap();
+        l.restore("Earth", &l.versions("Earth")[0].replaced)
+            .unwrap();
+        assert!(l.parts().unwrap().contains(&"Earth".into()));
+        l.remove("Earth").unwrap();
         // Another name for the library, then without the part.
         let l = l.rename(&dir, "Ours").unwrap();
         assert!(l.part(&p.name).unwrap().footprint.is_some());

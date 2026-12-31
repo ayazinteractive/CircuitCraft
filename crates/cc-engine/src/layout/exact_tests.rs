@@ -430,6 +430,7 @@ fn tracks_and_vias_are_changed_in_place_and_followed() {
         from: F_CU,
         to: B_CU,
         locked: false,
+        finish: Default::default(),
     };
     b.vias.insert(ViaId(1), via);
     s = Session::new(p);

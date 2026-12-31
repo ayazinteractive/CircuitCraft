@@ -10,7 +10,7 @@ const PITCH: Nm = Nm(1_200_000);
 /// Without a count, at most this many each way: more carry hardly more heat.
 const EACH: i64 = 6;
 params! {
-    ThermalP { id: FootprintId, pad: Option<String>, count: Option<usize>, pitch: Option<Nm>, drill: Option<Nm>, size: Option<Nm> }
+    ThermalP { id: FootprintId, pad: Option<String>, count: Option<usize>, pitch: Option<Nm>, drill: Option<Nm>, size: Option<Nm>, finish: Option<crate::finish::FinishP> }
 }
 fn area(p: &Pad) -> f64 {
     p.size.x.0 as f64 * p.size.y.0 as f64
@@ -63,6 +63,7 @@ fn grid(most: (i64, i64), want: Option<usize>) -> (i64, i64) {
         .unwrap_or((1, 1))
 }
 pub fn vias(next: &mut Arc<Project>, q: ThermalP) -> Res<Value> {
+    let finish = crate::finish::given(&q.finish)?;
     let b = board(next)?;
     let f = b
         .footprints
@@ -194,6 +195,7 @@ pub fn vias(next: &mut Arc<Project>, q: ThermalP) -> Res<Value> {
                 from: F_CU,
                 to: B_CU,
                 locked: false,
+                finish,
             };
             if holds(&pad, at, size.0 as f64 / 2.0) && drc.room_for_via(&v) {
                 new.push(v);
@@ -219,8 +221,21 @@ pub fn vias(next: &mut Arc<Project>, q: ThermalP) -> Res<Value> {
                 .any(|l| *l != if f.back { B_CU } else { F_CU })
             && in_ring(middle, &z.outline)
     });
+    let done = new
+        .first()
+        .map(|v| next.via_rules().of(v))
+        .unwrap_or_default();
+    let mask = match done.hole {
+        Hole::Capped => "Open on the pad. Filled and capped: the board maker charges for it",
+        Hole::Filled | Hole::Plugged => {
+            "Open on the pad. Closed, but not plated over: solder does not wet the resin"
+        }
+        Hole::Empty => {
+            "Open on the pad. Not filled: set finish to {\"hole\": \"capped\"} if solder must not run into them"
+        }
+    };
     let mut out = json!({"vias": new.len(), "columns": columns, "rows": rows, "pitch": pitch, "drill": drill, "size": size, "net": net,
-        "mask": "Open on the pad, covered with solder mask on the other side. Not filled: ask the board maker for filled and capped vias if solder must not run into them"});
+        "mask": mask, "finish": done.words()});
     if new.len() < places {
         out["left_out"] = json!(places - new.len());
     }

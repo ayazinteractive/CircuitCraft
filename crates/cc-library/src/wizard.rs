@@ -139,7 +139,7 @@ impl Family {
     pub fn label(self) -> &'static str {
         match self {
             Family::Chip => "Chip (R, C, L)",
-            Family::Moulded => "Moulded body (tantalum, SMA)",
+            Family::Moulded => "Molded body (tantalum, SMA)",
             Family::Melf => "MELF",
             Family::Sot => "SOT-23",
             Family::Sot223 => "SOT-223",

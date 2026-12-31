@@ -15,6 +15,7 @@ cc-library.workspace = true
 cc-net.workspace = true
 cc-drc.workspace = true
 cc-spice.workspace = true
+cc-si.workspace = true
 cc-step.workspace = true
 cc-route.workspace = true
 cc-pour.workspace = true

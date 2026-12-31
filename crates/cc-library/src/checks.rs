@@ -205,7 +205,7 @@ fn footprint(part: &Part, f: &Footprint, out: &mut Vec<Finding>) {
     // Tabs and exposed pads move the middle of the pads a little away from that of the body.
     let reach = ((hi.x - lo.x).max(hi.y - lo.y).0 as f64 / 10.0).max(1e5);
     if !on_first && centres.iter().all(|c| dist(*c, origin) > reach) {
-        let text = "The origin is neither at the centre of the footprint nor on pin 1";
+        let text = "The origin is neither at the center of the footprint nor on pin 1";
         add("footprint.origin", text.into());
     }
 }

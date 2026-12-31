@@ -1,8 +1,14 @@
 //! Project data model. The types match docs/CONTRACTS.md.
 mod arc;
 mod channels;
+mod fabrication;
+mod finish;
 pub use arc::{Circle, arc_of, flatten};
 pub use channels::{MAX_NAME, MAX_REPEAT, Use};
+pub use fabrication::{Fabrication, Impedance, Output, OutputJob, SilkColor, Surface};
+pub use finish::{BoardFinish, Cover, Hole, MaskColor, PadFinish, ViaDone, ViaFinish, ViaRules};
+mod integrity;
+pub use integrity::{Integrity, PowerNet, Terminal};
 pub mod io;
 mod measure;
 pub use measure::{Measure, Measurement};
@@ -75,6 +81,21 @@ pub struct Project {
     pub panel: Option<Panel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measurements: Vec<Measurement>,
+    /// Sources, loads and rise time for the power and signal integrity checks.
+    #[serde(default, skip_serializing_if = "Integrity::is_empty")]
+    pub integrity: Integrity,
+    /// Fields that differ in one channel of the base design, by the ids of `expanded`. As in a variant an empty value
+    /// removes the field; `dnp` says whether the part is fitted there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channels: BTreeMap<SymbolId, BTreeMap<String, String>>,
+    /// Signal harnesses: the name and its members, such as SPI and "SCK MOSI MISO CS". See `cc-net/src/bus.rs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub harnesses: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Fabrication::is_default")]
+    pub fabrication: Fabrication,
+    /// Sets of files that are exported together, in the order of the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<OutputJob>,
 }
 /// What one assembly of the same board does differently from the base design.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -88,21 +109,20 @@ pub struct Variant {
     pub fields: BTreeMap<SymbolId, BTreeMap<String, String>>,
 }
 impl Project {
-    /// The design with its channels written out and the active variant applied: its fields, and `dnp` = "yes" on what
-    /// it does not fit.
+    /// The design with its channels written out, the finish of the net classes on the vias and the active variant
+    /// applied: its fields, and `dnp` = "yes" on what it does not fit.
     pub fn resolved(&self) -> Cow<'_, Project> {
-        let p = self.expanded();
+        let mut p = self.expanded();
+        if self.classes.values().any(|c| !c.vias.is_default()) {
+            p.to_mut().finish_vias();
+        }
         let Some(v) = self.active_variant.and_then(|id| self.variants.get(&id)) else {
             return p;
         };
         let mut p = p.into_owned();
         for (id, s) in p.sheets.values_mut().flat_map(|s| &mut s.symbols) {
-            for (k, x) in v.fields.get(id).into_iter().flatten() {
-                if x.is_empty() {
-                    s.fields.remove(k);
-                } else {
-                    s.fields.insert(k.clone(), x.clone());
-                }
+            if let Some(f) = v.fields.get(id) {
+                s.change(f);
             }
             if v.not_fitted.contains(id) {
                 s.fields.insert("dnp".into(), "yes".into());
@@ -128,6 +148,9 @@ pub struct Sheet {
     /// Another use of that sheet: this one is empty and shows what is drawn there. See `channels.rs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_as: Option<SheetId>,
+    /// Channels of its repeated box that are sheets of their own now, so the box does not stand for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apart: Vec<u16>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheetRef {
@@ -298,6 +321,8 @@ pub struct Board {
     pub drawings: BTreeMap<ShapeId, Drawing>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<Dimension>,
+    #[serde(default, skip_serializing_if = "BoardFinish::is_default")]
+    pub finish: BoardFinish,
 }
 /// Its lines and its figure are ordinary drawings, so every output has them. The engine draws them again when what
 /// is measured moves.
@@ -386,6 +411,8 @@ pub struct Via {
     pub from: LayerId,
     pub to: LayerId,
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "ViaFinish::is_default")]
+    pub finish: ViaFinish,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Zone {
@@ -436,6 +463,9 @@ pub struct NetClass {
     /// The same for the via.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub soft_via: bool,
+    /// Its vias, unless they say otherwise.
+    #[serde(default, skip_serializing_if = "ViaFinish::is_default")]
+    pub vias: ViaFinish,
 }
 impl NetClass {
     /// The limits that copper is checked with.

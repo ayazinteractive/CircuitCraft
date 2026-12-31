@@ -3,6 +3,7 @@ use crate::run::{Res, bad, board, err, failed, params, parse};
 use crate::{Access, CommandError, CommandSpec, Effect};
 use cc_model::*;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -141,7 +142,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
         }),
         "export.odb" => parse(v).and_then(|q: PickP| odb(q, next, access)),
         "export.step" => parse(v).and_then(|q: StepP| {
-            let made = step(next, access, q.parts != Some(false), q.vias)?;
+            let made = step(next, board(next)?, access, q.parts != Some(false), q.vias)?;
             let missing: Vec<Value> = made.missing.iter().map(absent).collect();
             let mut out = one(access, &q.path, made.bytes, q.overwrite)?;
             out["parts"] = json!(made.parts);
@@ -193,7 +194,14 @@ fn one(access: &Access, path: &Path, bytes: Vec<u8>, overwrite: bool) -> Res<Val
     write_all(&[(path.clone(), bytes)], overwrite)?;
     Ok(json!({"file": path}))
 }
-fn step(p: &Project, access: &Access, parts: bool, vias: bool) -> Res<cc_step::Export> {
+/// `b` is the board of the project or its panel.
+pub(crate) fn step(
+    p: &Project,
+    b: &Board,
+    access: &Access,
+    parts: bool,
+    vias: bool,
+) -> Res<cc_step::Export> {
     let off = cc_fab::not_fitted(p);
     let options = cc_step::Options {
         name: cc_fab::title(p),
@@ -203,7 +211,7 @@ fn step(p: &Project, access: &Access, parts: bool, vias: bool) -> Res<cc_step::E
         locate: cc_library::model_file,
         cancel: &access.cancel,
     };
-    let made = cc_step::export(board(p)?, &options);
+    let made = cc_step::export(b, &options);
     stop(access)?;
     made.map_err(failed)
 }
@@ -222,9 +230,9 @@ fn odb(q: PickP, p: &Project, access: &Access) -> Res<Value> {
     let folders = ["fonts", "matrix", "misc", "steps", "symbols"];
     write_folder(access, &dir, files, &folders, q.overwrite)
 }
-/// Writes the files below the folder and names the others that are already in its `folders`: an old layer file next to
-/// the new ones would be sent to the manufacturer with them.
-fn write_folder(
+/// Writes the files below the folder and names the others of ours that are already there: an old layer file next to the
+/// new ones would be sent to the manufacturer with them. Everything in `folders` counts.
+pub(crate) fn write_folder(
     access: &Access,
     dir: &Path,
     files: Vec<(String, Vec<u8>)>,
@@ -234,8 +242,13 @@ fn write_folder(
     let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
     let files: Vec<(PathBuf, Vec<u8>)> = files
         .into_iter()
-        // Each one again: a folder inside may be a link to somewhere else.
-        .map(|(name, bytes)| Ok((access.check(&dir.join(name))?, bytes)))
+        // Each one again: a folder inside may be a link to somewhere else. A file that is a link is replaced, not followed.
+        .map(|(name, bytes)| {
+            let path = dir.join(name);
+            let file = path.file_name().unwrap_or_default();
+            let parent = access.check(path.parent().unwrap_or(dir))?;
+            Ok((parent.join(file), bytes))
+        })
         .collect::<Res<_>>()?;
     write_all(&files, overwrite)?;
     let known: std::collections::HashSet<&String> = names.iter().collect();
@@ -251,6 +264,19 @@ fn write_folder(
             } else if !known.contains(&name) {
                 other.push(name);
             }
+        }
+    }
+    // Beside them in the folder only what we could have written: the rest belongs to somebody else.
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let end = Path::new(&name)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let ours = ["kicad_pcb", "kicad_pro", "kicad_dru", "gbr", "drl"].contains(&&*end)
+            || ["README.txt", "CHANGES.txt", "export.json"].contains(&name.as_str());
+        if ours && !known.contains(&name) && f.file_type().is_ok_and(|t| !t.is_dir()) {
+            other.push(name);
         }
     }
     other.sort();
@@ -311,7 +337,7 @@ fn stop(access: &Access) -> Res<()> {
 fn file_name(p: &Project) -> String {
     safe_name(cc_fab::title(p))
 }
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     let safe = |c: char| {
         if c.is_alphanumeric() || "-_ ".contains(c) {
             c
@@ -322,6 +348,7 @@ fn safe_name(name: &str) -> String {
     let name: String = name.chars().take(80).map(safe).collect();
     match name.trim() {
         "" => "board".into(),
+        n if cc_fab::reserved(n) => format!("_{n}"),
         n => n.into(),
     }
 }
@@ -427,100 +454,137 @@ fn empty_pours(b: &Board) -> Vec<String> {
 }
 fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
     board(p)?;
-    // Refuses fills that are out of date, so nothing below runs on an old pour.
-    let gerbers = cc_fab::gerbers(p).map_err(failed)?;
     let drc = cc_drc::Drc::new(p);
+    // Refuses fills that are out of date, so nothing below runs on an old pour.
+    cc_fab::gerbers(p).map_err(failed)?;
     let state = State::of(p, &drc, access)?;
     if !q.force {
         state.ready()?;
     }
-    let table = cc_fab::bom(p, &[]).map_err(failed)?;
-    let layers = cc_fab::board_layers(p);
-    let mut files: Vec<(String, Vec<u8>)> = gerbers
-        .into_iter()
-        .map(|(name, bytes)| (format!("gerber/{name}"), bytes))
-        .collect();
-    let mut add = |name: &str, bytes: Vec<u8>| files.push((name.into(), bytes));
-    // The lists of two variants must not be mistaken for each other.
-    let tag = cc_fab::variant(p).map_or(String::new(), |v| format!("-{}", safe_name(v)));
-    let csv = table.csv().into_bytes();
-    add(&format!("assembly/bom{tag}.csv"), csv);
-    let html = table.html(p).into_bytes();
-    add(&format!("assembly/bom{tag}.html"), html);
-    let places = cc_fab::pick_place_csv(p);
-    add(
-        &format!("assembly/pick-and-place{tag}.csv"),
-        places.into_bytes(),
-    );
-    if !p.sheets.is_empty() {
-        let bytes = cc_fab::pdf(p, true, None).map_err(failed)?;
-        add("docs/schematic.pdf", bytes);
-    }
-    let bytes = cc_fab::pdf(p, false, Some(&layers)).map_err(failed)?;
-    add("docs/board.pdf", bytes);
-    // An unfinished board can be too broken for these, for example with an open edge; the rest is still useful.
-    let mut left_out = Vec::new();
-    for (name, made) in [
-        (
-            "fab/ipc-d-356a.ipc",
-            cc_fab::ipc356(p).map(String::into_bytes),
-        ),
-        (
-            "fab/ipc-2581.xml",
-            cc_fab::ipc2581(p).map(String::into_bytes),
-        ),
-        ("fab/odb.tgz", cc_fab::odb_tgz(p)),
-    ] {
-        match made {
-            Ok(bytes) => add(name, bytes),
-            Err(e) if q.force => left_out.push(format!("{name}: {e}")),
-            Err(e) => return Err(failed(e)),
-        }
-    }
-    // Nobody makes the board from this one, so it never holds back the rest.
-    let name = "assembly/board.step";
-    match step(p, access, true, false) {
-        Ok(made) => {
-            let line = |m: &cc_step::Missing| {
-                format!("{name}: {} is not in it, {}", m.designator, m.reason)
-            };
-            left_out.extend(made.missing.iter().map(line));
-            left_out.extend(made.notes.iter().map(|n| format!("{name}: {n}")));
-            add(name, made.bytes);
-        }
-        Err(e) if e.code == "cancelled" => return Err(e),
-        Err(e) => left_out.push(format!("{name}: {}", e.message)),
-    }
-    for (kind, text) in kicad_files(p, &drc, &file_name(p))? {
-        files.push((format!("{}.{kind}", file_name(p)), text.into_bytes()));
-    }
-    if p.panel.is_some() {
-        match crate::panel::files(p, q.force) {
-            Ok((_, made)) => {
-                let made = made.into_iter().map(|(n, b)| (format!("panel/{n}"), b));
-                files.extend(made);
-            }
-            Err(e) if q.force => left_out.push(format!("panel: {}", e.message)),
-            Err(e) => return Err(e),
-        }
-    }
+    let there = |o: &Output| match o {
+        Output::SchematicPdf => !p.sheets.is_empty(),
+        Output::Panel => p.panel.is_some(),
+        _ => true,
+    };
+    let what = Output::ALL.iter().map(|o| o.0).filter(there).collect();
+    let (mut files, left_out) = make(p, &drc, &what, q.force, access)?;
     let text = readme(p, &drc, &files, &left_out, &state)?;
     files.push(("README.txt".into(), text.into_bytes()));
     stop(access)?;
-
     let dir = access.check(&q.path)?;
-    let folders = [
-        "gerber",
-        "assembly",
-        "docs",
-        "fab",
-        "panel/gerber",
-        "panel/assembly",
-        "panel/docs",
-    ];
-    let mut out = write_folder(access, &dir, files, &folders, q.overwrite)?;
+    let mut out = write_folder(access, &dir, files, FOLDERS, q.overwrite)?;
     out["left_out"] = json!(left_out);
     Ok(listed(p, out))
+}
+/// Where the outputs of a project lie below their folder.
+pub(crate) const FOLDERS: &[&str] = &[
+    "gerber",
+    "assembly",
+    "docs",
+    "fab",
+    "panel/gerber",
+    "panel/fab",
+    "panel/assembly",
+    "panel/docs",
+];
+type Files = Vec<(String, Vec<u8>)>;
+/// The files of these outputs, and sentences about what is not in them.
+pub(crate) fn make(
+    p: &Project,
+    drc: &cc_drc::Drc,
+    what: &BTreeSet<Output>,
+    force: bool,
+    access: &Access,
+) -> Res<(Files, Vec<String>)> {
+    let mut files: Files = Vec::new();
+    // An unfinished board can be too broken for some of these, for example with an open edge; the rest is still useful.
+    let mut left_out: Vec<String> = Vec::new();
+    // The lists of two variants must not be mistaken for each other.
+    let tag = cc_fab::variant(p).map_or(String::new(), |v| format!("-{}", safe_name(v)));
+    let table = || cc_fab::bom(p, &[]).map_err(failed);
+    for o in what {
+        stop(access)?;
+        let (name, made) = match o {
+            Output::Gerber => {
+                let all = cc_fab::gerbers(p).map_err(failed)?.into_iter();
+                files.extend(all.map(|(n, b)| (format!("gerber/{n}"), b)));
+                continue;
+            }
+            Output::BomCsv => (
+                format!("assembly/bom{tag}.csv"),
+                Ok(table()?.csv().into_bytes()),
+            ),
+            Output::BomHtml => (
+                format!("assembly/bom{tag}.html"),
+                Ok(table()?.html(p).into_bytes()),
+            ),
+            Output::PickPlace => (
+                format!("assembly/pick-and-place{tag}.csv"),
+                Ok(cc_fab::pick_place_csv(p).into_bytes()),
+            ),
+            Output::SchematicPdf => {
+                let bytes = cc_fab::pdf(p, true, None).map_err(failed)?;
+                ("docs/schematic.pdf".into(), Ok(bytes))
+            }
+            Output::BoardPdf => {
+                let layers = cc_fab::board_layers(p);
+                let bytes = cc_fab::pdf(p, false, Some(&layers)).map_err(failed)?;
+                ("docs/board.pdf".into(), Ok(bytes))
+            }
+            Output::Ipc356 => (
+                "fab/ipc-d-356a.ipc".into(),
+                cc_fab::ipc356(p).map(String::into_bytes),
+            ),
+            Output::Ipc2581 => (
+                "fab/ipc-2581.xml".into(),
+                cc_fab::ipc2581(p).map(String::into_bytes),
+            ),
+            Output::Odb => ("fab/odb.tgz".into(), cc_fab::odb_tgz(p)),
+            Output::KicadPcb => {
+                for (kind, text) in kicad_files(p, drc, &file_name(p))? {
+                    files.push((format!("{}.{kind}", file_name(p)), text.into_bytes()));
+                }
+                continue;
+            }
+            Output::Step => {
+                // Nobody makes the board from this one, so it never holds back the rest.
+                let name = "assembly/board.step";
+                match step(p, board(p)?, access, true, false) {
+                    Ok(made) => {
+                        let line = |m: &cc_step::Missing| {
+                            format!("{name}: {} is not in it, {}", m.designator, m.reason)
+                        };
+                        left_out.extend(made.missing.iter().map(line));
+                        left_out.extend(made.notes.iter().map(|n| format!("{name}: {n}")));
+                        files.push((name.into(), made.bytes));
+                    }
+                    Err(e) if e.code == "cancelled" => return Err(e),
+                    Err(e) => left_out.push(format!("{name}: {}", e.message)),
+                }
+                continue;
+            }
+            Output::Panel => {
+                match crate::panel::files(p, force, access) {
+                    Ok((_, made, notes)) => {
+                        left_out.extend(notes.iter().map(|n| format!("panel/{n}")));
+                        let made = made.into_iter().map(|(n, b)| (format!("panel/{n}"), b));
+                        files.extend(made);
+                    }
+                    Err(e) if force && e.code != "cancelled" => {
+                        left_out.push(format!("panel: {}", e.message));
+                    }
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
+        };
+        match made {
+            Ok(bytes) => files.push((name, bytes)),
+            Err(e) if force => left_out.push(format!("{name}: {e}")),
+            Err(e) => return Err(failed(e)),
+        }
+    }
+    Ok((files, left_out))
 }
 /// The board for KiCad, and beside it the rules its check needs, by extension.
 fn kicad_files(p: &Project, drc: &cc_drc::Drc, stem: &str) -> Res<[(&'static str, String); 3]> {
@@ -548,7 +612,7 @@ fn made_here(kind: &str, text: &str) -> bool {
     })
 }
 pub(crate) fn kicad(q: PickP, p: &Project, access: &Access) -> Res<Value> {
-    board(p)?;
+    cc_fab::check_fills(board(p)?).map_err(failed)?;
     let path = access.check(&q.path)?;
     if ["kicad_pro", "kicad_dru"]
         .iter()
@@ -582,6 +646,15 @@ pub(crate) fn kicad(q: PickP, p: &Project, access: &Access) -> Res<Value> {
         out["note"] = json!(
             "The files in kept were not made here, or were changed since, so KiCad checks with the rules in them; pass overwrite: true to replace them"
         );
+    }
+    let areas = cc_kicad::judged_whole(p, cc_drc::Drc::new(p).board_limits());
+    if !areas.is_empty() {
+        let text = format!(
+            "KiCad can report more clearance errors than the check here: tracks run partly through {}, and it judges the whole track by the clearance of the area",
+            areas.join(", ")
+        );
+        let first = out["note"].as_str().map(|n| format!("{n}. "));
+        out["note"] = json!(first.unwrap_or_default() + &text);
     }
     Ok(out)
 }
@@ -635,12 +708,19 @@ fn kicad_project(p: &Project, drc: &cc_drc::Drc, file: &str) -> String {
     });
     format!("{v:#}")
 }
-fn about(name: &str) -> String {
+pub(crate) fn about(name: &str) -> String {
     let layer = |rest: &str| rest.trim_end_matches(".gbr").replace('-', " ");
     if let Some(inner) = name.strip_prefix("panel/") {
         return match inner {
             "gerber/v-score.gbr" => "Panel: lines to score, on both sides".into(),
             "docs/panel.pdf" => "Panel: drawing with dimensions".into(),
+            "fab/ipc-2581-panel.xml" => {
+                "Panel: complete, the board once and its copies, IPC-2581 revision C".into()
+            }
+            "fab/odb-panel.tgz" => {
+                "Panel: complete, the board once and its copies, ODB++ 8.1".into()
+            }
+            "assembly/panel.step" => "Panel: with its parts in 3D, STEP AP214, mm".into(),
             _ => format!("Panel: {}", about(inner)),
         };
     }
@@ -648,7 +728,7 @@ fn about(name: &str) -> String {
         n if n.starts_with("assembly/bom") && n.ends_with(".csv") => "Bill of materials for spreadsheets".into(),
         n if n.starts_with("assembly/bom") => "Bill of materials for reading and printing".into(),
         n if n.starts_with("assembly/pick-and-place") => {
-            "Part positions, mm, same origin as the Gerber files; angles counterclockwise, seen from the top".into()
+            "Part positions, mm, same origin as the Gerber files; angles counterclockwise, seen from the top. A bottom part at 0 lies as if flipped over its top edge, as in KiCad's list".into()
         }
         "assembly/board.step" => "Board with its parts in 3D, STEP AP214, mm".into(),
         "fab/ipc-d-356a.ipc" => {
@@ -658,12 +738,15 @@ fn about(name: &str) -> String {
             "Complete board with stackup, parts and nets, IPC-2581 revision C".into()
         }
         "fab/odb.tgz" => "Complete board with stackup, parts and nets, ODB++ 8.1".into(),
-        "docs/schematic.pdf" => "Schematic".into(),
-        "docs/board.pdf" => "Assembly drawings, board layers and drill drawing".into(),
+        "docs/schematic.pdf" => "Schematic and parts list".into(),
+        "docs/board.pdf" => {
+            "Assembly drawings, board layers, drill drawing and fabrication notes".into()
+        }
+        "CHANGES.txt" => "What changed since the last export of this job".into(),
         "gerber/edge.gbr" => "Board edge".into(),
         "gerber/drill-npth.drl" => "Holes without plating".into(),
         "gerber/drill-pth.drl" => "Plated holes through the whole board".into(),
-        n if n.ends_with(".kicad_pcb") => "Board for KiCad 8 or later".into(),
+        n if n.ends_with(".kicad_pcb") => "Board for KiCad 8 or later; KiCad 10 if vias are open, filled or plugged".into(),
         n if n.ends_with(".kicad_dru") => "Rules for areas and single nets for KiCad".into(),
         n if n.ends_with(".kicad_pro") => "KiCad project with the design rules and net classes".into(),
         n => match n.strip_prefix("gerber/") {
@@ -682,7 +765,7 @@ fn about(name: &str) -> String {
         },
     }
 }
-fn readme(
+pub(crate) fn readme(
     p: &Project,
     drc: &cc_drc::Drc,
     files: &[(String, Vec<u8>)],
@@ -726,6 +809,7 @@ fn readme(
         ("Minimum drill", mm(f.drill)),
         ("Design rule check", checked),
     ];
+    rows.extend(cc_fab::fabrication(p));
     for key in ["revision", "date"] {
         if let Some(v) = p.info.get(key).filter(|v| !v.trim().is_empty()) {
             let title = if key == "date" { "Date" } else { "Revision" };
@@ -757,7 +841,9 @@ fn readme(
         let thick = format!("{} mm", l.thickness.to_mm());
         out += &format!("  {name:<18}{thick:<10}{kind}\r\n");
     }
-    out += "\r\nThe files in gerber/ are enough to make the board. fab/ipc-2581.xml and fab/odb.tgz each hold the same board in\r\none file; use one of the three.\r\n";
+    if files.iter().any(|f| f.0.starts_with("gerber/")) {
+        out += "\r\nThe files in gerber/ are enough to make the board. fab/ipc-2581.xml and fab/odb.tgz each hold the same board in\r\none file; use one of the three.\r\n";
+    }
     out += "\r\nFiles\r\n";
     let wide = files.iter().map(|f| f.0.chars().count()).max().unwrap_or(0);
     for (name, _) in files {
@@ -1128,7 +1214,27 @@ mod tests {
         let v = json!({"path": path});
         let r = s.execute("export.kicad_pcb", &v).unwrap();
         assert_eq!(r["files"].as_array().unwrap().len(), 3);
-        assert!(r.get("kept").is_none());
+        assert!(r.get("kept").is_none() && r.get("note").is_none());
+        // An area that every track runs through, with less and with more clearance than the board.
+        let ring = [(-5.0, 10.0), (60.0, 10.0), (60.0, 16.0), (-5.0, 16.0)];
+        let ring = ring.map(|(x, y)| Pt::mm(x, y));
+        for (clearance, told) in [(100_000, false), (900_000, true)] {
+            let q =
+                json!({"name": "HV", "scope": {"Area": ring}, "limits": {"clearance": clearance}});
+            s.execute("rule.set", &q).unwrap();
+            let q = json!({"path": path, "overwrite": true});
+            // The rule has made the pours old: they are not left out without a word.
+            let was = std::fs::read(&path).unwrap();
+            let e = s.execute("export.kicad_pcb", &q).unwrap_err();
+            assert!(e.message.contains("run pour.fill first"), "{e:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), was);
+            s.execute("pour.fill", &json!({})).unwrap();
+            let r = s.execute("export.kicad_pcb", &q).unwrap();
+            let note = r["note"].as_str().unwrap_or_default();
+            assert_eq!(note.contains("partly through HV"), told, "{r}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
         // Our own files are replaced, the board only if asked.
         assert_eq!(
             s.execute("export.kicad_pcb", &v).unwrap_err().code,
@@ -1258,6 +1364,58 @@ mod tests {
             assert!(text("assembly/bom-Lite_2.html").contains("<dt>Variant</dt><dd>Lite/2</dd>"));
             let absent = json!({"id": id, "symbols": [r1], "fitted": false});
             s.execute("variant.assign", &absent).unwrap();
+        }
+    }
+    #[test]
+    fn old_files_of_ours_are_named() {
+        let d = dir("old-files");
+        let mut s = routed();
+        s.execute("pour.fill", &json!({})).unwrap();
+        for name in [
+            "copper-L3.gbr",
+            "drill-pth-L1-L2.drl",
+            "mine.txt",
+            "photo.png",
+        ] {
+            std::fs::write(d.0.join(name), "old").unwrap();
+        }
+        let r = s.execute("export.gerber", &json!({"path": d.0})).unwrap();
+        assert_eq!(
+            r["other_files"],
+            json!(["copper-L3.gbr", "drill-pth-L1-L2.drl"])
+        );
+        assert!(r["files"].to_string().contains("copper-L1.gbr"));
+        // The board under its old title, and what a job has left.
+        let out = d.0.join("all");
+        s.execute("export.all", &json!({"path": out})).unwrap();
+        std::fs::write(out.join("CHANGES.txt"), "old").unwrap();
+        std::fs::write(out.join("export.json"), "old").unwrap();
+        let title = json!({"fields": {"title": "Aux"}});
+        s.execute("project.set_info", &title).unwrap();
+        let q = json!({"path": out, "overwrite": true});
+        let r = s.execute("export.all", &q).unwrap();
+        // Windows cannot store a file with the name of a device.
+        assert!(out.join("_Aux.kicad_pcb").exists());
+        assert_eq!(
+            r["other_files"],
+            json!([
+                "CHANGES.txt",
+                "divider.kicad_dru",
+                "divider.kicad_pcb",
+                "divider.kicad_pro",
+                "export.json"
+            ])
+        );
+    }
+    #[test]
+    fn names_that_windows_reserves_are_changed() {
+        for (name, want) in [
+            ("con", "_con"),
+            (" LPT1 ", "_LPT1"),
+            ("COM10", "COM10"),
+            ("nul.x", "nul_x"),
+        ] {
+            assert_eq!(safe_name(name), want);
         }
     }
 }

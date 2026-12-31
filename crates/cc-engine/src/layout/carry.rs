@@ -68,6 +68,23 @@ fn path45(a: Pt, b: Pt, straight: bool) -> Vec<Pt> {
     v.dedup();
     v
 }
+/// Where two tracks cross between their ends; the same point whichever comes first.
+fn crossing(x: (Pt, Pt), y: (Pt, Pt)) -> Option<Pt> {
+    let ((a, b), (c, d)) = (x.min(y), x.max(y));
+    let out = |p: Nm, q: Nm, r: Nm, s: Nm| p.max(q) < r.min(s) || r.max(s) < p.min(q);
+    if out(a.x, b.x, c.x, d.x) || out(a.y, b.y, c.y, d.y) {
+        return None;
+    }
+    let of = |p: Pt| cc_geom::cross(a, b, p) as f64;
+    let (e, f) = (of(c), of(d));
+    let side = |p: Pt| cc_geom::cross(c, d, p).signum();
+    if e * f >= 0.0 || side(a) * side(b) >= 0 {
+        return None;
+    }
+    let (k, v) = (e / (e - f), d - c);
+    let by = |v: Nm| (v.0 as f64 * k).round() as i64;
+    Some(c + Pt::new(by(v.x), by(v.y)))
+}
 fn dir(a: Pt, b: Pt) -> (f64, f64) {
     let long = dist(a, b).max(1.0);
     ((b.x.0 - a.x.0) as f64 / long, (b.y.0 - a.y.0) as f64 / long)
@@ -374,6 +391,14 @@ pub fn carry(
                 };
                 let near = between(&t.net, t.layer, lo.x, hi.x).into_iter();
                 at.extend(near.filter_map(|q| touch(q, NEAR)));
+                let same = |o: &&(&TrackId, &Track)| o.1.net == t.net && o.1.layer == t.layer;
+                for (_, o) in tracks.iter().filter(same).filter(|o| o.0 != *id) {
+                    if let Seg::Line { a: c, b: d } = o.seg
+                        && let Some(q) = crossing((a, z), (c, d))
+                    {
+                        at.extend(touch(q, NEAR));
+                    }
+                }
                 for (_, v) in vias
                     .iter()
                     .filter(|(_, v)| v.net == t.net && spans(v, t.layer))

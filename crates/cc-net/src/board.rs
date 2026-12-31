@@ -530,6 +530,14 @@ fn relabel(p: &mut Project, before: &PadNets, log: &mut Vec<String>) {
         .values_mut()
         .flat_map(|c| &mut c.nets)
         .for_each(rename);
+    p.integrity
+        .power
+        .iter_mut()
+        .map(|x| &mut x.net)
+        .for_each(rename);
+    // Two nets that became one keep the first setting.
+    let mut seen = BTreeSet::new();
+    p.integrity.power.retain(|x| seen.insert(x.net.clone()));
     for r in p.rules.values_mut() {
         match &mut r.scope {
             Scope::Net(n) => rename(n),

@@ -1,6 +1,7 @@
 //! Commands on selections: move, copy, paste, align, annotate, text and shapes on sheets.
 mod clip;
 pub(crate) mod shift;
+mod tidy;
 use crate::run::{Res, bad, board_mut, err, field_key, missing, params, parse, sheet_mut};
 use crate::table::schema;
 use crate::{Access, CommandError, CommandSpec, Effect};
@@ -34,6 +35,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         r#"{"type":"object","properties":{"items":"#, schema!(items), r#","by":"#, schema!(pt), r#"},"required":["items","by"],"additionalProperties":false}"#),
     spec!("edit.align", "Align or distribute", "rule", None, Edit,
         r#"{"type":"object","properties":{"items":"#, schema!(items), r#","how":{"enum":["left","right","top","bottom","center_x","center_y","distribute_x","distribute_y"]}},"required":["items","how"],"additionalProperties":false}"#),
+    spec!("edit.tidy", "Tidy up", "align_left", None, Edit,
+        r#"{"type":"object","description":"Lines up parts of a sheet that nearly are, evens the gaps of a row and draws their wires straight and around bodies. The nets stay","properties":{"items":"#, schema!(items), r#"},"required":["items"],"additionalProperties":false}"#),
     spec!("edit.lock", "Lock or unlock", "pin", None, Edit,
         r#"{"type":"object","description":"Footprints, tracks and vias","properties":{"items":"#, schema!(items), r#","locked":{"type":"boolean"}},"required":["items","locked"],"additionalProperties":false}"#),
     spec!("schematic.annotate", "Annotate designators", "label", None, Edit,
@@ -102,6 +105,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, _access: &Access) -> Op
             .and_then(|q| clip::paste(next, clip::read(q.clip)?, clip::Spot::At(q.at), q.sheet)),
         "edit.duplicate" => parse::<Move>(v).and_then(|q| clip::duplicate(next, &q.items, q.by)),
         "edit.align" => parse(v).and_then(|q| align(next, q)),
+        "edit.tidy" => parse(v).and_then(|q| tidy::tidy(next, q)),
         "edit.lock" => parse(v).and_then(|q| lock(next, q)),
         "schematic.annotate" => parse(v).and_then(|q| annotate(next, q)),
         "schematic.set_fields" => parse::<SetFields>(v).and_then(|mut q| {
@@ -165,7 +169,12 @@ fn set_fields(next: &mut Arc<Project>, q: SetFields) -> Res<Value> {
     }
     let ids: Vec<_> = crate::run::whole(p, ids).into_iter().collect();
     crate::run::each(p, &ids, |s| merge(&mut s.fields, &fields));
-    Ok(json!({}))
+    let keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+    let other = crate::channels::own::hidden(p, &ids, &keys);
+    if other.is_empty() {
+        return Ok(json!({}));
+    }
+    Ok(json!({"different_in_channel": other}))
 }
 fn replace(next: &mut Arc<Project>, q: Replace) -> Res<Value> {
     if q.find.is_empty() {
@@ -205,6 +214,11 @@ fn replace(next: &mut Arc<Project>, q: Replace) -> Res<Value> {
                     names.push(name.clone());
                 }
             }
+        }
+    }
+    for f in p.channels.values_mut() {
+        for (_, v) in f.iter_mut().filter(|x| wanted(x.0) && !x.1.is_empty()) {
+            swap(v);
         }
     }
     for n in &names {
@@ -384,6 +398,13 @@ impl Names {
 /// "R12" and "R?" give "R"; a designator without letters gives the part's prefix.
 fn stem<'a>(designator: &'a str, part: Option<&'a Part>) -> &'a str {
     let d = designator.trim().trim_end_matches('?');
+    // The number of R1_CH2 is 1: counting on behind the channel would give the name R1 has in another one.
+    let number = |x: &(usize, &str)| {
+        let d = &d[..x.0];
+        d.ends_with(|c: char| c.is_ascii_digit()) && !d.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let channel = d.match_indices('_').find(number);
+    let d = channel.map_or(d, |x| &d[..x.0]);
     let d = d.trim_end_matches(|c: char| c.is_ascii_digit());
     let own = part.map_or("", |x| x.prefix.as_str());
     [d, own, "U"]

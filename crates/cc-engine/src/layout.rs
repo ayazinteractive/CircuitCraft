@@ -6,6 +6,7 @@ mod copper;
 mod dims;
 mod groups;
 mod thermal;
+mod tidy;
 use crate::edit_ops::shift;
 use crate::run::{Res, bad, board, board_mut, params, parse};
 use crate::table::schema;
@@ -128,9 +129,11 @@ pub const MORE: &[CommandSpec] = &[
         shortcut: None,
         effect: Effect::Edit,
         input: concat!(
-            r#"{"type":"object","description":"Changes tracks and vias in place; what is left out stays. width and layer are for tracks, size, drill, from and to for vias: other layers than the outer two make a blind or buried via, which costs more. The reply lists clashes, and in opened the nets that lost a connection","properties":{"items":"#,
+            r#"{"type":"object","description":"Changes tracks and vias in place; what is left out stays. width and layer are for tracks, size, drill, from, to and finish for vias: other layers than the outer two make a blind or buried via, which costs more. The reply lists clashes, and in opened the nets that lost a connection","properties":{"items":"#,
             schema!(items),
-            r#","net":{"type":"string"},"width":{"type":"integer","minimum":1},"layer":{"type":"integer","minimum":0,"maximum":31},"size":{"type":"integer","minimum":1},"drill":{"type":"integer","minimum":1},"from":{"type":"integer","minimum":0,"maximum":31},"to":{"type":"integer","minimum":0,"maximum":31}},"required":["items"],"additionalProperties":false}"#
+            r#","net":{"type":"string"},"width":{"type":"integer","minimum":1},"layer":{"type":"integer","minimum":0,"maximum":31},"size":{"type":"integer","minimum":1},"drill":{"type":"integer","minimum":1},"from":{"type":"integer","minimum":0,"maximum":31},"to":{"type":"integer","minimum":0,"maximum":31},"finish":"#,
+            crate::finish::finish_schema!(),
+            r#"},"required":["items"],"additionalProperties":false}"#
         ),
     },
     CommandSpec {
@@ -151,7 +154,11 @@ pub const MORE: &[CommandSpec] = &[
         icon: "stitch",
         shortcut: None,
         effect: Effect::Edit,
-        input: r#"{"type":"object","description":"Vias in the exposed pad of a QFN, DFN or power part, on the pad's net and from the top to the bottom copper. A second run replaces the unlocked vias of the first. Places too close to other copper or holes are left out. Run pour.fill afterwards","properties":{"id":{"type":"string","description":"Footprint id or designator"},"pad":{"type":"string","description":"Pad number; default: the largest pad without a hole"},"count":{"type":"integer","minimum":1,"description":"Default: as many as fit at this pitch, at most 6 by 6"},"pitch":{"type":"integer","minimum":1,"description":"Default 1.2 mm, or what the via size needs"},"drill":{"type":"integer","minimum":1,"description":"Default: from the rules of the net"},"size":{"type":"integer","minimum":1}},"required":["id"],"additionalProperties":false}"#,
+        input: concat!(
+            r#"{"type":"object","description":"Vias in the exposed pad of a QFN, DFN or power part, on the pad's net and from the top to the bottom copper. A second run replaces the unlocked vias of the first. Places too close to other copper or holes are left out. Run pour.fill afterwards","properties":{"id":{"type":"string","description":"Footprint id or designator"},"pad":{"type":"string","description":"Pad number; default: the largest pad without a hole"},"count":{"type":"integer","minimum":1,"description":"Default: as many as fit at this pitch, at most 6 by 6"},"pitch":{"type":"integer","minimum":1,"description":"Default 1.2 mm, or what the via size needs"},"drill":{"type":"integer","minimum":1,"description":"Default: from the rules of the net"},"size":{"type":"integer","minimum":1},"finish":"#,
+            crate::finish::finish_schema!(),
+            r#"},"required":["id"],"additionalProperties":false}"#
+        ),
     },
 ];
 params! {
@@ -222,6 +229,42 @@ pub fn unplaced(p: &Project) -> Vec<FootprintId> {
         return Vec::new();
     }
     board_groups(p).into_iter().flatten().filter(out).collect()
+}
+/// The design rule error that the tracks and vias of `new` have more than those of `old`, if there is one. Only what
+/// differs between the two is looked at; poured copper is not, since it gives way.
+pub fn added_fault(old: &Project, new: &Project) -> Option<Finding> {
+    let (a, b) = (old.board.as_ref()?, new.board.as_ref()?);
+    let changed = |x: &Board, y: &Board| -> Vec<Item> {
+        let tracks = x.tracks.iter().filter(|(i, t)| y.tracks.get(i) != Some(t));
+        let vias = x.vias.iter().filter(|(i, v)| y.vias.get(i) != Some(v));
+        let tracks = tracks.map(|(i, _)| Item::Track(*i));
+        tracks.chain(vias.map(|(i, _)| Item::Via(*i))).collect()
+    };
+    let faults = |p: &Project, items: Vec<Item>| -> Vec<Finding> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let drc = Drc::new(p);
+        let all = items.iter().flat_map(|i| drc.faults(i));
+        all.filter(|f| f.severity == Severity::Error).collect()
+    };
+    let now = faults(new, changed(b, a));
+    if now.is_empty() {
+        return None;
+    }
+    let mut was = faults(old, changed(a, b));
+    now.into_iter().find(|f| {
+        // Each old one makes up for one like it with the same thing.
+        let other = |x: &Finding| x.subjects.last().cloned();
+        let like = |x: &Finding| (&x.code, other(x)) == (&f.code, other(f));
+        match was.iter().position(like) {
+            Some(i) => {
+                was.swap_remove(i);
+                false
+            }
+            None => true,
+        }
+    })
 }
 /// The limits that hold where no rule and no net class sets one.
 pub fn default_limits() -> Limits {
@@ -305,6 +348,7 @@ fn bring(old: &Project, next: &mut Arc<Project>) -> Res<BTreeSet<String>> {
         hits.sum()
     };
     let left = carry::carry(was, &mut b, faults);
+    tidy::tidy(was, &mut b);
     let now = board_mut(next)?;
     if *now != b {
         *now = b;

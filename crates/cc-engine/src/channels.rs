@@ -10,27 +10,63 @@ use cc_model::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+pub(crate) mod own;
 
 params! {
     CopyP { from: String, to: Option<Vec<String>>, step: Option<Pt> }
 }
-pub const COMMANDS: &[CommandSpec] = &[CommandSpec {
-    id: "board.copy_layout",
-    label: "Copy layout to other channels",
-    icon: "copy",
-    shortcut: None,
-    effect: Effect::Edit,
-    input: concat!(
-        r#"{"type":"object","description":"Places the parts of the other channels of a sheet like those of one channel and copies its tracks, vias and pours. Without step the part with the most pads stays where it is in each channel and the others go around it. Copper that breaks a clearance is left out and listed","properties":{"from":{"type":"string","description":"The finished channel, such as CH1; project.inspect lists them"},"to":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Default: every other channel of that sheet"},"step":"#,
-        schema!(pt),
-        r#"},"required":["from"],"additionalProperties":false}"#
-    ),
-}];
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: "channel.assign",
+        label: "Change parts in channel",
+        icon: "component",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: r#"{"type":"object","description":"Gives parts of one channel values, fields or a fitted state of their own; the drawing and the other channels stay as they are. Parts are named as schematic.parts lists them, such as R2_CH3","properties":{"symbols":{"type":"array","minItems":1,"items":{"type":"string"}},"fitted":{"type":"boolean","description":"A part that is not fitted is left out of the assembly; it stays in the simulation, as on the drawing"},"fields":{"type":"object","description":"Value, part number or any other field; an empty text removes the field in this channel, null goes back to the drawing","additionalProperties":{"type":["string","null"]}}},"required":["symbols"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "channel.separate",
+        label: "Give channel a sheet of its own",
+        icon: "sheet",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: r#"{"type":"object","description":"Copies the drawing for one channel, or for one more use of a sheet, so it can be changed alone. Designators, footprints and routing stay. A channel of a repeated box gets a box below the drawing, joined by net names","properties":{"channel":{"type":"string","description":"Such as CH2; project.inspect lists them"}},"required":["channel"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "board.copy_layout",
+        label: "Copy layout to other channels",
+        icon: "copy",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","description":"Places the parts of the other channels of a sheet like those of one channel and copies its tracks, vias and pours. Without step the part with the most pads stays where it is in each channel and the others go around it. Copper that breaks a clearance is left out and listed","properties":{"from":{"type":"string","description":"The finished channel, such as CH1; project.inspect lists them"},"to":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Default: every other channel of that sheet"},"step":"#,
+            schema!(pt),
+            r#"},"required":["from"],"additionalProperties":false}"#
+        ),
+    },
+];
 /// `None` if the command is not one of this module's.
 pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, _access: &Access) -> Option<Res<Value>> {
-    (id == "board.copy_layout").then(|| parse(v).and_then(|q| copy_layout(next, q)))
+    Some(match id {
+        "board.copy_layout" => parse(v).and_then(|q| copy_layout(next, q)),
+        "channel.assign" => parse(v).and_then(|q| own::assign(next, q)),
+        "channel.separate" => parse(v).and_then(|q| own::separate(next, q)),
+        _ => return None,
+    })
 }
 
+fn names(all: &[&Use]) -> String {
+    let all: Vec<&str> = all.iter().map(|u| u.name.as_str()).collect();
+    all.join(", ")
+}
+fn unknown(field: &str, name: &str, all: &[&Use]) -> CommandError {
+    let known = if all.is_empty() {
+        "this project has none; set the channels of a sheet box first".into()
+    } else {
+        format!("use one of {}", names(all))
+    };
+    bad(field, format!("No channel is called {name}; {known}"))
+}
 /// Why a part that only a channel has cannot be edited there.
 fn only_drawn(p: &Project, u: &Use, symbol: SymbolId, field: &str) -> CommandError {
     let sheet = p.sheets.get(&u.drawing);
@@ -42,7 +78,7 @@ fn only_drawn(p: &Project, u: &Use, symbol: SymbolId, field: &str) -> CommandErr
     bad(
         field,
         format!(
-            "{own}{} is {own} in channel {}; edit {own} on sheet {sheet} (id {}), it changes in every channel. Use a variant for what differs",
+            "{own}{} is {own} in channel {}; edit {own} on sheet {sheet} (id {}), it changes in every channel, or set fields of this one with channel.assign",
             u.suffix,
             u.name,
             String::from(symbol)
@@ -94,6 +130,129 @@ pub(crate) fn sources_follow(id: &str, old: &Project, next: &mut Arc<Project>) {
         Arc::make_mut(next).analyses = analyses;
     }
 }
+/// The uses that show a drawing, and its things in them. After `channel.separate` none of them may carry the ids of the
+/// drawing, so a drawn id is never looked up in the nets as it is.
+pub(crate) fn shown(p: &Project, drawing: SheetId) -> Res<Vec<Use>> {
+    let mut all = p.uses();
+    all.retain(|u| u.drawing == drawing);
+    if all.is_empty() {
+        return Err(bad("sheet", "No box shows this sheet, so it has no nets"));
+    }
+    Ok(all)
+}
+type Member = (SheetId, Result<PinRef, WireId>);
+fn members(n: &cc_net::Net) -> impl Iterator<Item = Member> + '_ {
+    let pins = n.pins.iter().map(|(s, r)| (*s, Ok(r.clone())));
+    pins.chain(n.wires.iter().map(|(s, w)| (*s, Err(*w))))
+}
+/// Says in the reply which nets a command joined or cut, whatever the command itself found out. New parts and wires do
+/// not count, nor what is gone.
+pub(crate) fn say_nets(id: &str, old: &Project, next: &Project, out: &mut Value) {
+    // `channel.separate` gives the parts new ids and checks the nets itself.
+    let quiet = [
+        "channel.separate",
+        "schematic.set_field",
+        "schematic.set_fields",
+    ];
+    if id.starts_with("project.")
+        || quiet.contains(&id)
+        || old.root != next.root
+        || (old.sheets == next.sheets && old.harnesses == next.harnesses)
+    {
+        return;
+    }
+    let (was, is) = (cc_net::extract(old).0, cc_net::extract(next).0);
+    let place = |nets: &[cc_net::Net]| -> BTreeMap<Member, usize> {
+        let all = nets.iter().enumerate();
+        all.flat_map(|(i, n)| members(n).map(move |m| (m, i)))
+            .collect()
+    };
+    let (before, after) = (place(&was), place(&is));
+    // For these a loose pin on a net is what was asked for.
+    let drawn = [
+        "schematic.wire",
+        "schematic.net",
+        "schematic.connect",
+        "schematic.place",
+    ];
+    let auto = |n: &NetName| {
+        let digits = n.0.rsplit('/').next().and_then(|n| n.strip_prefix('N'));
+        digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let loose = |n: &cc_net::Net| drawn.contains(&id) && n.pins.len() < 2 && auto(&n.name);
+    let mut joined: Vec<&NetName> = Vec::new();
+    for n in &is {
+        let from: BTreeSet<usize> = members(n).filter_map(|m| before.get(&m).copied()).collect();
+        let from: Vec<&cc_net::Net> = from
+            .iter()
+            .map(|i| &was[*i])
+            .filter(|n| !loose(n))
+            .collect();
+        if from.len() > 1 {
+            joined.extend(from.iter().map(|n| &n.name));
+        }
+    }
+    let flat = next.expanded();
+    let names: BTreeMap<SymbolId, &str> = flat
+        .symbols()
+        .map(|(k, y)| (k, y.designator.as_str()))
+        .collect();
+    let mut cut: Vec<(String, String)> = Vec::new();
+    for n in &was {
+        let mut parts: BTreeMap<usize, Vec<Member>> = BTreeMap::new();
+        for m in members(n) {
+            if let Some(i) = after.get(&m) {
+                parts.entry(*i).or_default().push(m);
+            }
+        }
+        // The largest piece is still the net; the others left it.
+        let most = parts
+            .iter()
+            .max_by_key(|x| (x.1.len(), std::cmp::Reverse(*x.0)));
+        let Some(most) = most.map(|x| *x.0).filter(|_| parts.len() > 1) else {
+            continue;
+        };
+        let gone = parts.iter().filter(|x| *x.0 != most).flat_map(|x| x.1);
+        let mut pins: Vec<String> = gone
+            .filter_map(|m| m.1.as_ref().ok())
+            .map(|r| format!("{}.{}", names.get(&r.symbol).unwrap_or(&"?"), r.pin))
+            .collect();
+        let more = pins.len().saturating_sub(4);
+        pins.truncate(4);
+        let mut text = pins.join(", ");
+        if more > 0 {
+            text += &format!(" and {more} more");
+        }
+        if text.is_empty() {
+            text = "a wire".into();
+        }
+        cut.push((n.name.0.clone(), format!("{text} from net {}", n.name.0)));
+    }
+    let Some(o) = out.as_object_mut() else { return };
+    // The command may have said some of it already, in its own words.
+    let mut add = |key: &str, new: Vec<(String, String)>, said: &dyn Fn(&str, &str) -> bool| {
+        let mut all = match o.get(key) {
+            Some(Value::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        for (net, text) in new {
+            if !all
+                .iter()
+                .any(|x| x.as_str().is_some_and(|x| said(x, &net)))
+            {
+                all.push(json!(text));
+            }
+        }
+        if !all.is_empty() {
+            o.insert(key.into(), json!(all));
+        }
+    };
+    let joined = joined.iter().map(|n| (n.0.clone(), n.0.clone())).collect();
+    add("joined", joined, &|x, net| x == net);
+    add("disconnected", cut, &|x, net| {
+        x.ends_with(&format!(" from net {net}"))
+    });
+}
 /// After a deletion: no channel may lose its drawing.
 pub(crate) fn none_left_behind(p: &Project) -> Res<()> {
     let lost = |s: &&Sheet| s.same_as.is_some_and(|of| !p.sheets.contains_key(&of));
@@ -113,7 +272,7 @@ pub(crate) fn none_left_behind(p: &Project) -> Res<()> {
 }
 
 /// The use and everything below it, with the way there.
-fn below(uses: &[Use], top: SheetId) -> BTreeMap<Vec<(usize, u16)>, &Use> {
+pub(crate) fn below(uses: &[Use], top: SheetId) -> BTreeMap<Vec<(usize, u16)>, &Use> {
     let mut way: BTreeMap<SheetId, Vec<(usize, u16)>> = BTreeMap::new();
     let mut out = BTreeMap::new();
     for u in uses {
@@ -165,10 +324,6 @@ fn moved(s: &Seg, go: &dyn Fn(Pt) -> Pt) -> Seg {
 fn copy_layout(next: &mut Arc<Project>, q: CopyP) -> Res<Value> {
     let old = next.clone();
     let uses = old.uses();
-    let names = |all: &[&Use]| -> String {
-        let all: Vec<&str> = all.iter().map(|u| u.name.as_str()).collect();
-        all.join(", ")
-    };
     let channels: Vec<&Use> = uses
         .iter()
         .filter(|u| {
@@ -180,14 +335,9 @@ fn copy_layout(next: &mut Arc<Project>, q: CopyP) -> Res<Value> {
         let found = all
             .iter()
             .find(|u| u.name.eq_ignore_ascii_case(name.trim()));
-        found.map(|u| (**u).clone()).ok_or_else(|| {
-            let known = if all.is_empty() {
-                "this project has none; set the channels of a sheet box first".into()
-            } else {
-                format!("use one of {}", names(all))
-            };
-            bad(field, format!("No channel is called {name}; {known}"))
-        })
+        found
+            .map(|u| (**u).clone())
+            .ok_or_else(|| unknown(field, name, all))
     };
     let from = find(&q.from, &channels, "from")?;
     let siblings: Vec<&Use> = channels
@@ -443,5 +593,7 @@ fn copy_layout(next: &mut Arc<Project>, q: CopyP) -> Res<Value> {
     Ok(out)
 }
 
+#[cfg(test)]
+mod mixed;
 #[cfg(test)]
 mod tests;

@@ -36,6 +36,16 @@ struct Manifest {
     panel: Option<Panel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     measurements: Vec<Measurement>,
+    #[serde(default, skip_serializing_if = "Integrity::is_empty")]
+    integrity: Integrity,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    channels: BTreeMap<SymbolId, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    harnesses: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Fabrication::is_default")]
+    fabrication: Fabrication,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    jobs: Vec<OutputJob>,
 }
 
 fn file(kind: &str, id: u128) -> String {
@@ -279,8 +289,31 @@ fn stage_all(p: &Project, dir: &Path) -> Result<(), String> {
         active_variant: p.active_variant,
         panel: p.panel,
         measurements: p.measurements.clone(),
+        integrity: p.integrity.clone(),
+        channels: p.channels.clone(),
+        harnesses: p.harnesses.clone(),
+        fabrication: p.fabrication.clone(),
+        jobs: p.jobs.clone(),
     };
     stage(dir, MANIFEST, &manifest)
+}
+/// Every harness has a name and at least one member, and there are not too many.
+fn check_harnesses(all: &BTreeMap<String, String>) -> Result<(), String> {
+    const MOST: usize = 1000;
+    if all.len() > MOST {
+        return Err(format!("the project has more than {MOST} harnesses"));
+    }
+    for (name, list) in all {
+        let shown: String = name.chars().take(40).collect();
+        let count = list.split_whitespace().count();
+        if name.trim().is_empty() || name.contains(['{', '}', ' ', ',']) || count == 0 {
+            return Err(format!("harness \"{shown}\": it needs a name and members"));
+        }
+        if count > 256 || list.len() > 256 * MAX_NAME {
+            return Err(format!("harness {shown}: it has more than 256 members"));
+        }
+    }
+    Ok(())
 }
 /// Every child sheet exists, is used once and does not contain itself.
 pub fn check_tree(p: &Project) -> Result<(), String> {
@@ -328,8 +361,16 @@ pub fn load(dir: &Path) -> Result<Project, String> {
         active_variant: m.active_variant,
         panel: m.panel,
         measurements: m.measurements,
+        integrity: m.integrity,
+        channels: m.channels,
+        harnesses: m.harnesses,
+        fabrication: m.fabrication,
+        jobs: m.jobs,
     };
     check_tree(&p)?;
+    check_harnesses(&p.harnesses)?;
+    let e = p.integrity.check();
+    e.map_err(|(_, m)| format!("power and signal integrity: {m}"))?;
     if p.format < 2 {
         let own = p.parts.values_mut().filter_map(|x| x.footprint.as_mut());
         let placed = p.board.iter_mut().flat_map(|b| b.footprints.values_mut());
@@ -365,6 +406,22 @@ fn open_pad(pad: &mut Pad) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn harnesses_of_a_file_are_checked() {
+        let dir = std::env::temp_dir().join(format!("cc-model-harness-{}", std::process::id()));
+        for (name, list, good) in [
+            ("SPI", "SCK CS X{I2C}".to_owned(), true),
+            ("SPI", String::new(), false),
+            ("S{", "A".into(), false),
+            ("SPI", "A ".repeat(257), false),
+        ] {
+            let mut p = samples::divider();
+            p.harnesses.insert(name.into(), list);
+            save(&p, &dir).unwrap();
+            assert_eq!(load(&dir).is_ok(), good, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn format_1_pads_keep_their_openings() {
         let dir = std::env::temp_dir().join(format!("cc-model-v1-{}", std::process::id()));

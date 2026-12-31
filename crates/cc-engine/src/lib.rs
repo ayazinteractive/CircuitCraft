@@ -4,7 +4,11 @@ mod agent_ops;
 mod board_ops;
 mod channels;
 mod edit_ops;
+mod finish;
+mod harness;
 mod import;
+mod integrity;
+mod jobs;
 mod layout;
 mod library;
 mod outputs;
@@ -19,7 +23,7 @@ mod tracks;
 mod variants;
 pub use access::{Access, effect};
 use cc_model::Project;
-pub use layout::{default_limits, exposed_pads, unplaced};
+pub use layout::{added_fault, default_limits, exposed_pads, unplaced};
 use serde_json::Value;
 use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +122,8 @@ impl Session {
         let mut next = self.project.clone();
         let mut out = run::run(id, params, &mut next, self.revision + 1, access)?;
         channels::sources_follow(id, &self.project, &mut next);
+        channels::own::tidy(&mut next);
+        channels::say_nets(id, &self.project, &next, &mut out);
         layout::follow(id, &self.project, &mut next, &mut out)?;
         layout::redraw(&self.project, &mut next, &mut out);
         // These leave fresh fills behind.
@@ -231,11 +237,15 @@ pub fn commands() -> &'static [CommandSpec] {
             library::COMMANDS,
             outputs::COMMANDS,
             panel::COMMANDS,
+            jobs::COMMANDS,
             import::COMMANDS,
             variants::COMMANDS,
+            finish::COMMANDS,
             layout::COMMANDS,
             sim_ops::COMMANDS,
             channels::COMMANDS,
+            harness::COMMANDS,
+            integrity::COMMANDS,
             layout::MORE,
         ]
         .concat()

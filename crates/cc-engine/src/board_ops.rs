@@ -96,6 +96,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         input: concat!(
             r#"{"type":"object","description":"Vias on a fixed grid wherever the zones of the net overlap on all their layers and the design rules leave room. Run pour.fill afterwards","properties":{"net":{"type":"string"},"pitch":{"type":"integer","minimum":1},"area":"#,
             schema!(ring),
+            r#","finish":"#,
+            crate::finish::finish_schema!(),
             r#"},"required":["net","pitch"],"additionalProperties":false}"#
         ),
     },
@@ -115,7 +117,7 @@ params! {
     StackP { layers: Vec<Layer> }
     ImpedanceP { layer: LayerId, width: Nm, gap: Option<Nm>, target: Option<f64> }
     ZoneP { id: Option<ZoneId>, net: Option<NetName>, layers: Vec<LayerId>, outline: Vec<Pt>, priority: Option<u32>, keepout: Option<bool> }
-    StitchP { net: NetName, pitch: Nm, area: Option<Vec<Pt>> }
+    StitchP { net: NetName, pitch: Nm, area: Option<Vec<Pt>>, finish: Option<crate::finish::FinishP> }
     TeardropP { enable: bool, nets: Option<Vec<NetName>> }
 }
 /// `None` if the command is not one of this module's.
@@ -730,6 +732,7 @@ fn zone(next: &mut Arc<Project>, mut q: ZoneP) -> Res<Value> {
 }
 
 fn stitch(next: &mut Arc<Project>, mut q: StitchP, access: &Access) -> Res<Value> {
+    let finish = crate::finish::given(&q.finish)?;
     let b = board(next)?;
     known(b, &q.net, "net")?;
     if let Some(a) = &mut q.area {
@@ -748,6 +751,7 @@ fn stitch(next: &mut Arc<Project>, mut q: StitchP, access: &Access) -> Res<Value
             from: F_CU,
             to: B_CU,
             locked: false,
+            finish,
         }
     };
     let least = via(Pt::default()).drill + cc_drc::HOLE_GAP;
@@ -867,7 +871,7 @@ impl Copper {
     }
 }
 
-fn teardrops(next: &mut Arc<Project>, q: TeardropP) -> Res<Value> {
+pub(crate) fn teardrops(next: &mut Arc<Project>, q: TeardropP) -> Res<Value> {
     let b = board(next)?;
     for n in q.nets.iter().flatten() {
         known(b, n, "nets")?;

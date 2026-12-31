@@ -36,7 +36,7 @@ pub fn image(v: &Value, size: u64) -> Outcome<(String, Value)> {
     resvg::render(&tree, to, &mut map.as_mut());
     let png = map.encode_png().map_err(|e| fault(&e.to_string()))?;
     let text = json!({"marks": v["marks"], "notes": v["notes"],
-        "ruler": "Numbers along the edges are millimetres, y down; region takes nm"});
+        "ruler": "Numbers along the edges are millimeters, y down; region takes nm"});
     Ok((base64(&png), compact::mark(text)))
 }
 fn base64(bytes: &[u8]) -> String {

@@ -1,5 +1,5 @@
 //! Several copies of the board on one panel for the assembly house.
-use crate::outputs::{State, unknown_parts, write_all};
+use crate::outputs::{State, step, unknown_parts, write_folder};
 use crate::run::{Empty, Res, bad, board, err, failed, params, parse};
 use crate::{Access, CommandSpec, Effect};
 use cc_model::*;
@@ -21,7 +21,7 @@ macro_rules! schema {
             $about,
             r#" Lengths in nm. What is left out stays as it is, or gets a default that suits the board","properties":{"#,
             $more,
-            r#""gap":{"type":"integer","description":"Between boards and to the rails; default 0 for v_score, 2000000 for tabs"},"rails":{"type":"object","description":"Strips around the boards, 0 for none; default 5000000 at the top and bottom","properties":{"top":{"type":"integer"},"bottom":{"type":"integer"},"left":{"type":"integer"},"right":{"type":"integer"}},"additionalProperties":false},"turn":{"type":"boolean","description":"Turn every second board by 180 degrees"},"separation":{"enum":["v_score","tabs"],"description":"v_score needs a rectangular board; tabs are routed and have a row of small holes"},"tabs":{"type":"object","properties":{"width":{"type":"integer"},"count":{"type":"integer","description":"On each side; short sides get fewer"},"hole":{"type":"integer","description":"Diameter"},"pitch":{"type":"integer","description":"Between the centres of the holes"}},"additionalProperties":false},"tooling":{"type":"integer","description":"Diameter of the tooling holes, 0 for none"},"fiducials":{"type":"boolean"},"text":{"type":"boolean","description":"Name, revision and date on the rail"},"limit":{"type":"object","description":"The largest panel the fab takes, in either orientation","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}},"additionalProperties":false"#,
+            r#""gap":{"type":"integer","description":"Between boards and to the rails; default 0 for v_score, 2000000 for tabs"},"rails":{"type":"object","description":"Strips around the boards, 0 for none; default 5000000 at the top and bottom","properties":{"top":{"type":"integer"},"bottom":{"type":"integer"},"left":{"type":"integer"},"right":{"type":"integer"}},"additionalProperties":false},"turn":{"type":"boolean","description":"Turn every second board by 180 degrees"},"separation":{"enum":["v_score","tabs"],"description":"v_score needs a rectangular board; tabs are routed and have a row of small holes"},"tabs":{"type":"object","properties":{"width":{"type":"integer"},"count":{"type":"integer","description":"On each side; short sides get fewer"},"hole":{"type":"integer","description":"Diameter"},"pitch":{"type":"integer","description":"Between the centers of the holes"}},"additionalProperties":false},"tooling":{"type":"integer","description":"Diameter of the tooling holes, 0 for none"},"fiducials":{"type":"boolean"},"text":{"type":"boolean","description":"Name, revision and date on the rail"},"limit":{"type":"object","description":"The largest panel the fab takes, in either orientation","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}},"additionalProperties":false"#,
             $end
         )
     };
@@ -80,7 +80,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Export panel",
         "gerber",
         File,
-        r#"{"type":"object","properties":{"path":{"type":"string","description":"Folder for the panel: gerber/ with drill, paste and V-score files, assembly/ with parts list and pick and place (R1 on the second board is R1_2), docs/panel.pdf"},"overwrite":{"type":"boolean"},"force":{"type":"boolean","description":"Export even if the board is not ready or panel.check has errors"}},"required":["path"],"additionalProperties":false}"#
+        r#"{"type":"object","properties":{"path":{"type":"string","description":"Folder for the panel: gerber/ with drill, paste and V-score files, fab/ with IPC-2581 and ODB++ (one step for the board and one that repeats it), assembly/ with parts list, pick and place (R1 on the second board is R1_2) and a STEP model, docs/panel.pdf. left_out names what is missing in them"},"overwrite":{"type":"boolean"},"force":{"type":"boolean","description":"Export even if the board is not ready or panel.check has errors"}},"required":["path"],"additionalProperties":false}"#
     ),
 ];
 /// `None` if the command is not one of this module's.
@@ -176,9 +176,14 @@ fn auto(next: &mut Arc<Project>, q: Set) -> Res<Value> {
 }
 type Files = Vec<(String, Vec<u8>)>;
 /// The files of the panel, named below a folder of their own. `export.all` can add them to the rest.
-pub(crate) fn files(p: &Project, force: bool) -> Res<(cc_fab::Plan, Files)> {
+/// Last come sentences about what is not in them.
+pub(crate) fn files(
+    p: &Project,
+    force: bool,
+    access: &Access,
+) -> Res<(cc_fab::Plan, Files, Vec<String>)> {
     board(p)?;
-    let (plan, files) = cc_fab::panel_files(p).map_err(failed)?;
+    let (plan, mut files) = cc_fab::panel_files(p).map_err(failed)?;
     if !force && let Some(first) = plan.errors().next() {
         return Err(err(
             "not_ready",
@@ -189,7 +194,29 @@ pub(crate) fn files(p: &Project, force: bool) -> Res<(cc_fab::Plan, Files)> {
             ),
         ));
     }
-    Ok((plan, files))
+    let missing = plan.findings.iter().filter(|f| f.code == "panel.exchange");
+    let mut left_out: Vec<String> = missing.map(|f| format!("fab: {}", f.message)).collect();
+    // Nobody makes the panel from this one, so it never holds back the rest.
+    let name = "assembly/panel.step";
+    let whole = cc_fab::panel_board(p).map_err(failed)?;
+    match step(p, &whole, access, true, false) {
+        Ok(made) => {
+            // Every copy lacks the same models; the first one tells.
+            let first = made.missing.iter().filter_map(|m| {
+                let part = m.designator.strip_suffix("_1")?;
+                Some(format!("{name}: {part} is not in it, {}", m.reason))
+            });
+            left_out.extend(first);
+            left_out.extend(made.notes.iter().map(|n| format!("{name}: {n}")));
+            if !plan.score.is_empty() {
+                left_out.push(format!("{name}: the V-score grooves are not cut"));
+            }
+            files.push((name.into(), made.bytes));
+        }
+        Err(e) if e.code == "cancelled" => return Err(e),
+        Err(e) => left_out.push(format!("{name}: {}", e.message)),
+    }
+    Ok((plan, files, left_out))
 }
 fn export(p: &Project, q: ExportP, access: &Access) -> Res<Value> {
     board(p)?;
@@ -197,28 +224,14 @@ fn export(p: &Project, q: ExportP, access: &Access) -> Res<Value> {
     if !q.force {
         state.ready()?;
     }
-    let (plan, files) = files(p, q.force)?;
+    let (plan, files, left_out) = files(p, q.force, access)?;
     let dir = access.check(&q.path)?;
-    let names: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
-    let files = files
-        .into_iter()
-        // Each one again: a folder inside may be a link to somewhere else.
-        .map(|(name, bytes)| Ok((access.check(&dir.join(name))?, bytes)))
-        .collect::<Res<Vec<_>>>()?;
-    write_all(&files, q.overwrite)?;
-    // An old layer next to the new ones would be sent to the fab with them.
-    let there = std::fs::read_dir(dir.join("gerber"))
-        .into_iter()
-        .flatten()
-        .flatten();
-    let mut other: Vec<String> = there
-        .map(|f| format!("gerber/{}", f.file_name().to_string_lossy()))
-        .filter(|n| !names.contains(n))
-        .collect();
-    other.sort();
+    let folders = ["gerber", "fab", "assembly", "docs"];
+    let made = write_folder(access, &dir, files, &folders, q.overwrite)?;
     let mut out = report(&plan);
-    out["files"] = json!(names);
-    out["other_files"] = json!(other);
+    out["files"] = made["files"].clone();
+    out["other_files"] = made["other_files"].clone();
+    out["left_out"] = json!(left_out);
     state.tell(&mut out);
     if let Some(text) = unknown_parts(p) {
         out["parts_note"] = json!(text);
@@ -322,6 +335,64 @@ mod tests {
             .unwrap();
         let text = std::fs::read_to_string(dir.join("q/project.ccraft")).unwrap();
         assert!(!text.contains("panel"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_panel_is_one_body_with_the_models_of_every_copy() {
+        let dir = std::env::temp_dir().join(format!("cc-panel-step-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The bare board serves as the model of R1.
+        let mut s = Session::new(samples::divider());
+        s.execute("route.auto", &json!({})).unwrap();
+        let model = dir.join("model.step");
+        let v = json!({"path": model, "parts": false});
+        s.execute("export.step", &v).unwrap();
+        let mut p = (**s.project()).clone();
+        let b = p.board.as_mut().unwrap();
+        let f = b
+            .footprints
+            .values_mut()
+            .find(|f| f.designator == "R1")
+            .unwrap();
+        f.footprint.models = vec![Model3d {
+            path: model.display().to_string(),
+            offset: [0.0; 3],
+            scale: [1.0; 3],
+            rotate: [0.0; 3],
+        }];
+        let mut s = Session::new(p);
+        for (separation, holes) in [("tabs", true), ("v_score", false)] {
+            let v = json!({"separation": separation, "columns": 2, "rows": 1, "turn": true});
+            let size = s.execute("panel.set", &v).unwrap()["size"].clone();
+            let out = dir.join(separation);
+            let v = s
+                .execute("export.panel", &json!({"path": out, "force": true}))
+                .unwrap();
+            let left = v["left_out"].to_string();
+            // Told once for both copies, and nothing about the part that has a model.
+            assert_eq!(left.matches("R2 is not in it").count(), 1, "{left}");
+            assert!(
+                !left.contains("R1 ") && left.contains("grooves") != holes,
+                "{left}"
+            );
+            let file = out.join("assembly/panel.step");
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(text.matches("'R1_1'").count() > 0, text.contains("'R1_2'"));
+            let all = cc_step::read(&file, 0.05).unwrap();
+            let span = |k: usize| {
+                let v = || {
+                    all.iter()
+                        .flat_map(|t| t.at.iter().map(move |q| f64::from(q[k])))
+                };
+                (v().fold(f64::MAX, f64::min), v().fold(f64::MIN, f64::max))
+            };
+            // The plate itself is as large as the panel; the models reach further.
+            let plate = |k: usize| size[["x", "y"][k]].as_f64().unwrap() / 1e6;
+            assert!(
+                span(0).1 - span(0).0 >= plate(0) - 0.01
+                    && span(1).1 - span(1).0 >= plate(1) - 0.01
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

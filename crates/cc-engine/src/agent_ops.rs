@@ -138,15 +138,31 @@ fn net(next: &mut Arc<Project>, q: NetP) -> Res<Value> {
             let s = next.sheets.get(&sheet).ok_or_else(|| missing("sheet"))?;
             let touching = s.wires.values().any(|w| on_wire(at, &w.path));
             if touching || others(next).contains(&at) {
-                let own = cc_net::extract(next).0;
-                let own = own.iter().find(|n| {
-                    n.pins
-                        .iter()
-                        .any(|(_, r)| pins(next, sheet).iter().any(|x| x.0 == *r && x.1 == at))
-                });
-                if own.is_some_and(|n| n.name == label) {
+                let uses = crate::channels::shown(next, sheet)?;
+                let nets = cc_net::extract(next).0;
+                let here = pins(next, sheet).into_iter().filter(|x| x.1 == at);
+                let here: Vec<PinRef> = here.map(|x| x.0).collect();
+                let of = |u: &Use| {
+                    let own = |x: &(SheetId, PinRef)| {
+                        let is = |r: &PinRef| u.symbol(r.symbol) == x.1.symbol && r.pin == x.1.pin;
+                        x.0 == u.id && here.iter().any(is)
+                    };
+                    nets.iter().find(|n| n.pins.iter().any(own))
+                };
+                // The label counts, not the name the net has in the end: that may come from outside.
+                let named = |u: &Use| {
+                    of(u).is_some_and(|n| {
+                        let labelled = |w: (&WireId, &Wire)| {
+                            w.1.net_name.as_deref().map(str::trim) == Some(name)
+                                && n.wires.contains(&(u.id, u.wire(*w.0)))
+                        };
+                        n.name == label || s.wires.iter().any(labelled)
+                    })
+                };
+                if uses.iter().all(named) {
                     continue;
                 }
+                let own = uses.first().and_then(of);
                 let on = own.map_or("another net", |n| n.name.0.as_str());
                 let message = format!(
                     "{pin} is already connected to {on}; delete that wire first or use net.rename"
@@ -190,10 +206,20 @@ fn net(next: &mut Arc<Project>, q: NetP) -> Res<Value> {
         }
     }
     let nets = cc_net::extract(next).0;
-    let count = nets
-        .iter()
-        .find(|n| n.name == label)
-        .map_or(0, |n| n.pins.len());
+    let mut on = nets.iter().find(|n| n.name == label);
+    // A label on a sheet that is not the main one is only part of the name of its net.
+    if on.is_none()
+        && let Some((sheet, _)) = done.first()
+    {
+        let u = crate::channels::shown(next, *sheet)?.into_iter().next();
+        let wires = next.sheets.get(sheet).map(|s| &s.wires);
+        let mut own = wires.into_iter().flatten();
+        let own = own.find(|w| w.1.net_name.as_deref().map(str::trim) == Some(name));
+        if let (Some(u), Some((w, _))) = (u, own) {
+            on = nets.iter().find(|n| n.wires.contains(&(u.id, u.wire(*w))));
+        }
+    }
+    let count = on.map_or(0, |n| n.pins.len());
     Ok(json!({"net": label, "wires_added": added, "pins_on_net": count}))
 }
 
@@ -219,18 +245,56 @@ fn swap(next: &mut Arc<Project>, q: SwapP) -> Res<Value> {
         .ok_or_else(|| missing("part"))?
         .clone();
     let all = cc_net::extract(next).0;
+    // One channel stands for all: what is drawn on this sheet is the same in each.
+    let uses = crate::channels::shown(next, sheet)?;
+    let u = uses.first().ok_or_else(|| missing("sheet"))?;
+    let me = u.symbol(q.id);
+    if !all.iter().any(|n| n.pins.iter().any(|x| x.1.symbol == me)) && !part.pins.is_empty() {
+        return Err(missing("nets of the symbol"));
+    }
+    let drawn = &next.sheets[&sheet];
+    let mut taken: std::collections::HashSet<String> = (next.sheets.values())
+        .flat_map(|s| s.wires.values())
+        .filter_map(|w| Some(w.net_name.as_deref()?.trim().to_lowercase()))
+        .collect();
+    let mut label_of = |n: &cc_net::Net| -> String {
+        let label = |(id, w): (&WireId, &Wire)| {
+            let own = n.wires.contains(&(u.id, u.wire(*id)));
+            w.net_name
+                .as_deref()
+                .filter(|_| own)
+                .map(|n| n.trim().to_owned())
+        };
+        let power = drawn.symbols.values().any(|y| {
+            let part = next.parts.get(&y.part);
+            part.is_some_and(|x| x.prefix == "#PWR" && x.name == n.name.0)
+        });
+        let base = n.name.0.rsplit('/').next().unwrap_or("NET");
+        match drawn.wires.iter().find_map(label) {
+            Some(n) => n,
+            None if n.is_ground || power => n.name.0.clone(),
+            None => cc_net::unique_name(base, &mut taken),
+        }
+    };
+    let mut names: Vec<(usize, String)> = Vec::new();
     // Nets that hold on to something else than this symbol, by the name of the pin.
     let mut nets: BTreeMap<String, String> = BTreeMap::new();
-    for n in &all {
-        let others = n.pins.iter().any(|x| x.1.symbol != q.id);
-        for (_, r) in n.pins.iter().filter(|x| others && x.1.symbol == q.id) {
+    for (i, n) in all.iter().enumerate() {
+        let others = n.pins.iter().any(|x| x.1.symbol != me);
+        let own = || n.pins.iter().filter(|x| x.1.symbol == me);
+        if !others || own().next().is_none() {
+            continue;
+        }
+        let label = label_of(n);
+        names.push((i, label.clone()));
+        for (_, r) in own() {
             let name = part
                 .pins
                 .iter()
                 .find(|x| x.number == r.pin)
                 .map(|x| x.name.to_lowercase());
             if let Some(name) = name.filter(|n| !["", "~"].contains(&n.as_str())) {
-                nets.insert(name, n.name.0.clone());
+                nets.insert(name, label.clone());
             }
         }
     }
@@ -241,11 +305,27 @@ fn swap(next: &mut Arc<Project>, q: SwapP) -> Res<Value> {
         .map(|x| x.1)
         .collect();
     let s = &next.sheets[&sheet];
+    let ports: Vec<Pt> = (s.children.iter())
+        .flat_map(|c| c.ports.iter().map(|x| x.1))
+        .collect();
+    // What the old wires led to keeps the name of the net: a stub at the far end, a label on a wire that met them.
+    let mut stubs: Vec<Wire> = Vec::new();
+    let mut labels: Vec<(WireId, String)> = Vec::new();
     let mut gone = vec![Item::Symbol(sheet, q.id)];
     for (id, w) in &s.wires {
         let (Some(a), Some(b)) = (w.path.first(), w.path.last()) else {
             continue;
         };
+        let ends = [own.contains(a), own.contains(b)];
+        let net = all
+            .iter()
+            .position(|n| n.wires.contains(&(u.id, u.wire(*id))));
+        let label = names.iter().find(|x| Some(x.0) == net).map(|x| x.1.clone());
+        if let (true, Some(name)) = (ends.contains(&true), &label) {
+            let meets = |o: &Wire| o.path.iter().any(|q| on_wire(*q, &w.path));
+            let met = s.wires.iter().filter(|(k, o)| *k != id && meets(o));
+            labels.extend(met.map(|x| (*x.0, name.clone())));
+        }
         let far = match (own.contains(a), own.contains(b)) {
             (true, false) => *b,
             (false, true) => *a,
@@ -270,11 +350,57 @@ fn swap(next: &mut Arc<Project>, q: SwapP) -> Res<Value> {
                 .is_some_and(|y| y.designator.starts_with("#PWR"))
         });
         gone.push(Item::Wire(sheet, *id));
-        if !busy && grounds {
+        let bare = !busy && grounds;
+        if let (false, Some(name)) = (bare && !ports.contains(&far), label) {
+            let mut path = w.path.clone();
+            if far == *a {
+                path.reverse();
+            }
+            // Up to one grid step, and never as far as the old pin.
+            if let [.., from, to] = path[..] {
+                let d = from - to;
+                let long = d.x.0.abs().max(d.y.0.abs()).max(1);
+                let part = GRID.min(long / 2);
+                let step = |v: Nm| (i128::from(v.0) * i128::from(part) / i128::from(long)) as i64;
+                stubs.push(Wire {
+                    path: vec![to, to + Pt::new(step(d.x), step(d.y))],
+                    from: None,
+                    to: None,
+                    net_name: Some(name),
+                });
+            }
+        }
+        if bare {
             gone.extend(there.into_iter().map(|r| Item::Symbol(sheet, r.symbol)));
         }
     }
+    // Pins that lay on the old ones.
+    let beside: Vec<(String, Pt)> = pins(next, sheet)
+        .into_iter()
+        .filter(|x| x.0.symbol != q.id && own.contains(&x.1))
+        .filter_map(|(r, at)| {
+            let r = (
+                u.id,
+                PinRef {
+                    symbol: u.symbol(r.symbol),
+                    pin: r.pin,
+                },
+            );
+            let net = all.iter().position(|n| n.pins.contains(&r))?;
+            Some((names.iter().find(|x| x.0 == net)?.1.clone(), at))
+        })
+        .collect();
+    let lost: Vec<String> = crate::channels::own::own_values(next, q.id);
     step(next, "edit.delete", json!({"items": gone}))?;
+    if let Some(s) = Arc::make_mut(next).sheets.get_mut(&sheet) {
+        for (id, name) in labels {
+            if let Some(w) = s.wires.get_mut(&id).filter(|w| w.net_name.is_none()) {
+                w.net_name = Some(name);
+            }
+        }
+        s.wires
+            .extend(stubs.into_iter().map(|w| (WireId::new(), w)));
+    }
     let place = json!({"part": q.part, "designator": old.designator, "at": old.at, "sheet": sheet, "rot": old.rot, "value": q.value});
     let mut out = step(next, "schematic.place", place)?;
     let p = &**next;
@@ -319,6 +445,17 @@ fn swap(next: &mut Arc<Project>, q: SwapP) -> Res<Value> {
     }
     for (name, pins) in &joined {
         step(next, "schematic.net", json!({"name": name, "pins": pins}))?;
+    }
+    for (name, at) in beside {
+        let there = pins(next, sheet).into_iter().find(|x| x.1 == at);
+        let y = there.and_then(|(r, _)| {
+            let y = next.sheets[&sheet].symbols.get(&r.symbol)?;
+            Some(format!("{}.{}", y.designator, r.pin))
+        });
+        step(next, "schematic.net", json!({"name": name, "pins": [y]}))?;
+    }
+    if !lost.is_empty() {
+        out["own_values_lost"] = json!(lost);
     }
     out["nets"] = json!(joined);
     if !open.is_empty() {
@@ -426,7 +563,7 @@ fn marks(
 pub fn resolve(id: &str, v: &Value, p: &Project) -> Res<Option<Value>> {
     let is_name = |s: &str| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit());
     // A variant can differ from channel to channel, so it knows the parts by their names there.
-    let flat = if id == "variant.assign" {
+    let flat = if ["variant.assign", "channel.assign"].contains(&id) {
         p.expanded()
     } else {
         std::borrow::Cow::Borrowed(p)
