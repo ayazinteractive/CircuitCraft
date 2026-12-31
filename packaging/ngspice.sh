@@ -40,7 +40,9 @@ esac
 if [ -n "${CXX:-}" ]; then
   # libtool names these itself, so the linker finds them here first, where only the static ones are.
   mkdir "$work/static"
-  for l in stdc++ winpthread gcc_eh; do
+  names="stdc++ gcc_eh"
+  if [ "$(uname -s)" != Linux ]; then names="$names winpthread pthread"; fi
+  for l in $names; do
     file=$(g++ -print-file-name="lib$l.a")
     if [ -f "$file" ]; then cp "$file" "$work/static/"; fi
   done
@@ -92,7 +94,10 @@ case $(uname -s) in
 esac
 if [ -n "$needs" ]; then
   echo "ngspice needs more than the system has: $needs" >&2
-  grep -E 'o ngspice(.exe)? ' "$work/build/make.log" | tail -2 | cut -c1-3000 >&2
+  grep -E 'o (ngspice|analog)[a-z.]* ' "$work/build/make.log" | tail -3 | cut -c1-3000 >&2
+  if command -v objdump > /dev/null; then
+    for f in "$out"/bin/* "$models"/*.cm; do echo "$f: $(objdump -p "$f" | grep -ciE 'pthread|stdc')" >&2; done
+  fi
   exit 1
 fi
 cd "$root"
