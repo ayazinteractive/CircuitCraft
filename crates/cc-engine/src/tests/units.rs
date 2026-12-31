@@ -501,14 +501,9 @@ fn hidden_supply_pins_join_the_net_of_their_name() {
 }
 #[test]
 fn a_unit_joins_a_component_with_its_own_footprint() {
-    let (s, _) = start(dual());
+    let (mut s, _) = start(dual());
+    let a = put(&mut s, "DUAL", 1, None, Pt::default());
     let mut p = (**s.project()).clone();
-    let (mut s, a) = {
-        let mut s = Session::new(p.clone());
-        let a = put(&mut s, "DUAL", 1, None, Pt::default());
-        p = (**s.project()).clone();
-        (s, a)
-    };
     // As after choosing a footprint: the component has its own copy of the part.
     let (id, old) = p.parts.iter().find(|x| x.1.name == "DUAL").unwrap();
     let (id, mut own) = (PartId(id.0 + 1), old.clone());
@@ -524,7 +519,7 @@ fn a_unit_joins_a_component_with_its_own_footprint() {
         .unwrap()
         .part = id;
     let name = p.sheets[&root].symbols[&a].designator.clone();
-    s = Session::new(p);
+    let mut s = Session::new(p);
     put(&mut s, "DUAL", 2, Some(&name), Pt::new(20 * G, 0));
     assert!(
         s.project()

@@ -763,3 +763,30 @@ fn margins_of_pads_are_read_and_written() {
     let again = open_board(&write_pcb(&read.project).unwrap()).unwrap();
     assert_eq!(of(&again.project), want);
 }
+
+#[test]
+fn the_stackup_survives_kicad() {
+    let mut p = samples::divider();
+    let b = p.board.as_mut().unwrap();
+    for l in &mut b.layers {
+        if l.kind == LayerKind::Dielectric {
+            (l.thickness, l.epsilon_r) = (Nm::mm(0.71), Some(4.1));
+        }
+    }
+    let want: Vec<_> = b
+        .layers
+        .iter()
+        .filter(|l| l.thickness.0 > 0 && l.kind != LayerKind::Silk)
+        .map(|l| (l.name.clone(), l.thickness, l.epsilon_r))
+        .collect();
+    let text = write_pcb(&p).unwrap();
+    assert!(text.contains("(general (thickness 0.8))"));
+    let read = open_board(&text).unwrap().project.board.unwrap();
+    let got: Vec<_> = read
+        .layers
+        .iter()
+        .filter(|l| l.thickness.0 > 0 && l.kind != LayerKind::Silk)
+        .map(|l| (l.name.clone(), l.thickness, l.epsilon_r))
+        .collect();
+    assert_eq!(got, want);
+}

@@ -352,6 +352,49 @@ fn bridged(p: &Poly) -> Result<Vec<Pt>, String> {
 }
 
 /// KiCad 8 format (20240108). Up-to-date zone fills are written too.
+/// The thickness of the board in mm and its layers from top to bottom.
+fn stackup(b: &Board) -> Result<(f64, String), String> {
+    let part = |l: &&Layer| {
+        matches!(
+            l.kind,
+            LayerKind::Copper | LayerKind::Dielectric | LayerKind::Mask
+        )
+    };
+    let stack: Vec<&Layer> = b.layers.iter().filter(part).collect();
+    let total: i64 = stack.iter().map(|l| l.thickness.0).sum();
+    if !stack.iter().any(|l| l.kind == LayerKind::Dielectric) || total <= 0 {
+        return Ok((1.6, String::new()));
+    }
+    let mut out = String::from(" (stackup\n");
+    let mut sheets = 0;
+    for l in stack {
+        let (name, kind) = match l.kind {
+            LayerKind::Dielectric => {
+                sheets += 1;
+                (format!("dielectric {sheets}"), "core")
+            }
+            LayerKind::Mask if l.id == F_MASK => (layer_name(l.id)?, "Top Solder Mask"),
+            LayerKind::Mask => (layer_name(l.id)?, "Bottom Solder Mask"),
+            _ => (layer_name(l.id)?, "copper"),
+        };
+        let _ = write!(
+            out,
+            "(layer {} (type {}) (thickness {})",
+            q(&name),
+            q(kind),
+            l.thickness.to_mm()
+        );
+        if l.kind == LayerKind::Dielectric {
+            let _ = write!(out, " (material {})", q(&l.name));
+        }
+        if let Some(e) = l.epsilon_r {
+            let _ = write!(out, " (epsilon_r {e})");
+        }
+        out.push_str(")\n");
+    }
+    out.push(')');
+    Ok((Nm(total).to_mm(), out))
+}
 pub fn write_pcb(p: &Project) -> Result<String, String> {
     let b = p.board.as_ref().ok_or("project has no board")?;
     let names: BTreeSet<&str> = b
@@ -371,8 +414,9 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
             .copied()
             .unwrap_or(0)
     };
-    let mut o = String::from(
-        "(kicad_pcb (version 20240108) (generator \"circuitcraft\") (generator_version \"8.0\")\n(general (thickness 1.6))\n(paper \"A4\")\n(layers\n",
+    let (thickness, stackup) = stackup(b)?;
+    let mut o = format!(
+        "(kicad_pcb (version 20240108) (generator \"circuitcraft\") (generator_version \"8.0\")\n(general (thickness {thickness}))\n(paper \"A4\")\n(layers\n",
     );
     let mut copper = BTreeSet::from([F_CU, B_CU]);
     copper.extend(
@@ -385,7 +429,10 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
         let kind = if l.0 < 32 { "signal" } else { "user" };
         let _ = writeln!(o, "({} {} {kind})", l.0, q(&layer_name(l)?));
     }
-    o.push_str(")\n(setup (pad_to_mask_clearance 0))\n(net 0 \"\")\n");
+    let _ = write!(
+        o,
+        ")\n(setup{stackup} (pad_to_mask_clearance 0))\n(net 0 \"\")\n"
+    );
     for (n, i) in &nets {
         let _ = writeln!(o, "(net {i} {})", q(n));
     }
