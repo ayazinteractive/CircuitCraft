@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 /// ngspice vector name → the names it is shown under and their sign; an empty list hides it.
 pub(crate) type Names = BTreeMap<String, Vec<(String, f64)>>;
 
-pub(crate) fn parse(bytes: &[u8], shown: &Names) -> Result<RunData, String> {
+pub(crate) fn parse(bytes: &[u8], shown: &Names, plot: &str) -> Result<RunData, String> {
     const MARK: &[u8] = b"Binary:\n";
     let at = bytes
         .windows(MARK.len())
@@ -20,8 +20,13 @@ pub(crate) fn parse(bytes: &[u8], shown: &Names) -> Result<RunData, String> {
             .map(str::trim)
             .unwrap_or("")
     };
+    // A failed run leaves a plot of constants (boltz, pi).
+    let found = field("Plotname:");
+    if !found.contains(plot) {
+        return Err(format!("expected a result of {plot}, ngspice gave {found}"));
+    }
     let complex = field("Flags:").contains("complex");
-    let op = field("Plotname:").contains("Operating Point");
+    let op = found.contains("Operating Point");
     let count = |k| {
         field(k)
             .parse::<usize>()

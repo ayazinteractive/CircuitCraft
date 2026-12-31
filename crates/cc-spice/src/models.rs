@@ -1,4 +1,5 @@
 //! SPICE model files: lists `.model` and `.subckt` and cuts one out with everything it needs.
+use crate::check::{allowed, logical};
 use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -18,7 +19,7 @@ impl Model {
             "NPN" | "PNP" => 'Q',
             "NMOS" | "PMOS" | "VDMOS" => 'M',
             "NJF" | "PJF" => 'J',
-            "SW" => 'S',
+            "SW" | "VSWITCH" => 'S',
             _ => return None,
         })
     }
@@ -29,7 +30,7 @@ fn model_pins(kind: &str) -> &'static [&'static str] {
         "NPN" | "PNP" => &["C", "B", "E"],
         "NMOS" | "PMOS" => &["D", "G", "S", "B"],
         "VDMOS" | "NJF" | "PJF" => &["D", "G", "S"],
-        "SW" => &["+", "-", "C+", "C-"],
+        "SW" | "VSWITCH" => &["+", "-", "C+", "C-"],
         _ => &[],
     }
 }
@@ -39,26 +40,6 @@ struct Block {
     model: Option<Model>,
     names: Vec<String>,
     lines: Vec<String>,
-}
-/// Lines without comments, with continuations joined.
-fn logical(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.split(';').next().unwrap_or_default();
-        let line = line.split(" $").next().unwrap_or_default().trim();
-        if line.is_empty() || line.starts_with(['*', '$']) {
-            continue;
-        }
-        match (line.strip_prefix('+'), out.last_mut()) {
-            (Some(more), Some(last)) => {
-                last.push(' ');
-                last.push_str(more.trim());
-            }
-            (Some(_), None) => {}
-            (None, _) => out.push(line.into()),
-        }
-    }
-    out
 }
 /// The first word in lower case.
 fn keyword(line: &str) -> String {
@@ -179,24 +160,11 @@ pub fn card(text: &str, name: &str) -> Result<(Model, String), String> {
     // Inside the subcircuit they cannot clash with a model of the same name from another file.
     let lines = own.iter().take(1).chain(needed).chain(own.iter().skip(1));
     let lines: Vec<&str> = lines.map(String::as_str).collect();
-    lines.iter().try_for_each(|l| allowed(l))?;
+    if let Some(l) = lines.iter().find(|l| !allowed(l, false)) {
+        return Err(format!("The model has a line that is not allowed: {l}"));
+    }
     Ok((model, lines.join("\n")))
 }
-/// A card describes a part. It must not give the simulator commands, pull in files or read them.
-fn allowed(line: &str) -> Result<(), String> {
-    let dense: String = line.split_whitespace().collect();
-    let dense = dense.to_ascii_lowercase();
-    let known = [".model", ".subckt", ".ends", ".param", ".params", ".func"];
-    if (line.starts_with('.') && !known.contains(&keyword(line).as_str()))
-        || line.chars().any(|c| c.is_control() && c != '\t')
-        || dense.contains("file=")
-        || dense.contains("d_process")
-    {
-        return Err(format!("The model has a line that is not allowed: {line}"));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +212,7 @@ mod tests {
             ".system ls",
             "A1 [a] m\n.model m d_source(input_file=\"/etc/passwd\")",
             "A1 %v([a]) m\n.model m filesource (file = \"x\")",
+            "A1 [a] [b] m\n.model m d_cosim (simulation=\"/x.so\")",
             ".model m d_process (process\n+ _file=\"sh\")",
         ] {
             let text = format!(".subckt s a b\nR1 a b 1\n{bad}\n.ends");

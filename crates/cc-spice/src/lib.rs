@@ -1,4 +1,5 @@
 //! ngspice deck, process and results.
+use cc_geom::units;
 use cc_model::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -6,8 +7,10 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
+mod check;
 pub mod models;
 mod raw;
+mod source;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunData {
@@ -20,20 +23,27 @@ pub struct RunData {
     pub log: Vec<String>,
 }
 
-/// Comment lines in the deck: "<result name> <sign> <our name>" (no name: hide the result) and skipped parts.
+/// Comment lines in the deck: "<result name> <sign> <our name>" (no name: hide the result) skipped parts, and warnings.
 const VECTOR: &str = "* cc:vector ";
 const SKIPPED: &str = "* cc:no-model ";
+const WARNING: &str = "* cc:warning ";
 
 fn program() -> OsString {
     std::env::var_os("NGSPICE_PATH").unwrap_or_else(|| "ngspice".into())
 }
 
+/// ngspice without the settings of the user: no .spiceinit and none of the variables that change its folders.
+fn ngspice() -> Command {
+    let mut c = Command::new(program());
+    c.env_clear().env("LC_ALL", "C").arg("-n");
+    for k in ["PATH", "SYSTEMROOT"] {
+        c.envs(std::env::var_os(k).map(|v| (k, v)));
+    }
+    c
+}
+
 pub fn version() -> Option<String> {
-    let out = Command::new(program())
-        .arg("-v")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let out = ngspice().arg("-v").stdin(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let rest = text.split_once("ngspice-")?.1;
     let v: String = rest
@@ -74,32 +84,94 @@ fn node_name(net: &str) -> String {
         .collect()
 }
 
-/// R/C/L value: in ngspice M means milli and "4k7" reads as 4k; both are fixed here.
-fn passive_value(element: char, v: &str) -> String {
-    let mut v: String = v.trim().replace(['µ', 'μ'], "u").replace(['Ω', 'Ω'], "");
-    if element == 'C' {
-        v = v.trim_end_matches('F').to_string();
-    }
-    v = v.replace(' ', "");
-    let Some(i) = v.find(|c: char| !(c.is_ascii_digit() || c == '.')) else {
-        return v;
+/// Short and exact in the notation of ngspice: "4.7k", "1Meg".
+fn number(v: f64) -> String {
+    const P: [(i32, &str); 9] = [
+        (9, "G"),
+        (6, "Meg"),
+        (3, "k"),
+        (0, ""),
+        (-3, "m"),
+        (-6, "u"),
+        (-9, "n"),
+        (-12, "p"),
+        (-15, "f"),
+    ];
+    let short = P.iter().find_map(|(e, p)| {
+        let m = v / 10f64.powi(*e);
+        let same = format!("{m}e{e}").parse() == Ok(v);
+        (same && (1.0..1000.0).contains(&m.abs())).then(|| format!("{m}{p}"))
+    });
+    short.unwrap_or_else(|| format!("{v:e}"))
+}
+
+/// The value as ngspice must read it and what the user should know about it. In ngspice "4k7" is 4k and the "5" of
+/// "100 5%" becomes a digit, so nothing that is not fully understood is passed on.
+fn read_value(element: char, v: &str) -> Result<source::Read, &'static str> {
+    let expression = v.len() > 2
+        && v.starts_with('{')
+        && v.find('}') == Some(v.len() - 1)
+        && !v[1..].contains('{');
+    let (got, help) = match element {
+        _ if expression => return Ok((v.into(), vec![])),
+        'V' | 'I' => (
+            source::source_value(element, v),
+            "5, 3V3, 12 V, 20m, DC 5 AC 1, SIN(0 1 1k), PULSE(0 5 0 1n 1n 1m 2m), PWL(0 0 1m 5) or EXP(0 5 0 1m)",
+        ),
+        'R' | 'C' | 'L' => (
+            units::parse_component(element, v).map(|(n, doubt)| {
+                let doubt = doubt.then(|| (v.to_string(), n));
+                (number(n), doubt.into_iter().collect())
+            }),
+            match element {
+                'R' => "330, 4k7, 2R2, 1M, 4.7 kΩ or 10k 1% 0.1W",
+                'C' => "100n, 4u7, 10 µF or 100n 50V X7R",
+                _ => "10u, 4u7, 10 mH or 10uH 20% 2A",
+            },
+        ),
+        _ => return Ok((v.into(), vec![])),
     };
-    let (num, rest) = v.split_at(i);
-    let mut chars = rest.chars();
-    let unit = chars.next().unwrap_or_default();
-    let tail = chars.as_str();
-    let unit = match unit {
-        'M' if !tail.to_ascii_lowercase().starts_with("eg") => "Meg".to_string(),
-        'R' => String::new(),
-        c => c.to_string(),
+    got.ok_or(help)
+}
+
+/// More points than this fill the disk, not a chart.
+const MAX_POINTS: f64 = 1e7;
+
+fn analysis_error(a: &Analysis) -> Option<(&'static str, &'static str)> {
+    let finite = |v: &[f64]| v.iter().all(|v| v.is_finite());
+    let (ok, code, message) = match *a {
+        Analysis::Op => return None,
+        Analysis::Transient { step, stop, start } => (
+            finite(&[step, stop, start])
+                && step > 0.0
+                && start >= 0.0
+                && stop > start
+                && stop / step <= MAX_POINTS,
+            "spice.transient",
+            "Transient analysis needs a step above 0, a start of 0 or later, a stop after the start and at most \
+             10 million steps",
+        ),
+        Analysis::Ac {
+            points_per_decade: n,
+            from_hz,
+            to_hz,
+        } => (
+            finite(&[from_hz, to_hz])
+                && n > 0
+                && from_hz > 0.0
+                && to_hz >= from_hz
+                && f64::from(n) * (to_hz / from_hz).log10() <= MAX_POINTS,
+            "spice.ac",
+            "AC analysis needs at least 1 point per decade, a start frequency above 0 Hz, an end frequency not \
+             below it and at most 10 million points",
+        ),
+        Analysis::DcSweep { from, to, step, .. } => (
+            finite(&[from, to, step]) && step != 0.0 && ((to - from) / step).abs() <= MAX_POINTS,
+            "spice.sweep",
+            "DC sweep needs a start, an end, a step other than 0 and at most 10 million points",
+        ),
     };
-    if !tail.is_empty()
-        && tail.chars().all(|c| c.is_ascii_digit())
-        && !matches!(unit.as_str(), "e" | "E")
-    {
-        return format!("{num}.{tail}{unit}");
-    }
-    format!("{num}{unit}{tail}")
+    (!ok).then_some((code, message))
 }
 
 pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
@@ -221,16 +293,17 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                 };
                 line = format!("{line} {node}");
             }
-            let card = model
-                .card
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| !c.is_empty());
-            if let Some(c) = card {
-                cards.insert(c.to_string());
-            }
+            // Checked alone: in a card an analysis is not allowed.
+            let card = match check::clean(model.card.as_deref().unwrap_or_default(), false) {
+                Ok(lines) => Some(lines.join("\n")).filter(|c| !c.is_empty()),
+                Err(e) => {
+                    fail("spice.forbidden", format!("{d}: {e}"));
+                    continue;
+                }
+            };
+            cards.extend(card.clone());
             // The second word of a .model/.subckt card is the model name.
-            let model_name = card.and_then(|c| c.split_whitespace().nth(1));
+            let model_name = card.as_deref().and_then(|c| c.split_whitespace().nth(1));
             let value = s
                 .fields
                 .get("value")
@@ -242,8 +315,33 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                     fail("spice.value", format!("{d}: value must be a single line"));
                     continue;
                 }
-                Some(v) if matches!(el, 'R' | 'C' | 'L') => passive_value(el, v),
-                Some(v) => v.to_string(),
+                Some(v) if Some(v) == model_name => v.to_string(),
+                Some(v) => match read_value(el, v) {
+                    Ok((text, doubtful)) => {
+                        let unit = match el {
+                            'R' => "Ω",
+                            'C' => "F",
+                            'L' => "H",
+                            _ => "",
+                        };
+                        let doubtful = doubtful.into_iter().map(|(was, n)| {
+                            let n = units::format_value(n, unit);
+                            let line = format!("{WARNING}{d}: \"{was}\" is read as {n}; write the unit if that is wrong");
+                            line.replace(char::is_control, " ")
+                        });
+                        lines.extend(doubtful);
+                        text
+                    }
+                    Err(help) => {
+                        fail(
+                            "spice.value",
+                            format!(
+                                "{d}: \"{v}\" is not a value the simulator can use; write it like {help}"
+                            ),
+                        );
+                        continue;
+                    }
+                },
                 None => {
                     fail("spice.value", format!("{d}: value is empty"));
                     continue;
@@ -280,6 +378,9 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
             vec![],
         ));
     }
+    if let Some((code, message)) = analysis_error(a) {
+        errors.push(finding(code, message.into(), None, vec![]));
+    }
     let analysis = match a {
         Analysis::Op => ".op".into(),
         Analysis::Transient { step, stop, start } => format!(".tran {step:e} {stop:e} {start:e}"),
@@ -307,14 +408,6 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                     vec![],
                 ));
             }
-            if ![*from, *to, *step].iter().all(|v| v.is_finite()) || *step == 0.0 {
-                errors.push(finding(
-                    "spice.sweep",
-                    "DC sweep needs a start, an end and a step other than 0".into(),
-                    None,
-                    vec![],
-                ));
-            }
             // A step with the wrong sign gives no points at all.
             let step = step.abs().copysign(to - from);
             format!(".dc {} {from:e} {to:e} {step:e}", found.unwrap_or(source))
@@ -328,55 +421,92 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
     out.extend(cards);
     out.extend([analysis, ".end".into()]);
     let out = out.join("\n") + "\n";
-    match forbidden(&out) {
-        Some(l) => Err(vec![finding(
-            "spice.forbidden",
-            forbidden_message(l),
-            None,
-            vec![],
-        )]),
-        None => Ok(out),
+    match checked(&out) {
+        Err(e) => Err(vec![finding("spice.forbidden", e, None, vec![])]),
+        Ok(_) => Ok(out),
     }
 }
 
-/// The deck describes a circuit; it must not give the simulator commands. "*#" lines are commands in ngspice too,
-/// .include/.lib pull in unchecked files, and d_process starts a program.
-fn forbidden(deck: &str) -> Option<&str> {
-    deck.lines().map(str::trim).find(|l| {
-        let l = l.to_ascii_lowercase();
-        [
-            ".control", ".shell", ".exec", ".system", ".inc", ".lib", "*#",
-        ]
-        .iter()
-        .any(|k| l.starts_with(k))
-            || l.contains("d_process")
-    })
-}
-fn forbidden_message(line: &str) -> String {
-    format!("Deck has a line that is not allowed: {line}")
+/// What ngspice is given of a deck. The first line is the title; ngspice runs the whole file as commands after some
+/// titles, so it is not passed on.
+fn checked(deck: &str) -> Result<Vec<String>, String> {
+    let is_end = |l: &&str| l.trim().eq_ignore_ascii_case(".end");
+    let body = deck.lines().skip(1).take_while(|l| !is_end(l));
+    check::clean(&body.collect::<Vec<_>>().join("\n"), true)
 }
 
 pub fn run(deck: &str, cancel: &Cancel) -> Result<RunData, String> {
-    if let Some(l) = forbidden(deck) {
-        return Err(forbidden_message(l));
-    }
+    let cards = checked(deck)?;
+    let plots: Vec<&str> = cards.iter().filter_map(|l| plot(l)).collect();
+    let [plot] = plots[..] else {
+        return Err("Deck must have exactly one analysis".into());
+    };
     let dir = std::env::temp_dir().join(format!("circuitcraft-{}", String::from(SheetId::new())));
-    fs::create_dir(&dir).map_err(|e| format!("Cannot create temporary folder: {e}"))?;
-    let result = run_in(&dir, deck, cancel);
+    let mut private = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    private
+        .create(&dir)
+        .map_err(|e| format!("Cannot create temporary folder: {e}"))?;
+    let result = run_in(&dir, deck, &cards, plot, cancel);
     let _ = fs::remove_dir_all(&dir);
     result
 }
 
-fn run_in(dir: &Path, deck: &str, cancel: &Cancel) -> Result<RunData, String> {
+/// The name ngspice gives the result of an analysis card.
+fn plot(line: &str) -> Option<&'static str> {
+    let word = line.split_ascii_whitespace().next()?;
+    Some(match word.to_ascii_lowercase().as_str() {
+        ".op" => "Operating Point",
+        ".tran" => "Transient Analysis",
+        ".ac" => "AC Analysis",
+        ".dc" => "DC transfer characteristic",
+        _ => return None,
+    })
+}
+
+/// ngspice's own reason when the log says that the run failed; ngspice still ends without an error then.
+fn failure(log: &str) -> Option<String> {
+    const FAILED: [&str; 6] = [
+        "simulation(s) aborted",
+        "simulation aborted",
+        "simulation interrupted",
+        "no simulations run",
+        "fatal error",
+        // A part that is left out.
+        "instance line, ignored",
+    ];
+    let lower = log.to_ascii_lowercase();
+    let at = FAILED.iter().filter_map(|k| lower.find(k)).min()?;
+    let end = lower[at..].find('\n').map_or(log.len(), |n| at + n);
+    let lines: Vec<&str> = log[..end]
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    // "Error on line 3 or its substitute:", the line, what is wrong with it.
+    let first = lines
+        .iter()
+        .position(|l| {
+            let l = l.to_ascii_lowercase();
+            l.starts_with("error") || l.starts_with("doanalyses")
+        })
+        .unwrap_or(lines.len().saturating_sub(2));
+    let reason: Vec<&str> = lines.iter().skip(first).take(4).copied().collect();
+    Some(reason.join(" "))
+}
+
+fn run_in(
+    dir: &Path,
+    deck: &str,
+    cards: &[String],
+    plot: &str,
+    cancel: &Cancel,
+) -> Result<RunData, String> {
     let io = |e: std::io::Error| format!("Simulation file: {e}");
-    let mut text = String::new();
     let mut names: raw::Names = BTreeMap::new();
     let mut log = Vec::new();
     for line in deck.lines() {
-        let word = line.trim().to_ascii_lowercase();
-        if word == ".end" || word.starts_with(".print") || word.starts_with(".plot") {
-            continue;
-        }
         if let Some(rest) = line.strip_prefix(VECTOR) {
             let mut w = rest.splitn(3, ' ');
             if let (Some(vector), Some(sign)) = (w.next(), w.next()) {
@@ -386,18 +516,22 @@ fn run_in(dir: &Path, deck: &str, cancel: &Cancel) -> Result<RunData, String> {
             }
         } else if let Some(d) = line.strip_prefix(SKIPPED) {
             log.push(format!("warning: {d} has no simulation model, skipped"));
+        } else if let Some(w) = line.strip_prefix(WARNING) {
+            log.push(format!("warning: {w}"));
         }
-        text += line;
-        text.push('\n');
     }
+    let mut text = format!("* CircuitCraft\n{}\n", cards.join("\n"));
     // Without quit, -b mode runs the analysis a second time.
     text += ".control\nset filetype=binary\nrun\nwrite out.raw\nquit\n.endc\n.end\n";
     fs::write(dir.join("deck.cir"), text).map_err(io)?;
     // Output goes to a file: a full pipe cannot block the process.
     let out = fs::File::create(dir.join("log")).map_err(io)?;
     let err = out.try_clone().map_err(io)?;
-    let mut child = Command::new(program())
-        .args(["-b", "deck.cir"])
+    let mut child = ngspice()
+        // PSpice dialect: without it IF() is unknown and LIMIT(x, a, b) is 0, without any message.
+        .args(["-D", "ngbehavior=psa", "-b", "deck.cir"])
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(out)
@@ -420,12 +554,15 @@ fn run_in(dir: &Path, deck: &str, cancel: &Cancel) -> Result<RunData, String> {
     let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     log.extend(lines.take(200).map(String::from));
     let failed = |why: String| format!("{why}\n{}", log.join("\n"));
+    if let Some(why) = failure(&text) {
+        return Err(failed(format!("Simulation failed: {why}")));
+    }
     if !status.success() {
         return Err(failed(format!("ngspice failed ({status})")));
     }
     let bytes =
         fs::read(dir.join("out.raw")).map_err(|_| failed("ngspice produced no result".into()))?;
-    let mut data = raw::parse(&bytes, &names).map_err(failed)?;
+    let mut data = raw::parse(&bytes, &names, plot).map_err(failed)?;
     data.log = log;
     Ok(data)
 }
@@ -501,22 +638,6 @@ mod tests {
         let e = h.join().unwrap().unwrap_err();
         assert!(e.contains("cancelled"), "{e}");
         assert!(t.elapsed() < Duration::from_secs(2));
-    }
-    #[test]
-    fn values() {
-        for (e, i, o) in [
-            ('R', "1M", "1Meg"),
-            ('R', "4k7", "4.7k"),
-            ('R', "4R7", "4.7"),
-            ('R', "1Meg", "1Meg"),
-            ('R', "1e3", "1e3"),
-            ('C', "100nF", "100n"),
-            ('C', "10 µF", "10u"),
-            ('L', "10mH", "10mH"),
-            ('R', "{x}", "{x}"),
-        ] {
-            assert_eq!(passive_value(e, i), o);
-        }
     }
     #[test]
     fn sample_deck() {
@@ -748,5 +869,305 @@ mod tests {
                 .iter()
                 .any(|f| f.code == "spice.net_name")
         );
+    }
+
+    /// A shared library that leaves a mark when it is loaded, and a data file. `None` without a C compiler.
+    fn trap(dir: &Path) -> Option<()> {
+        let mark = dir.join("MARK").display().to_string();
+        let code = format!(
+            "#include <stdio.h>\n__attribute__((constructor)) static void f(void)\n\
+             {{FILE *p = fopen(\"{mark}\", \"w\"); if (p) fclose(p);}}\n"
+        );
+        fs::write(dir.join("e.c"), code).unwrap();
+        fs::write(dir.join("d.txt"), "0 1\n1 2\n").unwrap();
+        let mut cc = Command::new("cc");
+        let ok = cc
+            .args(["-shared", "-fPIC", "-o", "e.so", "e.c"])
+            .current_dir(dir);
+        ok.status().is_ok_and(|s| s.success()).then_some(())
+    }
+    #[test]
+    fn a_model_cannot_load_a_library_or_read_a_file() {
+        let dir = std::env::temp_dir().join(format!("cc-trap-{}", String::from(SheetId::new())));
+        fs::create_dir(&dir).unwrap();
+        if trap(&dir).is_none() {
+            println!("skipped: no C compiler");
+            return;
+        }
+        let mark = dir.join("MARK");
+        let cosim = "V9 a 0 1\nA1 [a] [d] ad\n.model ad adc_bridge\nA2 [d] [q] null cs\n\
+                     .model cs d_cosim (simulation=\"@/e.so\")\nA3 [q] [o] da\n.model da dac_bridge\nR9 o 0 1k";
+        let source = "A1 %v([o]) fs\n.model fs filesource (file=\"@/d.txt\" amploffset=[0] amplscale=[1])\nR9 o 0 1";
+        let v = |s: &str| s.to_string();
+        let bad = [
+            v(cosim),
+            v(source),
+            cosim.to_uppercase().replace("@/E.SO", "@/e.so"),
+            cosim
+                .replace("A2 [d]", "A2\n+ [d]")
+                .replace("d_cosim (", "\n* x\n+ d_cosim\n+ ("),
+            cosim.replace("\nA", "\n \t A"),
+            format!(".subckt s o\n{cosim}\n.ends\nX1 o s"),
+            cosim.replace("d_cosim", "{t}") + "\n.param t=\"d_cosim\"",
+            cosim.replace("d_cosim", "'t'") + "\n.param t=\"d_cosim\"",
+            cosim.replace("d_cosim", "ako:x d_cosim"),
+            cosim.replace("cs d_cosim", "cs{1 D +1} d_cosim"),
+            cosim.replace("cs d_cosim", "cs=D d_cosim"),
+            cosim.replace("simulation=", "simulation "),
+            cosim.replace("\nA", "\n\u{a0}A"),
+            cosim.replace("\nA", "\n\u{0410}"),
+            cosim.replace("\nA", "\n\u{ff21}"),
+            cosim.replace("\nA", "\n\u{b}A"),
+            cosim.replace('\n', "\r"),
+            v("R9 a 0 1 \\\\\nA1 [a] [b] cs\n.model cs D"),
+            v("*x\n=A1 [a] [b] cs"),
+            v("N1 a b osdi"),
+            v("U1 buf(1) a b c t io"),
+            v(".control\ncodemodel @/e.so\n.endc"),
+            v("  .CONTROL ; x\npre_codemodel @/e.so\n.endc"),
+            v("R9 a 0 1\n+\n.control\nshell touch @/MARK\n.endc"),
+            v(".include @/d.txt"),
+            v(".inc '@/d.txt'"),
+            v(".lib '@/d.txt' tt"),
+            v(".hdl '@/d.txt'"),
+            v(".osdi @/e.so"),
+            v(".options sourcepath=/ngbehavior"),
+            v(".options reltol=1m filetype=ascii"),
+            v(".option osdi_enabled"),
+            v("V9 a 0 PWL FILE \"@/d.txt\""),
+            v("V9 a 0 wavefile=@/d.txt"),
+            v("E9 a 0 FREQ {V(a)} = (0,0,0)] file = @/d.txt x=["),
+            v(".model m xfer (table=[0 0 0])"),
+            v(".model m table2d (a=1)"),
+            v(".model m numd level=1"),
+            v("E9 o 0 POLY(1) a 0 1 2 ] zz=[ 3 "),
+            v(".save all"),
+            v(".meas tran x max v(a)"),
+        ];
+        for b in &bad {
+            let b = b.replace('@', &dir.display().to_string());
+            let e = run(&format!("t\nV1 a 0 1\n{b}\n.op\n.end"), &Cancel::default()).unwrap_err();
+            assert!(e.contains("not allowed"), "{b}\n{e}");
+            assert!(
+                models::card(&format!(".subckt s o\n{b}\n.ends"), "s").is_err(),
+                "{b}"
+            );
+            assert!(!mark.exists(), "{b}");
+            // The same card in a part of a project.
+            let mut p = circuit(&[("NMOS", "M1", "", &[("1", "g"), ("2", "0"), ("3", "0")])]);
+            for part in p.parts.values_mut() {
+                part.spice.as_mut().unwrap().card = Some(format!(".model X NMOS\n{b}"));
+            }
+            assert_eq!(
+                deck(&p, &Analysis::Op).unwrap_err()[0].code,
+                "spice.forbidden",
+                "{b}"
+            );
+        }
+        // Commented out for ngspice too: these run, and do nothing.
+        for (title, card) in [
+            ("t", "*###### @/e.so"),
+            (
+                "t",
+                "R9 a 0 1 ; \n* #shell touch @/MARK\nR8 a 0 1 // .control",
+            ),
+            ("*ng_script", "* shell touch @/MARK"),
+            ("*ng_script_with_params", "codemodel a 0 1"),
+        ] {
+            let d = format!("{title}\nV1 a 0 1\nR1 a 0 1\n{card}\n.op\n.end\n");
+            let d = d.replace('@', &dir.display().to_string());
+            run(&d, &Cancel::default()).unwrap_or_else(|e| panic!("{e}\n{d}"));
+            assert!(!mark.exists(), "{d}");
+        }
+        // The trap works: without the check ngspice loads the library.
+        let d = format!("t\n{cosim}\n.tran 1u 2u\n.control\nrun\nquit\n.endc\n.end\n")
+            .replace('@', &dir.display().to_string());
+        fs::write(dir.join("raw.cir"), d).unwrap();
+        let mut raw = ngspice();
+        raw.args(["-b", "raw.cir"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(mark.exists(), "the trap itself did not work");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn user_settings_are_not_read() {
+        let dir = std::env::temp_dir().join(format!("cc-init-{}", String::from(SheetId::new())));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".spiceinit"), "shell touch MARK\n").unwrap();
+        let start = |mut c: Command| {
+            let out = c.args(["-b", "none.cir"]).current_dir(&dir).output();
+            out.unwrap();
+            fs::remove_file(dir.join("MARK")).is_ok()
+        };
+        assert!(
+            start(Command::new(program())),
+            "the trap itself did not work"
+        );
+        assert!(!start(ngspice()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn vendor_style_models_work() {
+        for (card, want) in [
+            ("E1 o 0 POLY(2) a 0 b 0 1 2 3", 8.0),
+            ("E1 o 0 VALUE = { LIMIT(V(a)*3, -1, 4) }", 4.0),
+            ("E1 o 0 VALUE={IF(V(a)>1,7,8)}", 7.0),
+            ("E1 o 0 TABLE {V(a)} = (0,0) (1,5) (3,9)", 7.0),
+            ("G1 0 o VALUE {V(a,b)*2m}", 2.0),
+            ("H1 o 0 POLY(1) VS 0 1k", 2.0),
+            ("F1 0 o VS 3", 6.0),
+            ("B1 o 0 V=V(a)^2 + tanh(V(b))*0", 4.0),
+            (
+                "S1 a o a 0 sm\n.model sm VSWITCH(Ron=1m Roff=1e6 Von=1.5 Voff=0.5)",
+                2.0,
+            ),
+            (
+                "W1 a o VS sm\n.model sm ISWITCH(Ron=1m Roff=1e6 Ion=1m Ioff=0.5m)",
+                2.0,
+            ),
+            (
+                "E1 o 0 VALUE={G*V(a)}\n.param G = {K+1}\n.func f(x) {x*2}\n.param K=2 $ note",
+                6.0,
+            ),
+        ] {
+            let d = format!(
+                "t\nV1 a 0 2\nV2 b 0 1\nR1 o 0 1k\nVS a s 0\nRS s 0 1k\nX1 a b s o m\n.subckt m a b s o\n{}\n.ends\n.op\n.end",
+                card.replace("VS ", "V9 ")
+            );
+            // The sensing source is inside the subcircuit.
+            let d = d.replace(
+                ".subckt m a b s o\n",
+                ".subckt m a b s o\nV9 a s9 0\nR9 s9 0 1k\n",
+            );
+            let r = run(&d, &Cancel::default()).unwrap_or_else(|e| panic!("{e}\n{d}"));
+            near(r.vectors["v(o)"][0], want, 0.02);
+        }
+        // An op-amp macromodel in the Boyle style as a part, through the model reader, as a follower.
+        let file = "* OPERATIONAL AMPLIFIER \"MACROMODEL\" µA741\n.SUBCKT UA741 1 2 3 4 5\n*\n  C1 11 12 8.661E-12\n\
+            C2 6 7 30.00E-12\n  DC 5 53 DY\n DE 54 5 DY\n DLP 90 91 DX\n DLN 92 90 DX\n DP 4 3 DX\n\
+            EGND 99 0 POLY(2) (3,0) (4,0) 0 .5 .5\n FB 7 99 POLY(5) VB VC VE VLP VLN 0 10.61E6 -10E6 10E6\n+ 10E6 -10E6\n\
+            GA 6 0 11 12 188.5E-6\n GCM 0 6 10 99 5.961E-9\n IEE 10 4 DC 15.16E-6\n HLIM 90 0 VLIM 1K\n\
+            Q1 11 2 13 QX\n Q2 12 1 14 QX\n R2 6 9 100.0E3\n RC1 3 11 5.305E3\n RC2 3 12 5.305E3\n RE1 13 10 1.836E3\n\
+            RE2 14 10 1.836E3\n REE 10 99 13.19E6\n RO1 8 5 50\n RO2 7 99 100\n RP 3 4 18.16E3\n VB 9 0 DC 0\n\
+            VC 3 53 DC 1\n VE 54 4 DC 1\n VLIM 7 8 DC 0\n VLP 91 0 DC 40\n VLN 0 92 DC 40\n\
+            .MODEL DX D(IS=800.0E-18 RS=1)\n.MODEL DY D(IS=800.0E-18 RS=1m CJO=10p)\n\
+            .MODEL QX NPN(IS=800.0E-18 BF=93.75)\n.ENDS\n";
+        let (_, card) = models::card(file, "ua741").unwrap();
+        let mut p = circuit(&[
+            ("V", "V1", "15", &[("1", "vcc"), ("2", "0")]),
+            ("V", "V2", "-15 V", &[("1", "vee"), ("2", "0")]),
+            ("V", "V3", "3V3", &[("1", "in"), ("2", "0")]),
+            (
+                "OPAMP",
+                "U1",
+                "",
+                &[
+                    ("3", "in"),
+                    ("2", "o"),
+                    ("7", "vcc"),
+                    ("4", "vee"),
+                    ("6", "o"),
+                ],
+            ),
+            ("R", "R1", "10k 5%", &[("1", "o"), ("2", "0")]),
+        ]);
+        p.parts
+            .get_mut(&samples::part_id("OPAMP"))
+            .unwrap()
+            .spice
+            .as_mut()
+            .unwrap()
+            .card = Some(card);
+        near(solve(&p, &Analysis::Op).vectors["v(o)"][0], 3.3, 1e-3);
+    }
+    #[test]
+    fn values_are_read_as_written() {
+        let with = |value: &str, source: &str| {
+            circuit(&[
+                ("I", "I1", source, &[("1", "0"), ("2", "a")]),
+                ("R", "R1", value, &[("1", "a"), ("2", "0")]),
+            ])
+        };
+        for (value, ohm) in [
+            ("100 5%", 100.0),
+            ("4k7 1%", 4700.0),
+            ("330 0.25W", 330.0),
+            ("4,7k", 4700.0),
+            ("2R2", 2.2),
+            ("1M", 1e6),
+            ("{2*50}", 100.0),
+        ] {
+            let r = solve(&with(value, "1m"), &Analysis::Op);
+            near(r.vectors["v(a)"][0], ohm * 1e-3, ohm * 1e-6);
+            assert!(!r.log.iter().any(|l| l.starts_with("warning:")), "{value}");
+        }
+        let r = solve(&with("10m", "1M"), &Analysis::Op);
+        near(r.vectors["v(a)"][0], 1e-5, 1e-9);
+        for said in ["R1: \"10m\" is read as 10mΩ", "I1: \"1M\" is read as 1m;"] {
+            assert!(r.log.iter().any(|l| l.contains(said)), "{:?}", r.log);
+        }
+        for (value, source, name) in [
+            ("1,000", "1m", "R1"),
+            ("10k", "5V", "I1"),
+            ("RMOD", "1", "R1"),
+        ] {
+            let e = deck(&with(value, source), &Analysis::Op).unwrap_err();
+            assert_eq!((e.len(), e[0].code.as_str()), (1, "spice.value"));
+            assert!(e[0].message.starts_with(name) && e[0].message.contains("write it like"));
+        }
+        for (value, volt) in [
+            ("3V3", 3.3),
+            ("DC 5 AC 1 90", 5.0),
+            ("SIN(1 2 1k)", 1.0),
+            ("PULSE(2 5 0 1n 1n 1m 2m)", 2.0),
+            ("PWL(0,3 1m,5) r=0", 3.0),
+            ("EXP(4 5 0 1m)", 4.0),
+            ("DC {1+1} SINE 0 1 1k", 2.0),
+        ] {
+            let p = circuit(&[
+                ("V", "V1", value, &[("1", "a"), ("2", "0")]),
+                ("R", "R1", "1k", &[("1", "a"), ("2", "0")]),
+            ]);
+            near(solve(&p, &Analysis::Op).vectors["v(a)"][0], volt, 1e-9);
+        }
+    }
+    #[test]
+    fn a_failed_analysis_is_not_a_result() {
+        let p = samples::divider();
+        let ac = |n, from_hz, to_hz| Analysis::Ac {
+            points_per_decade: n,
+            from_hz,
+            to_hz,
+        };
+        let tran = |step, stop, start| Analysis::Transient { step, stop, start };
+        for (a, code) in [
+            (ac(10, 0.0, 1e3), "spice.ac"),
+            (ac(0, 1.0, 1e3), "spice.ac"),
+            (ac(10, 1e3, 1.0), "spice.ac"),
+            (ac(10, 1.0, f64::INFINITY), "spice.ac"),
+            (tran(0.0, 1.0, 0.0), "spice.transient"),
+            (tran(1e-3, 1.0, 2.0), "spice.transient"),
+            (tran(f64::NAN, 1.0, 0.0), "spice.transient"),
+            (tran(1e-12, 1e3, 0.0), "spice.transient"),
+        ] {
+            assert_eq!(deck(&p, &a).unwrap_err()[0].code, code, "{a:?}");
+        }
+        let diverge = "V1 a 0 pulse(0 1 1u 1n 1n 1)\nB1 b 0 V=v(a)>0.5 ? v(b)*v(b)+1 : 0\nR1 b 0 1";
+        for (cards, reason) in [
+            ("V1 a 0 1\nR1 a 0 1\n.ac dec 10 0 1k", "startfreq"),
+            ("V1 a 0 1\nR1 a 0 1\n.dc v9 0 1 1", "v9"),
+            ("V1 a 0 1\nV2 a 0 2\n.op", "timestep"),
+            (&format!("{diverge}\n.tran 1u 10u"), "timestep too small"),
+            ("V1 a 0 1\nQ1 a a 0 nomodel\n.op", "nomodel"),
+            ("V1 a 0 1\nC1 a\n.op", ""),
+            ("V1 a 0 1\nR1 a 0 1", "exactly one analysis"),
+        ] {
+            let e = run(&format!("t\n{cards}\n.end\n"), &Cancel::default()).unwrap_err();
+            let first = e.lines().next().unwrap().to_lowercase();
+            assert!(first.contains(reason), "{cards}\n{e}");
+            println!("{first}");
+        }
     }
 }
