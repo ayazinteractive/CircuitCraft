@@ -179,6 +179,7 @@ pub fn bom(p: &Project, group: &[String]) -> Result<Bom, String> {
     placed.sort_by_key(|f| natural(&f.designator));
     for f in placed {
         let mut cells = vec![String::new(); columns.len()];
+        cells[0].clone_from(&f.value);
         cells[1].clone_from(&f.footprint.name);
         members.push((&f.designator, !is_fitted(f, &BTreeSet::new()), cells));
     }
@@ -368,7 +369,9 @@ pub fn pick_place_csv(p: &Project) -> String {
         p.sheets.values().flat_map(|s| &s.symbols).collect();
     for f in parts {
         let symbol = f.symbol.as_ref().and_then(|id| symbols.get(id));
-        let value = symbol.map_or("", |s| field(s, p.parts.get(&s.part), &["value"]));
+        let value = symbol.map_or(f.value.as_str(), |s| {
+            field(s, p.parts.get(&s.part), &["value"])
+        });
         let rot = f64::from(f.rot.0.rem_euclid(360_000)) / 1000.0;
         let face = if f.back { "bottom" } else { "top" };
         let _ = write!(

@@ -1234,6 +1234,7 @@ mod tests {
                 locked: false,
                 nets: [("1".to_string(), NetName("B".into()))].into(),
                 not_fitted: false,
+                value: String::new(),
             };
             p.board
                 .as_mut()
@@ -1360,6 +1361,7 @@ mod tests {
             locked: false,
             nets: [("1".to_string(), NetName("B".into()))].into(),
             not_fitted: false,
+            value: String::new(),
         }
     }
     fn pad(shape: PadShape, size: Pt, drill: Option<Drill>) -> Pad {

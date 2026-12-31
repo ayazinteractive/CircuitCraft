@@ -39,6 +39,7 @@ fn repeat(art: &Art, plan: &Plan) -> Board {
             back: false,
             locked: false,
             not_fitted: false,
+            value: String::new(),
             nets: BTreeMap::new(),
         };
         for d in art.drawings.iter().filter(shown) {
@@ -139,6 +140,7 @@ fn repeat(art: &Art, plan: &Plan) -> Board {
         back: false,
         locked: false,
         not_fitted: false,
+        value: String::new(),
         nets: BTreeMap::new(),
     };
     out.footprints.insert(FootprintId(id()), holes);

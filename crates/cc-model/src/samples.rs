@@ -490,6 +490,7 @@ pub fn divider() -> Project {
                     .map(|(p, net)| (p.to_string(), NetName(net.into())))
                     .collect(),
                 not_fitted: false,
+                value: String::new(),
             };
             footprints.insert(FootprintId(n), placed);
         }

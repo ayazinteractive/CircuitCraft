@@ -1054,6 +1054,7 @@ mod tests {
             locked: true,
             nets: BTreeMap::new(),
             not_fitted: false,
+            value: String::new(),
         };
         let mut b = Board {
             layers: vec![
@@ -1147,6 +1148,7 @@ mod tests {
             locked: false,
             nets: BTreeMap::new(),
             not_fitted: false,
+            value: String::new(),
         };
         let b = Board {
             outline: vec![poly(

@@ -234,7 +234,7 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
         }
         let value = |f: &Placed| {
             let v = symbol(f).and_then(|y| y.fields.get("value"));
-            v.cloned().unwrap_or_default()
+            v.unwrap_or(&f.value).clone()
         };
         let text = same(all.iter().map(|x| value(x.1))).unwrap_or_else(|| "Mixed".into());
         forms::info_row(ui, "Value", if text.is_empty() { "—" } else { &text });

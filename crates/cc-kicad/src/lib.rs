@@ -503,6 +503,7 @@ fn value<'a>(p: &'a Project, f: &'a Placed) -> &'a str {
             let part = || p.parts.get(&s.part)?.fields.get("value");
             s.fields.get("value").or_else(part)
         })
+        .or_else(|| Some(&f.value).filter(|v| !v.is_empty()))
         .map_or(&f.footprint.name, |v| v)
 }
 /// The size of the round anchor of a custom pad. KiCad shrinks the mask opening by half of it at most, so it is as large as

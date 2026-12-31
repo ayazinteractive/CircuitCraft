@@ -1162,6 +1162,7 @@ mod tests {
                     locked: false,
                     nets: [("1".to_string(), NetName(net.to_string()))].into(),
                     not_fitted: false,
+                    value: String::new(),
                 },
             );
         }
@@ -1681,6 +1682,7 @@ mod tests {
                 locked: false,
                 nets: Default::default(),
                 not_fitted: false,
+                value: String::new(),
             };
             b.footprints.insert(FootprintId(id), placed);
         }

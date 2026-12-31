@@ -365,6 +365,9 @@ pub struct Placed {
     /// Stays empty in assembly. For a part without a symbol; with one, the symbol's field `dnp` decides.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_fitted: bool,
+    /// Also only for a part without a symbol, as a board from KiCad has it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {

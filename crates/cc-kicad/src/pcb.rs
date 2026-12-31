@@ -333,11 +333,12 @@ fn placed(s: &S, base: PadMargin, nets: &Nets, log: &mut Log) -> Result<(Placed,
     let turn = angle(at)?;
     let back = s.get("layer").is_some_and(|l| l.arg(1) == "B.Cu");
     let mut f = footprint::read(s, turn, base)?;
-    let mut designator = "";
+    let (mut designator, mut value) = ("", "");
     for p in s.all("property") {
         match p.arg(1) {
             "Reference" => designator = p.arg(2),
-            "Value" | "Footprint" | "Datasheet" | "Description" => {}
+            "Value" => value = p.arg(2),
+            "Footprint" | "Datasheet" | "Description" => {}
             name if p.get("layer").is_some() && !hidden(p) && !p.arg(2).is_empty() => {
                 log.note("field shown on the board is not drawn", name);
             }
@@ -347,6 +348,14 @@ fn placed(s: &S, base: PadMargin, nets: &Nets, log: &mut Log) -> Result<(Placed,
     let old = s.all("fp_text").find(|t| t.arg(1) == "reference");
     if let Some(t) = old.filter(|_| designator.is_empty()) {
         designator = t.arg(2);
+    }
+    let old = s.all("fp_text").find(|t| t.arg(1) == "value");
+    if let Some(t) = old.filter(|_| value.is_empty()) {
+        value = t.arg(2);
+    }
+    // A board without values repeats the name of the footprint, or its last part, in their place.
+    if f.name.rsplit(':').next() == value.rsplit(':').next() {
+        value = "";
     }
     if back {
         let half = |a: i32| Angle(a.rem_euclid(360_000));
@@ -519,6 +528,7 @@ fn placed(s: &S, base: PadMargin, nets: &Nets, log: &mut Log) -> Result<(Placed,
         locked: locked(s),
         nets: found,
         not_fitted: false,
+        value: value.into(),
     };
     Ok((placed, path))
 }

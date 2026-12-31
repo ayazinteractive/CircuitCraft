@@ -167,6 +167,7 @@ mod tests {
                     locked: false,
                     nets: Default::default(),
                     not_fitted: false,
+                    value: String::new(),
                 };
                 b.footprints
                     .insert(FootprintId(b.footprints.len() as u128 + 1), f);

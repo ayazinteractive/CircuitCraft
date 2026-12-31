@@ -669,6 +669,7 @@ pub fn update_board(p: &mut Project) -> Vec<String> {
                 locked: false,
                 nets: pins.remove(&id).unwrap_or_default(),
                 not_fitted: false,
+                value: String::new(),
             },
         );
         y += h + GAP;

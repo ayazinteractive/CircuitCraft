@@ -418,6 +418,7 @@ fn hole(next: &mut Arc<Project>, q: HoleP) -> Res<Value> {
         locked: true,
         nets: Default::default(),
         not_fitted: false,
+        value: String::new(),
     };
     b.footprints.insert(id, placed);
     Ok(json!({"id": id}))
@@ -958,6 +959,7 @@ mod tests {
             locked: false,
             nets: [("1".to_string(), NetName(net.into()))].into(),
             not_fitted: false,
+            value: String::new(),
         }
     }
     fn layer(id: u16, name: &str, kind: &str, t: i64) -> Value {

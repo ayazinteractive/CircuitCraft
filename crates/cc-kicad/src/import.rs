@@ -283,6 +283,7 @@ fn link(b: &mut pcb::Read, p: &Project, symbols: &HashMap<String, SymbolId>, log
         {
             if used.insert(*s) {
                 f.symbol = Some(*s);
+                f.value.clear();
             } else {
                 log.note(
                     "second footprint of the same symbol, not linked",

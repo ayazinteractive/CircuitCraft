@@ -395,6 +395,7 @@ mod tests {
             locked: false,
             nets: BTreeMap::from([("1".into(), NetName(name.into()))]),
             not_fitted: false,
+            value: String::new(),
         }
     }
     /// 30x20 mm board; the zone extends past it. GND pad at (5,10), VCC pad at (15,10).

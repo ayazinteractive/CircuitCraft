@@ -37,6 +37,7 @@ fn board(w: f64, h: f64, parts: &[(&str, f64, f64, i32, bool)]) -> Project {
             locked: false,
             nets: Default::default(),
             not_fitted: Default::default(),
+            value: String::new(),
         };
         b.footprints.insert(FootprintId(i as u128), placed);
     }

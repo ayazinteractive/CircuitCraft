@@ -79,6 +79,7 @@ pub(crate) fn strip(p: &Project) -> Result<Project, String> {
             ..Default::default()
         },
         nets: f.nets.clone(),
+        value: String::new(),
         ..*f
     };
     let outline = |z: &Zone| Zone {

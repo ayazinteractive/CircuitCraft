@@ -116,6 +116,7 @@ fn four() -> Project {
             ]
             .into(),
             not_fitted: false,
+            value: String::new(),
         };
         b.footprints.insert(FootprintId(1000 + i), f);
     }

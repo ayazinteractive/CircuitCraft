@@ -455,13 +455,11 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
             left::open(s, left::Shown::Checks);
         }
         "export.gerber" | "export.bom" | "export.kicad_pcb" | "export.pdf" | "export.ipc2581"
-        | "export.odb" | "export.ipc356" => {
-            match output::export(s, id) {
-                Ok(text) if text.contains("not ready") => s.warn(text),
-                Ok(text) => s.notice = Some(text),
-                Err(e) => s.fail(format!("Export failed: {e}")),
-            }
-        }
+        | "export.odb" | "export.ipc356" => match output::export(s, id) {
+            Ok(text) if text.contains("not ready") => s.warn(text),
+            Ok(text) => s.notice = Some(text),
+            Err(e) => s.fail(format!("Export failed: {e}")),
+        },
         _ => return false,
     }
     true

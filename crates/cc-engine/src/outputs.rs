@@ -97,6 +97,7 @@ params! {
 /// Says for which parts the lists have no value, because only the board knows them.
 pub(crate) fn unknown_parts(p: &Project) -> Option<String> {
     let mut all: Vec<&str> = cc_fab::without_symbol(p)
+        .filter(|f| f.value.is_empty())
         .map(|f| f.designator.as_str())
         .collect();
     all.sort_unstable();
@@ -105,7 +106,7 @@ pub(crate) fn unknown_parts(p: &Project) -> Option<String> {
     let more = if n > 5 { ", ..." } else { "" };
     (n > 0).then(|| {
         format!(
-            "{n} parts have no symbol in the schematic ({first}{more}); the lists have their designator and footprint, but no value and no part number"
+            "{n} parts have no symbol in the schematic and no value ({first}{more}); the lists have their designator and footprint, but no value and no part number"
         )
     })
 }

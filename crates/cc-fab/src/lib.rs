@@ -604,6 +604,7 @@ mod tests {
             locked: false,
             nets: BTreeMap::new(),
             not_fitted: false,
+            value: String::new(),
         };
         let layer = |id, kind| Layer {
             id,

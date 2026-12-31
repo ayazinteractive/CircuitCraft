@@ -355,6 +355,7 @@ mod tests {
             back: false,
             locked: false,
             not_fitted: false,
+            value: String::new(),
         }
     }
     fn draw(layer: LayerId, a: Pt, b: Pt) -> Drawing {

@@ -188,6 +188,7 @@ mod tests {
             locked: false,
             nets: Default::default(),
             not_fitted: false,
+            value: String::new(),
         }
     }
     fn model(path: &str) -> Model3d {

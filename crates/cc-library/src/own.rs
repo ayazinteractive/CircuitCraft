@@ -245,6 +245,7 @@ fn footprint(f: &Footprint, name: &str) -> Result<String, String> {
         locked: false,
         nets: BTreeMap::new(),
         not_fitted: false,
+        value: String::new(),
     };
     let board = Board {
         footprints: BTreeMap::from([(FootprintId(1), placed)]),

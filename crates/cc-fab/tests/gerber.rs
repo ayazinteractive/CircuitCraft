@@ -102,6 +102,7 @@ fn board() -> Project {
             locked: false,
             nets: BTreeMap::new(),
             not_fitted: false,
+            value: String::new(),
         };
         b.footprints.insert(FootprintId(1000 + i), f);
     }

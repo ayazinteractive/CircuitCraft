@@ -634,6 +634,7 @@ pub(crate) fn scene(part: &Part) -> Project {
         locked: true,
         nets: BTreeMap::new(),
         not_fitted: false,
+        value: String::new(),
     });
     let sheet = Sheet {
         symbols: BTreeMap::from([(SymbolId(0), symbol)]),

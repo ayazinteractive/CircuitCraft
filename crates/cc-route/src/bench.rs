@@ -96,6 +96,7 @@ impl Bench {
             locked: false,
             nets: own.map(|(l, n)| (l.0.clone(), net(n))).collect(),
             not_fitted: false,
+            value: String::new(),
         };
         let b = self.p.board.as_mut().unwrap();
         b.footprints.insert(FootprintId(self.next), placed);

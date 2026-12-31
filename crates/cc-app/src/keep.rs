@@ -434,10 +434,15 @@ impl Claims {
             .and_then(Path::parent)
             .map(fs::create_dir_all);
         let lock = place.as_ref().and_then(|p| File::create(p).ok());
-        if let Some(f) = &lock
-            && matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock))
-        {
-            return None;
+        // A program that is just being started holds our locks too until it runs, so one that was let go may look taken.
+        let taken = |f: &File| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock));
+        let mut tries = 20;
+        while lock.as_ref().is_some_and(taken) {
+            tries -= 1;
+            if tries == 0 {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let lock = lock.map(Arc::new);
         Some(Claim { place, lock })

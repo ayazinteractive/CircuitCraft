@@ -271,6 +271,7 @@ mod tests {
                 .map(|(k, n)| (k.to_string(), NetName(n.into())))
                 .into(),
             not_fitted: false,
+            value: String::new(),
         }
     }
 

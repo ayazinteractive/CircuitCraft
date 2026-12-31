@@ -290,6 +290,7 @@ fn many(n: usize) -> Session {
             locked: false,
             nets,
             not_fitted: false,
+            value: String::new(),
         };
         b.footprints.insert(FootprintId::new(), placed);
     };

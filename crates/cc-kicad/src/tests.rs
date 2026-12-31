@@ -229,6 +229,7 @@ fn special_pads_and_bodies() {
         locked: false,
         nets: BTreeMap::new(),
         not_fitted: false,
+        value: String::new(),
     };
     b.footprints.insert(FootprintId(1), placed);
     let s = write_pcb(&Project {
@@ -386,6 +387,7 @@ fn writes_board() {
                 locked: false,
                 nets: BTreeMap::from([("2".into(), NetName("A\"1".into()))]),
                 not_fitted: false,
+                value: String::new(),
             },
         );
     }
@@ -1046,4 +1048,23 @@ fn symbol_names_are_unescaped() {
     let names: Vec<_> = heads.iter().map(|h| (&h.name[..], &h.prefix[..])).collect();
     assert_eq!(names, [("A<1", "U"), ("B/2", "U")]);
     assert_eq!(parse_symbol(text, "B/2").unwrap().name, "B/2");
+}
+
+#[test]
+fn values_of_a_board_without_a_schematic_stay() {
+    let mut p = samples::divider();
+    let b = p.board.as_mut().unwrap();
+    let f = b.footprints.values_mut().next().unwrap();
+    (f.symbol, f.value) = (None, "4k7 1%".into());
+    let name = f.designator.clone();
+    let read = open_board(&write_pcb(&p).unwrap()).unwrap().project;
+    let values = |p: &Project| -> BTreeMap<String, String> {
+        let all = p.board.as_ref().unwrap().footprints.values();
+        all.map(|f| (f.designator.clone(), f.value.clone()))
+            .collect()
+    };
+    assert_eq!(values(&read)[&name], "4k7 1%");
+    let list = cc_fab::bom_csv(&read);
+    assert!(list.contains("4k7 1%"), "{list}");
+    assert!(cc_fab::pick_place_csv(&read).contains("4k7 1%"));
 }
