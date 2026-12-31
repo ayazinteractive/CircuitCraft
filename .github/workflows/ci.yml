@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci-builds]
   pull_request:
 
 permissions:
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -35,10 +35,17 @@ jobs:
       - name: Install ngspice (macOS)
         if: runner.os == 'macOS'
         run: brew install ngspice
+      - name: Install ngspice (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-ngspice
+          echo 'NGSPICE_PATH=C:\msys64\ucrt64\bin\ngspice.exe' >> "$GITHUB_ENV"
       # The channel and the components of rust-toolchain.toml.
       - name: Install the Rust toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - id: rust
+        shell: bash
         run: echo "version=$(rustc --version | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         with:
