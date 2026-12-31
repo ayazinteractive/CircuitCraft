@@ -59,6 +59,10 @@ pub(crate) fn source_value(element: char, text: &str) -> Option<Read> {
         }
         out.push(w);
     }
+    // "230V AC" means an RMS value to people and 230 V DC to ngspice.
+    if matches!(out.as_slice(), [n, ac] if ac == "ac" && n != "0e0") {
+        return None;
+    }
     let complete = !open && out.last().is_some_and(|l| l != "dc" && !l.ends_with('='));
     complete.then(|| (out.join(" "), doubtful))
 }
@@ -111,6 +115,9 @@ mod tests {
             ('V', "3V3", "3.3"),
             ('V', "3,3 V", "3.3"),
             ('V', "-12V", "-12"),
+            ('V', "12VDC", "12"),
+            ('V', "DC 5 AC", "dc 5 ac"),
+            ('V', "0 AC", "0e0 ac"),
             ('I', "1m", "1m"),
             ('V', "0 AC 1 90", "0e0 ac 1 90"),
             ('V', "DC {x} AC 1", "dc {x} ac 1"),
@@ -123,6 +130,9 @@ mod tests {
         assert_eq!(source_value('V', "1M").unwrap().1, [("1M".into(), 1e-3)]);
         for bad in [
             "5 5",
+            "230VAC",
+            "230 VAC",
+            "230V AC",
             "1,000",
             "1 000",
             "5 5%",

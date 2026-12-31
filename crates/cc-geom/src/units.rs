@@ -173,9 +173,9 @@ fn is_rating(w: &str) -> bool {
     if let Some((a, b)) = fraction {
         return number(a) && number(b);
     }
-    // Upper case made "250mW" "250MW"; the size of a rating does not matter here.
+    // "6V3" has its unit as the point. Upper case made "250mW" "250MW"; the size of a rating does not matter here.
     let units = ["w", "v", "vdc", "vac", "a"];
-    if quantity(&w, &units, 'v').is_some_and(|q| q.2) {
+    if quantity(&w, &units, 'v').is_some_and(|q| q.2 || q.1 == "V") {
         return true;
     }
     let size = w
@@ -217,15 +217,15 @@ fn is_rating(w: &str) -> bool {
 ///
 /// "M" is mega for a resistor and in "MHz", and milli elsewhere, as in SPICE; "f" is femto and "F" is farad. The flag
 /// is set when the writer may have meant something else: "1M" outside a resistor, a resistor of "10m" (not "10mΩ"),
-/// a capacitor of "1f", and a capacitor or an inductor of "100" without any unit.
+/// a resistor of "4E7", a capacitor of "1f", and a capacitor or an inductor of "100" without any unit.
 pub fn parse_component(element: char, text: &str) -> Option<(f64, bool)> {
     let element = element.to_ascii_uppercase();
     let (units, point): (&[&str], char) = match element {
         'R' => (&["ohm", "ohms", "ω", "r"], 'r'),
         'C' => (&["f", "farad"], '\0'),
         'L' => (&["h", "henry"], '\0'),
-        'V' => (&["v", "s", "hz", "deg"], 'v'),
-        'I' => (&["a", "s", "hz", "deg"], 'a'),
+        'V' => (&["v", "vdc", "s", "hz", "deg"], 'v'),
+        'I' => (&["a", "adc", "s", "hz", "deg"], 'a'),
         _ => return None,
     };
     if matches!(element, 'V' | 'I') {
@@ -234,14 +234,14 @@ pub fn parse_component(element: char, text: &str) -> Option<(f64, bool)> {
         let (v, prefix, _) = quantity(t.strip_prefix(['+', '-']).unwrap_or(t), units, point)?;
         return Some((if minus { -v } else { v }, prefix == "M"));
     }
-    let text = text.replace("+/-", "±");
+    let text = text.replace("+/-", "±").replace('±', " ±");
     let mut words: Vec<&str> = Vec::new();
     for w in text.split_whitespace() {
         match w.trim_matches([',', ';', '(', ')']) {
             "" => {}
             // "1/4W" and the first half of "1/4 W" stay whole.
             w if is_rating(w) || is_rating(&format!("{w}W")) => words.push(w),
-            w => words.extend(w.split('/')),
+            w => words.extend(w.split(['/', '_'])),
         }
     }
     let mut words = words.into_iter().peekable();
@@ -253,15 +253,20 @@ pub fn parse_component(element: char, text: &str) -> Option<(f64, bool)> {
     {
         value += n;
     }
-    let (v, prefix, unit) = quantity(&value, units, point)?;
+    // "100E" is 100 Ω; "4E7" is an exponent here and 4.7 Ω to some.
+    let ohm = value.strip_suffix('E').filter(|_| element == 'R');
+    let (v, prefix, unit) = quantity(ohm.unwrap_or(&value), units, point)?;
     while let Some(w) = words.next() {
         // "50 V", "5 %"
         if !is_rating(w) && !is_rating(&format!("{w}{}", words.next()?)) {
             return None;
         }
     }
+    let exponent = value
+        .split_once('E')
+        .is_some_and(|x| x.1.starts_with(|c: char| c.is_ascii_digit()));
     let doubt = match element {
-        'R' => prefix == "m" && !unit,
+        'R' => (prefix == "m" || exponent) && !unit,
         _ => prefix == "M" || !unit && (prefix == "f" || prefix.is_empty() && v >= 1.0),
     };
     Some((v, doubt))
@@ -335,6 +340,13 @@ mod tests {
             ('R', "10k 1% 0.1W", 1e4),
             ('R', "10k ±5 % 1/4 W 0603", 1e4),
             ('R', "10k +/-5% 1/4W R_0805", 1e4),
+            ('R', "10k±1%", 1e4),
+            ('R', "10k+/-1%", 1e4),
+            ('R', "10k_0402", 1e4),
+            ('R', "10k_1%_0402", 1e4),
+            ('R', "100E", 100.0),
+            ('R', "1MEG", 1e6),
+            ('R', "100E 5%", 100.0),
             ('R', "2R2", 2.2),
             ('R', "R47", 0.47),
             ('R', "0R", 0.0),
@@ -349,6 +361,7 @@ mod tests {
             ('C', "100n 50V X7R", 1e-7),
             ('C', "100n/50V/X7R", 1e-7),
             ('C', "10 µF, 25 V", 1e-5),
+            ('C', "4.7uF 6V3", 4.7e-6),
             ('C', "4u7", 4.7e-6),
             ('C', "100pf", 1e-10),
             ('C', "1F", 1.0),
@@ -357,11 +370,14 @@ mod tests {
             ('V', "-3V3", -3.3),
             ('V', "1MHz", 1e6),
             ('I', "20mA", 0.02),
+            ('V', "12VDC", 12.0),
+            ('I', "20mADC", 0.02),
         ] {
             assert_eq!(parse_component(e, s), Some((v, false)), "{e} {s}");
         }
         for (e, s, v) in [
             ('R', "10m", 0.01),
+            ('R', "4E7", 4e7),
             ('C', "1M", 1e-3),
             ('L', "1MH", 1e-3),
             ('C', "1f", 1e-15),
@@ -376,6 +392,12 @@ mod tests {
             ('R', "1,000.5"),
             ('R', "1.000,5"),
             ('R', "10k 20k"),
+            ('R', "10k_20k"),
+            ('R', "4_7k"),
+            ('R', "1_000"),
+            ('R', "E"),
+            ('C', "100E"),
+            ('V', "230VAC"),
             ('R', "100 5"),
             ('R', "10nF"),
             ('R', "4k7k"),

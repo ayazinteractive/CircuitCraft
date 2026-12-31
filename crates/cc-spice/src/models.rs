@@ -1,5 +1,5 @@
 //! SPICE model files: lists `.model` and `.subckt` and cuts one out with everything it needs.
-use crate::check::{allowed, logical};
+use crate::check;
 use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -36,13 +36,13 @@ fn model_pins(kind: &str) -> &'static [&'static str] {
 }
 
 /// A definition at the top level of a file: its lines and the names it gives.
-struct Block {
-    model: Option<Model>,
-    names: Vec<String>,
-    lines: Vec<String>,
+pub(crate) struct Block {
+    pub model: Option<Model>,
+    pub names: Vec<String>,
+    pub lines: Vec<String>,
 }
 /// The first word in lower case.
-fn keyword(line: &str) -> String {
+pub(crate) fn keyword(line: &str) -> String {
     let word = line.split_whitespace().next().unwrap_or_default();
     word.to_ascii_lowercase()
 }
@@ -55,9 +55,9 @@ fn assigned(text: &str) -> Vec<String> {
         .map(str::to_lowercase)
         .collect()
 }
-fn blocks(text: &str) -> Result<Vec<Block>, String> {
+pub(crate) fn blocks(text: &str) -> Result<Vec<Block>, String> {
     let mut out = Vec::new();
-    let mut lines = logical(text).into_iter();
+    let mut lines = check::logical(text).into_iter();
     while let Some(line) = lines.next() {
         let rest = line.split_once(char::is_whitespace).map_or("", |x| x.1);
         let rest = rest.trim().to_string();
@@ -120,6 +120,11 @@ fn blocks(text: &str) -> Result<Vec<Block>, String> {
                 names: vec![name.split('(').next().unwrap_or_default().to_lowercase()],
                 lines: vec![line],
             }),
+            ".global" => out.push(Block {
+                model: None,
+                names: rest.split_whitespace().map(str::to_lowercase).collect(),
+                lines: vec![line],
+            }),
             // Anything else outside a definition is a circuit or a command, not a model.
             _ => {}
         }
@@ -159,11 +164,10 @@ pub fn card(text: &str, name: &str) -> Result<(Model, String), String> {
     let own = all.get(start).map_or(&[][..], |b| &b.lines);
     // Inside the subcircuit they cannot clash with a model of the same name from another file.
     let lines = own.iter().take(1).chain(needed).chain(own.iter().skip(1));
-    let lines: Vec<&str> = lines.map(String::as_str).collect();
-    if let Some(l) = lines.iter().find(|l| !allowed(l, false)) {
-        return Err(format!("The model has a line that is not allowed: {l}"));
-    }
-    Ok((model, lines.join("\n")))
+    let lines = lines.map(|l| {
+        check::card(l, false).ok_or(format!("The model has a line that is not allowed: {l}"))
+    });
+    Ok((model, lines.collect::<Result<Vec<_>, _>>()?.join("\n")))
 }
 #[cfg(test)]
 mod tests {

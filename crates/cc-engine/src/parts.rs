@@ -408,17 +408,6 @@ fn set_model(p: &mut Arc<Project>, q: SetModel, access: &Access) -> Res<Value> {
             let kind = &found.kind;
             bad("name", format!("{name} is a {kind} model, not a part"))
         })?;
-        // The deck has one name space: another model with this name would silently win.
-        let title = |c: &str| c.split_whitespace().nth(1).map(str::to_lowercase);
-        let clash = p.parts.iter().find(|(id, x)| {
-            let other = x.spice.as_ref().and_then(|m| m.card.as_deref());
-            **id != pid && other.is_some_and(|o| o != card && title(o) == title(&card))
-        });
-        if let Some((_, other)) = clash {
-            let other = &other.name;
-            let message = format!("{other} uses a different model named {name}; rename one");
-            return Err(bad("name", message));
-        }
         let nodes = nodes(part, &found, q.nodes)?;
         pins = found
             .pins
@@ -739,13 +728,10 @@ mod tests {
         );
         assert_ne!((&one.spice, &one.name), (&two.spice, &two.name));
         let v = json!({"id": b["id"], "card": ".model Q9 NPN(BF=1)"});
-        assert_eq!(
-            s.execute("schematic.set_model", &v)
-                .unwrap_err()
-                .field
-                .as_deref(),
-            Some("name")
-        );
+        // The same name with other values: each part keeps its own.
+        s.execute("schematic.set_model", &v).unwrap();
+        let card = |v: &Value| part_of(&s, v).spice.clone().unwrap().card;
+        assert_ne!(card(&a), card(&b));
         let v = json!({"id": a["id"], "path": path, "name": "amp", "nodes": ["1", "B", "3", "0"]});
         s.execute("schematic.set_model", &v).unwrap();
         let m = part_of(&s, &a).spice.clone().unwrap();

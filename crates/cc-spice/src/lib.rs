@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 mod check;
 pub mod models;
+mod names;
 mod raw;
 mod source;
 
@@ -112,11 +113,17 @@ fn read_value(element: char, v: &str) -> Result<source::Read, &'static str> {
         && v.starts_with('{')
         && v.find('}') == Some(v.len() - 1)
         && !v[1..].contains('{');
+    let lower = v.to_ascii_lowercase();
+    let rms = lower.ends_with("ac") || lower.ends_with("rms");
     let (got, help) = match element {
         _ if expression => return Ok((v.into(), vec![])),
         'V' | 'I' => (
             source::source_value(element, v),
-            "5, 3V3, 12 V, 20m, DC 5 AC 1, SIN(0 1 1k), PULSE(0 5 0 1n 1n 1m 2m), PWL(0 0 1m 5) or EXP(0 5 0 1m)",
+            if rms {
+                "SIN(0 325 50) for 230 V RMS at 50 Hz: an AC voltage needs its peak and its frequency"
+            } else {
+                "5, 3V3, 12 V, 20m, DC 5 AC 1, SIN(0 1 1k), PULSE(0 5 0 1n 1n 1m 2m), PWL(0 0 1m 5) or EXP(0 5 0 1m)"
+            },
         ),
         'R' | 'C' | 'L' => (
             units::parse_component(element, v).map(|(n, doubt)| {
@@ -216,7 +223,9 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
         }
     }
 
-    let mut cards = BTreeSet::new();
+    // Clean cards with the parts that use them, and the lines of those parts.
+    let mut cards: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut users: Vec<(usize, String)> = Vec::new();
     let mut names = BTreeSet::new();
     for (sid, sheet) in &p.sheets {
         for (id, s) in sheet.symbols.iter().filter(|x| lead(x.0) == *x.0) {
@@ -310,9 +319,11 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                     continue;
                 }
             };
-            cards.extend(card.clone());
-            // The second word of a .model/.subckt card is the model name.
-            let model_name = card.as_deref().and_then(|c| c.split_whitespace().nth(1));
+            // The first definition is the model of the part.
+            let model_name = card.as_deref().and_then(|c| {
+                let first = |l: &&str| matches!(models::keyword(l).as_str(), ".model" | ".subckt");
+                c.lines().find(first)?.split_whitespace().nth(1)
+            });
             let value = s
                 .fields
                 .get("value")
@@ -356,6 +367,10 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                     continue;
                 }
             };
+            if let Some(c) = card {
+                cards.entry(c.clone()).or_default().push(d.clone());
+                users.push((lines.len(), c));
+            }
             lines.push(format!("{line} {value}"));
             // A 0 V source in series with a pin measures the current into it. Device currents of ngspice are not
             // usable: they are zero in AC, inverted for PMOS and missing for subcircuits.
@@ -371,6 +386,17 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                 }
             }
         }
+    }
+    let separated = names::separate(&cards).unwrap_or_else(|e| {
+        errors.push(finding("spice.model", e, None, vec![]));
+        names::Separated::default()
+    });
+    for (name, parts) in &separated.clashes {
+        let m = format!(
+            "The models of {parts} define the parameter or function {name} differently, and the simulator has one for \
+             all; rename it or move it into the .subckt"
+        );
+        errors.push(finding("spice.model", m, None, vec![]));
     }
     if names.is_empty() {
         errors.push(finding(
@@ -425,9 +451,15 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
     if !errors.is_empty() {
         return Err(errors);
     }
+    for (i, card) in &users {
+        if let (Some(line), Some(names)) = (lines.get_mut(*i), separated.names.get(card)) {
+            *line = names::rename(line, names);
+        }
+    }
     let mut out = vec!["* CircuitCraft".to_string()];
     out.extend(lines);
-    out.extend(cards);
+    out.extend(separated.notes.iter().map(|n| format!("{WARNING}{n}")));
+    out.extend(separated.names.iter().map(|(c, n)| names::rename(c, n)));
     out.extend([analysis, ".end".into()]);
     let out = out.join("\n") + "\n";
     match checked(&out) {
@@ -951,6 +983,33 @@ mod tests {
             v(".model m table2d (a=1)"),
             v(".model m numd level=1"),
             v("E9 o 0 POLY(1) a 0 1 2 ] zz=[ 3 "),
+            // What is let through for LTspice models and nodes such as "profile" opens nothing.
+            v(".model fs D(mfg=\"On Semi\" file=\"@/d.txt\")"),
+            v(".model fs D(mfg=\"On Semi\" input_file=@/d.txt)"),
+            v(".model fs filesource (mfg=\"x\" file=@/d.txt)"),
+            v(".model cs d_cosim (mfg=\"x\" simulation=@/e.so)"),
+            v(".model cs mfg=\"D\" d_cosim(simulation=@/e.so)"),
+            v(".model cs D(mfg=\"a) simulation=@/e.so"),
+            v(".model cs D(mfg=\"a\"\"b\")"),
+            v(".model cs D(note=\"a\")"),
+            v(".model cs D(is=\"mfg=\"x\"\")"),
+            v(".model cs ako:x d_cosim(type=\"D\")"),
+            v(".model cs RES(R=1 file=x)"),
+            v(".model cs RES(R=2)"),
+            v("R9 a 0 1 mfg=\"x\""),
+            v(".global a \"b\""),
+            v(".global a=b"),
+            v(".global a {b}"),
+            v(".global a, b"),
+            v(".global_x a"),
+            v("V9 a 0 wavefile @/d.txt"),
+            v("V9 a,0 wavefile @/d.txt"),
+            v("V9 (a 0) wavefile @/d.txt"),
+            v("V9 a wavefile = @/d.txt"),
+            v("I9 a 0 PWL FILE @/d.txt"),
+            v("V9 a 0 wave\n+ file @/d.txt"),
+            v("E9 a 0 1 wavefile = @/d.txt"),
+            v("E9 a 0 FREQ {V(a)} = (0,0,0) file @/d.txt"),
             v(".save all"),
             v(".meas tran x max v(a)"),
         ];
@@ -1091,6 +1150,187 @@ mod tests {
             .unwrap()
             .card = Some(card);
         near(solve(&p, &Analysis::Op).vectors["v(o)"][0], 3.3, 1e-3);
+    }
+    #[test]
+    fn ltspice_spellings_work() {
+        for card in [
+            ".subckt m a b\nR1 a b RM 1k\nC1 a b CM 1n\nL1 a c LM 1m\nR2 c b 1G\n.model RM RES(R=1 TC1=1m)\n\
+             .model CM CAP ( C = 1 TC1=0)\n.model LM ind(L=1)\n.ends",
+            ".global VCCX\n.subckt m a b\nR1 a VCCX 500\nX2 b n\n.subckt n b\nR1 VCCX b 500\n.ends\n.ends",
+            ".subckt m a b\nR1 a b 1k\nD1 b a DX\n\
+             .model DX D(Is=1f Vpk=30 Iave=1 mfg=\"On Semi (µ=1)\" type=silicon)\n.ends",
+            ".subckt m a b\nR1 a b 1k\nM1 a b b VD\n.model VD VDMOS(Vto=9 mfg=\"IR, x\" Ron=3m Vds=30 Qg=20n)\n.ends",
+            ".subckt m a b\nR1 a b 1k\nQ1 b b b QX\n.model QX NPN(BF=9 Vceo=40 Icrating=1 mfg=\"A\")\n.ends",
+            ".subckt m a b\nR1 a profile 500\nR2 profile b 500\nV1 profile x_file 0\nR3 x_file 0 1G\n.ends",
+            ".subckt m a b\nR1 a b 1k\nC1 a b 10µ\n.ends",
+        ] {
+            // As it is, and as the model reader cuts it out.
+            for card in [card.to_string(), models::card(card, "m").unwrap().1] {
+                let d = format!("t\nV1 a 0 2\nR1 a b 1k\nX1 b 0 m\n{card}\n.op\n.end");
+                let r = run(&d, &Cancel::default()).unwrap_or_else(|e| panic!("{e}\n{d}"));
+                near(r.vectors["v(b)"][0], 1.0, 1e-4);
+                let log = r.log.join("\n");
+                assert!(!log.contains("unrecognized"), "{log}");
+            }
+        }
+        // The rest of the metadata line is still used.
+        let d =
+            "t\nI1 0 a 1m\nD1 a 0 D1\n.model D1 D(mfg=\"x y\" IS=1e-14 type=\"z\" N=2)\n.op\n.end";
+        let r = run(d, &Cancel::default()).unwrap();
+        near(r.vectors["v(a)"][0], 1.31, 0.01);
+    }
+    /// Two parts of one library part, each with its own card.
+    fn with_cards(rows: &[Row], cards: &[(&str, &str)]) -> Project {
+        let mut p = circuit(rows);
+        for (n, (designator, card)) in cards.iter().enumerate() {
+            let sheet = p.sheets.get_mut(&SheetId(1)).unwrap();
+            let mut all = sheet.symbols.values_mut();
+            let s = all.find(|s| s.designator == *designator).unwrap();
+            let mut part = p.parts[&s.part].clone();
+            part.spice.as_mut().unwrap().card = Some(card.to_string());
+            s.part = PartId(1000 + n as u128);
+            p.parts.insert(s.part, part);
+        }
+        p
+    }
+    #[test]
+    fn models_with_one_name_stay_apart() {
+        let q = |r: [&'static str; 2], b, c| {
+            [
+                ("R", r[0], "100k", [("1", "vcc"), ("2", b)]),
+                ("R", r[1], "100", [("1", "vcc"), ("2", c)]),
+            ]
+        };
+        let [a1, a2] = q(["R1", "R2"], "b1", "c1");
+        let [b1, b2] = q(["R3", "R4"], "b2", "c2");
+        let [c1, c2] = q(["R5", "R6"], "b3", "c3");
+        let row = |r: &'static (&str, &str, &str, [(&str, &str); 2])| (r.0, r.1, r.2, &r.3[..]);
+        let r: &'static _ = Box::leak(Box::new([a1, a2, b1, b2, c1, c2]));
+        let mut rows: Vec<Row> = r.iter().map(row).collect();
+        rows.extend([
+            ("V", "V1", "5", &[("1", "vcc"), ("2", "0")][..]),
+            ("2N3904", "Q1", "", &[("1", "b1"), ("2", "0"), ("3", "c1")]),
+            ("2N3904", "Q2", "", &[("1", "b2"), ("2", "0"), ("3", "c2")]),
+            ("2N3904", "Q3", "", &[("1", "b3"), ("2", "0"), ("3", "c3")]),
+        ]);
+        let gain = |p: &Project, want: [f64; 3]| {
+            let r = solve(p, &Analysis::Op);
+            for (q, want) in ["q1", "q2", "q3"].iter().zip(want) {
+                let i = |pin: &str| r.vectors[&format!("i({q}.{pin})")][0];
+                near(i("3") / i("1"), want, want * 1e-3);
+            }
+            r
+        };
+        let bf50 = ".model MYQ NPN(BF=50 IS=1e-14)";
+        let bf300 = ".model myq NPN(BF=300 IS=1e-14)";
+        let p = with_cards(&rows, &[("Q1", bf50), ("Q2", bf300), ("Q3", bf50)]);
+        let log = gain(&p, [50.0, 300.0, 50.0]).log.join("\n");
+        let said = "warning: The models named myq of Q1, Q2, Q3 differ";
+        assert!(log.contains(said), "{log}");
+        assert!(!log.contains("redefinition"), "{log}");
+        let d = deck(&p, &Analysis::Op).unwrap();
+        assert_eq!(
+            d.matches(bf50).count() + d.matches(".model MYQ_Q1 ").count(),
+            1,
+            "{d}"
+        );
+        // One card: nothing to rename.
+        let p = with_cards(&rows, &[("Q1", bf50), ("Q2", bf50), ("Q3", bf50)]);
+        assert!(
+            !gain(&p, [50.0; 3])
+                .log
+                .iter()
+                .any(|l| l.starts_with("warning"))
+        );
+        assert!(deck(&p, &Analysis::Op).unwrap().contains(bf50));
+        // Of a base model with one name, of an override, and a name that is already used.
+        let mut p = with_cards(
+            &rows,
+            &[
+                (
+                    "Q1",
+                    ".model A1 ako:BASE NPN\n.model BASE NPN(BF=50 IS=1e-14)",
+                ),
+                (
+                    "Q2",
+                    ".model A2 ako:base NPN\n.model BASE NPN(BF=300 IS=1e-14)",
+                ),
+                (
+                    "Q3",
+                    ".model BASE_Q1 NPN(BF=70 IS=1e-14)\n.model BASE NPN(BF=9)",
+                ),
+            ],
+        );
+        gain(&p, [50.0, 300.0, 70.0]);
+        let sheet = p.sheets.get_mut(&SheetId(1)).unwrap();
+        for s in sheet.symbols.values_mut().filter(|s| s.designator == "Q2") {
+            s.spice_override = Some("BASE 2".into());
+        }
+        gain(&p, [50.0, 300.0, 70.0]);
+        // A name that only other parts define, in two ways, is not guessed.
+        let p = with_cards(
+            &rows,
+            &[("Q1", bf50), ("Q2", bf300), ("Q3", ".model Z ako:MYQ NPN")],
+        );
+        let d = deck(&p, &Analysis::Op).unwrap();
+        assert!(run(&d, &Cancel::default()).is_err(), "{d}");
+        // One name space for parameters: said, not mixed up.
+        let with = |n| format!(".model Q{n} NPN(BF={{B}} IS=1e-14)\n.param B={n}");
+        let (x, y) = (with(50), with(300));
+        let p = with_cards(&rows, &[("Q1", &x), ("Q2", &y), ("Q3", &y)]);
+        let e = deck(&p, &Analysis::Op).unwrap_err();
+        assert!(
+            e.len() == 1 && e[0].message.contains("function b differently"),
+            "{e:?}"
+        );
+    }
+    #[test]
+    fn subcircuits_with_one_name_stay_apart() {
+        let pins = |i, o| [("3", i), ("2", "0"), ("7", "0"), ("4", "0"), ("6", o)];
+        let (a, b) = (pins("vcc", "o1"), pins("vcc", "o2"));
+        let rows: [Row; 5] = [
+            ("V", "V1", "10", &[("1", "vcc"), ("2", "0")]),
+            ("OPAMP", "U1", "", &a),
+            ("OPAMP", "U2", "", &b),
+            ("R", "R1", "1k", &[("1", "o1"), ("2", "0")]),
+            ("R", "R2", "1k", &[("1", "o2"), ("2", "0")]),
+        ];
+        let reg = |v: &str| {
+            format!(
+                ".subckt REG a b c d o\nX1 o INNER\n.ends REG\n.subckt INNER o\nV1 o 0 {v}\n.ends"
+            )
+        };
+        let model = |v: &str| {
+            format!(
+                ".subckt REG a b c d o\nR1 a o RX 1k\nR2 o 0 1T\nV1 o 0 {v}\n.model RX RES(TC1=0)\n.ends\n.model RX R(TC1={v})"
+            )
+        };
+        let clash =
+            ".subckt T5 a b c d o\nX1 o RX\n.ends\n.subckt RX o\nV1 o 0 9\n.ends".to_string();
+        for (one, two) in [
+            (reg("5"), reg("9")),
+            (reg("5"), reg("9").to_lowercase()),
+            (model("5"), model("9")),
+            // A .model and a .subckt with one name.
+            (model("5"), clash),
+        ] {
+            let p = with_cards(&rows, &[("U1", &one), ("U2", &two)]);
+            let r = solve(&p, &Analysis::Op);
+            near(r.vectors["v(o1)"][0], 5.0, 1e-6);
+            near(r.vectors["v(o2)"][0], 9.0, 1e-6);
+            assert!(r.log.iter().any(|l| l.contains("differ; each part")));
+        }
+    }
+    #[test]
+    fn an_ac_voltage_is_explained() {
+        for v in ["230VAC", "230 V AC", "230Vrms"] {
+            let p = circuit(&[("V", "V1", v, &[("1", "a"), ("2", "0")])]);
+            let e = deck(&p, &Analysis::Op).unwrap_err();
+            assert!(
+                e[0].message.contains("SIN(0 325 50) for 230 V RMS"),
+                "{e:?}"
+            );
+        }
     }
     #[test]
     fn values_are_read_as_written() {

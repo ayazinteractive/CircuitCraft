@@ -5,9 +5,9 @@ const MODELS: [&str; 24] = [
     "r", "c", "l", "d", "npn", "pnp", "lpnp", "njf", "pjf", "nmf", "pmf", "nhfet", "phfet", "nmos",
     "pmos", "vdmos", "vdmosn", "vdmosp", "sw", "csw", "vswitch", "iswitch", "ltra", "txl",
 ];
-const DEFINITIONS: [&str; 11] = [
-    ".subckt", ".ends", ".param", ".params", ".func", ".model", ".ic", ".nodeset", ".temp",
-    ".options", ".option",
+const DEFINITIONS: [&str; 12] = [
+    ".subckt", ".ends", ".global", ".param", ".params", ".func", ".model", ".ic", ".nodeset",
+    ".temp", ".options", ".option",
 ];
 const ANALYSES: [&str; 4] = [".op", ".tran", ".ac", ".dc"];
 /// Tolerances and solver settings. Others are variables of the simulator, such as its search path.
@@ -89,27 +89,138 @@ pub(crate) fn clean(text: &str, analyses: bool) -> Result<Vec<String>, String> {
     if let Some(l) = command {
         return Err(format!("Deck has a line that is not allowed: {l}"));
     }
-    let lines = logical(text);
-    match lines.iter().find(|l| !allowed(l, analyses)) {
-        Some(l) => Err(format!("Deck has a line that is not allowed: {l}")),
-        None => Ok(lines),
-    }
+    let lines = logical(text).into_iter();
+    lines
+        .map(|l| card(&l, analyses).ok_or(format!("Deck has a line that is not allowed: {l}")))
+        .collect()
 }
 
-/// `line` comes from [`logical`].
-pub(crate) fn allowed(line: &str, analyses: bool) -> bool {
+/// A line from [`logical`] as ngspice gets it: the result is what is checked. `None` when it is not allowed.
+pub(crate) fn card(line: &str, analyses: bool) -> Option<String> {
+    let line = line.replace(['µ', 'μ'], "u");
+    let line = if line
+        .get(..6)
+        .is_some_and(|w| w.eq_ignore_ascii_case(".model"))
+    {
+        native_model(&line)?
+    } else {
+        line
+    };
+    allowed(&line, analyses).then_some(line)
+}
+
+/// The type word of a `.model` line and where it starts.
+fn model_type(line: &str) -> Option<(usize, &str)> {
+    let mut at = 0;
+    let mut words = line.split([' ', '\t']).map(|w| {
+        at += w.len() + 1;
+        (at - w.len() - 1, w)
+    });
+    let mut words = words.by_ref().filter(|w| !w.1.is_empty()).skip(2);
+    let mut kind = words.next()?;
+    if kind
+        .1
+        .get(..4)
+        .is_some_and(|a| a.eq_ignore_ascii_case("ako:"))
+    {
+        kind = words.next()?;
+    }
+    Some((kind.0, kind.1.split('(').next()?))
+}
+/// Does the parameter only describe the part (LTspice)? None of them is an input of ngspice.
+fn is_metadata(kind: &str, key: &str) -> bool {
+    let ratings: &[&str] = match kind {
+        "d" => &["vpk", "ipk", "iave", "irms", "diss"],
+        "npn" | "pnp" | "lpnp" => &["vceo", "icrating"],
+        "nmos" | "pmos" | "vdmos" => &["vds", "ron", "qg"],
+        _ => &[],
+    };
+    matches!(key, "mfg" | "mfr" | "manufacturer" | "vendor" | "type") || ratings.contains(&key)
+}
+/// Without metadata, and RES, CAP and IND of PSpice as R, C and L. Their parameter of the same letter multiplies the
+/// value, which ngspice does not do: only 1 can be left out.
+fn native_model(line: &str) -> Option<String> {
+    let Some((at, word)) = model_type(line) else {
+        return Some(line.into());
+    };
+    let kind = word.to_ascii_lowercase();
+    let passive = match kind.as_str() {
+        "res" => "r",
+        "cap" => "c",
+        "ind" => "l",
+        _ => "",
+    };
+    let mut out = line[..at].to_string();
+    out += if passive.is_empty() { word } else { passive };
+    let mut rest = &line[at + word.len()..];
+    while let Some((left, right)) = rest.split_once('=') {
+        let head = left.trim_end();
+        let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let before = head.trim_end_matches(name);
+        let key = head[before.len()..].to_ascii_lowercase();
+        let right = right.trim_start();
+        let end = match right.strip_prefix('"') {
+            // No end: the quote stays and the line is refused.
+            Some(quoted) => quoted.find('"').map_or(0, |i| i + 2),
+            None => right.find([' ', '\t', ',', ')']).unwrap_or(right.len()),
+        };
+        let multiplier = !passive.is_empty() && key == passive;
+        if multiplier && right[..end].parse() != Ok(1.0) {
+            return None;
+        }
+        if end > 0 && (multiplier || is_metadata(&kind, &key)) {
+            out += before;
+            rest = &right[end..];
+        } else {
+            out += left;
+            out.push('=');
+            rest = right;
+        }
+    }
+    out += rest;
+    Some(out)
+}
+
+/// Can no device take a word of this line as the parameter that names a file ("file", "input_file", "wavefile")? A node
+/// may be called "profile". ngspice reads "=" as a space, so sources are safe only where their nodes are.
+fn no_file(line: &str, first: &str) -> bool {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut end = 0;
+    line.split(|c| !name(c)).all(|w| {
+        let start = end;
+        end += w.len() + 1;
+        if !w.ends_with("file") {
+            return true;
+        }
+        let before = &line[..start];
+        let after = &line[start + w.len()..];
+        let is_node = before.ends_with([' ', '\t'])
+            && after.starts_with([' ', '\t'])
+            && before.chars().all(|c| name(c) || " \t.".contains(c))
+            && before.split_ascii_whitespace().count() < 3;
+        w != "file"
+            && !after.trim_start().starts_with('=')
+            && !matches!(first, ".model" | ".option" | ".options")
+            && (start == 0 || is_node || !first.starts_with(['v', 'i']))
+    })
+}
+
+/// `line` is ASCII, or refused.
+fn allowed(line: &str, analyses: bool) -> bool {
     // A "\\" at the end joins lines, a quoted text can be put in place of a word later, and "]" adds a parameter to
     // the XSPICE model that ngspice makes of a POLY.
     let odd = |c: char| !(c == '\t' || c == ' ' || c.is_ascii_graphic()) || "\\\"`[]".contains(c);
     let lower = line.to_ascii_lowercase();
-    let mut names = lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
-    if line.contains(odd) || names.any(|w| w.ends_with("file")) {
+    let (word, rest) = lower.split_once([' ', '\t']).unwrap_or((&lower, ""));
+    if line.contains(odd) || !no_file(&lower, word) {
         return false;
     }
-    let (word, rest) = lower.split_once([' ', '\t']).unwrap_or((&lower, ""));
     match word {
         ".model" => model(rest),
         ".options" | ".option" => options(rest),
+        ".global" => rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " \t_$.+-".contains(c)),
         w if w.starts_with('.') => DEFINITIONS.contains(&w) || (analyses && ANALYSES.contains(&w)),
         // a: XSPICE, n: OSDI, u: digital parts of PSpice, which become XSPICE devices.
         w => w.starts_with(|c: char| c.is_ascii_lowercase() && !"anu".contains(c)),
