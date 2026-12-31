@@ -112,6 +112,11 @@ pub(crate) fn pages<'a>(p: &'a Project, wanted: &[LayerId]) -> Result<Vec<Page<'
         let draw = move |pdf: &mut Pdf, v: View| assembly(pdf, p, &art, back, v, size);
         out.push(page(title.into(), back, false, Box::new(draw)));
     }
+    if wanted.len() > 1 {
+        let (art, wanted) = (art.clone(), wanted.to_vec());
+        let draw = move |pdf: &mut Pdf, v: View| overlay(pdf, p, &art, &wanted, v);
+        out.push(page("All layers".into(), false, false, Box::new(draw)));
+    }
     for &l in wanted {
         let own = b.layers.iter().find(|x| x.id == l).map(|x| x.name.as_str());
         let usual = TECHNICAL.iter().find(|t| t.0 == l).map(|t| t.1);
@@ -134,6 +139,7 @@ pub(crate) fn pages<'a>(p: &'a Project, wanted: &[LayerId]) -> Result<Vec<Page<'
         let title = format!("Layer {name}, seen from the top");
         out.push(page(title, false, false, Box::new(draw)));
     }
+    out.push(crate::fabrication::page(p));
     Ok(out)
 }
 fn line(width: f64, color: Rgb) -> Paint {
@@ -220,11 +226,18 @@ pub(crate) fn layer(pdf: &mut Pdf, p: &Project, art: &Art, l: LayerId, v: View, 
                 }
             }
         }
+        for x in b
+            .vias
+            .values()
+            .filter(|x| crate::features::opened(b, x, on))
+        {
+            pdf.circle(v.at(x.at), v.len(x.size) / 2.0, fill(color));
+        }
     };
     match l {
         // Nothing is printed on the openings of the mask.
-        F_SILK => pads(pdf, F_MASK, WHITE),
-        B_SILK => pads(pdf, B_MASK, WHITE),
+        F_SILK if pour != OVERLAY => pads(pdf, F_MASK, WHITE),
+        B_SILK if pour != OVERLAY => pads(pdf, B_MASK, WHITE),
         _ => pads(pdf, l, ink),
     }
     let reaches = |x: &Via| {
@@ -343,6 +356,18 @@ fn drills(pdf: &mut Pdf, art: &Art, v: View, size: P) {
     if all.is_empty() {
         pdf.text((14.0, top + 8.0), "This board has no holes", small);
     }
+    // What the maker does with the vias; the finishes that are on the board, the most frequent first.
+    let mut done = std::collections::BTreeMap::new();
+    for x in art.b.vias.values() {
+        *done.entry(art.b.via(x).words()).or_insert(0) += 1;
+    }
+    let mut done: Vec<_> = done.into_iter().collect();
+    done.sort_by_key(|d| std::cmp::Reverse(d.1));
+    let vias: Vec<_> = done.iter().map(|(w, n)| format!("{n} x {w}")).collect();
+    if !vias.is_empty() {
+        let text = format!("Vias: {}", vias.join("; "));
+        pdf.text((32.0, top + 3.0), &text, small);
+    }
     for (n, ((bare, from, to, tool, slot), found)) in kinds.iter().enumerate() {
         for h in found {
             let ((ax, ay), (bx, by)) = (v.at(h.a), v.at(h.b));
@@ -372,6 +397,41 @@ fn drills(pdf: &mut Pdf, art: &Art, v: View, size: P) {
             kind += ", slot";
         }
         pdf.text((x + 31.0, y), &kind, small);
+    }
+}
+/// How strong pours are when all layers lie over each other; white openings would hide the pads below them.
+const OVERLAY: f64 = 0.28;
+/// Every layer in a group of its own that the reader can show and hide; the top of the board is on top.
+fn overlay(pdf: &mut Pdf, p: &Project, art: &Art, wanted: &[LayerId], v: View) {
+    let rank = |l: &LayerId| match *l {
+        B_SILK => 0,
+        B_PASTE => 1,
+        B_MASK => 2,
+        F_MASK => 200,
+        F_PASTE => 201,
+        F_SILK => 202,
+        EDGE => 203,
+        l => art
+            .copper
+            .iter()
+            .position(|c| *c == l)
+            .map_or(150, |i| 100 - i),
+    };
+    let mut all = wanted.to_vec();
+    all.sort_by_key(rank);
+    all.dedup();
+    for l in all {
+        let own = art.b.layers.iter().find(|x| x.id == l);
+        let usual = TECHNICAL.iter().find(|t| t.0 == l).map(|t| t.1.to_owned());
+        let name = own.map(|x| x.name.clone()).or(usual);
+        let name = name.unwrap_or(format!("Layer {}", l.0));
+        pdf.begin_layer(&name, [F_CU, F_SILK, EDGE].contains(&l));
+        if l == EDGE {
+            art.edges.iter().for_each(|d| drawing(pdf, v, d, INK, true));
+        } else {
+            layer(pdf, p, art, l, v, OVERLAY);
+        }
+        pdf.end_layer();
     }
 }
 fn assembly(pdf: &mut Pdf, p: &Project, art: &Art, back: bool, v: View, size: P) {

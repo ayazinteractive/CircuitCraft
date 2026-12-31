@@ -129,6 +129,10 @@ fn board() -> Project {
         from: F_CU,
         to: IN1,
         locked: false,
+        finish: ViaFinish {
+            front: Some(Cover::Open),
+            ..Default::default()
+        },
     };
     b.vias.insert(ViaId(1000), via);
     let poly = |x: f64| {
@@ -370,6 +374,10 @@ fn a_foreign_parser_finds_the_board_model() {
             if rank(layer)
                 .is_some_and(|i| (rank(v.from).unwrap()..=rank(v.to).unwrap()).contains(&i))
             {
+                flashes.push((true, format!("C {}", mm(v.size)), v.at));
+            }
+            let open = b.via(v).open;
+            if layer == F_MASK && open[0] || layer == B_MASK && open[1] {
                 flashes.push((true, format!("C {}", mm(v.size)), v.at));
             }
         }
@@ -633,6 +641,112 @@ fn copper_mask_paste_and_edge_match_kicad() {
     match_kicad(&sample(), "sample");
     match_kicad(&board(), "all");
     match_kicad(&bare, "bare");
+    // Openings without copper, larger and smaller than their pad, on both sides.
+    let b = bare.board.as_mut().unwrap();
+    let mut f = b.footprints.values().next().unwrap().clone();
+    let star = PadShape::Polygon(
+        [
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (0.2, 0.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+        ]
+        .map(|(x, y)| Pt::mm(x, y))
+        .into(),
+    );
+    let shapes = [
+        PadShape::Rect,
+        PadShape::Oval,
+        PadShape::RoundRect {
+            radius: Nm(300_000),
+        },
+        star,
+    ];
+    f.footprint.pads = (0..8)
+        .map(|i| Pad {
+            number: String::new(),
+            at: Pt::mm(3.0 * f64::from(i % 4), 3.0 * f64::from(i / 4)),
+            rot: Angle(20_000 * i),
+            size: Pt::mm(2.0, 1.4),
+            shape: shapes[i as usize % 4].clone(),
+            drill: None,
+            layers: vec![F_MASK, F_PASTE],
+            margin: PadMargin {
+                mask: Nm(if i < 4 { 200_000 } else { -150_000 }),
+                paste: Nm(-100_000),
+                paste_ratio: if i < 4 { 0.0 } else { -0.05 },
+            },
+        })
+        .collect();
+    f.footprint.drawings.clear();
+    b.footprints.clear();
+    for (i, back) in [(1, false), (2, true)] {
+        let at = Pt::mm(8.0 + 14.0 * i as f64 - 14.0, 12.0);
+        let new = Placed {
+            at,
+            back,
+            rot: Angle(0),
+            ..f.clone()
+        };
+        b.footprints.insert(FootprintId(i), new);
+    }
+    match_kicad(&bare, "openings");
+}
+/// Place, angle and side of every part are those of KiCad's own list, on the board and on a panel.
+#[test]
+fn the_position_list_is_that_of_kicad() {
+    let mut p = sample();
+    let b = p.board.as_mut().unwrap();
+    for (i, f) in b.footprints.values_mut().enumerate() {
+        f.back = i % 2 == 1;
+        f.rot = Angle([0, 0, 30_000, 270_000, 135_000][i % 5]);
+    }
+    let q = with_panel(p.clone(), Panel::default());
+    let (_, files) = cc_fab::panel_files(&q).unwrap();
+    let list = files.into_iter().find(|f| f.0.contains("pick-and-place"));
+    let list = String::from_utf8(list.unwrap().1).unwrap();
+    let whole = Project {
+        board: Some(cc_fab::panel_board(&q).unwrap()),
+        ..p.clone()
+    };
+    for (tag, p, ours) in [
+        ("pos", &p, cc_fab::pick_place_csv(&p)),
+        ("pos-panel", &whole, list),
+    ] {
+        let args = [
+            "pcb", "export", "pos", "--format", "csv", "--units", "mm", "-o", "p.csv",
+        ];
+        // Name, x, y, angle and side of a line; the columns are the same but for the side's names.
+        let rows = |text: &str| -> Vec<(String, [i64; 3], bool)> {
+            let mut out: Vec<_> = text
+                .lines()
+                .skip(1)
+                .map(|l| {
+                    let w: Vec<&str> = l.rsplitn(5, ',').collect();
+                    let n =
+                        |i: usize, unit: f64| (w[i].parse::<f64>().unwrap() * unit).round() as i64;
+                    let name = l.split(',').next().unwrap().trim_matches('"');
+                    let angle = n(1, 1000.0).rem_euclid(360_000);
+                    (
+                        name.to_owned(),
+                        [n(3, 1000.0), n(2, 1000.0), angle],
+                        w[0].trim() == "bottom",
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let ours = rows(&ours);
+        assert!(ours.iter().any(|r| r.2) && ours.iter().any(|r| !r.2));
+        let Some(dir) = kicad(p, tag, &args) else {
+            return;
+        };
+        let theirs = std::fs::read_to_string(dir.join("p.csv")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(ours, rows(&theirs), "{tag}");
+    }
 }
 fn match_kicad(p: &Project, tag: &str) {
     let layers = "F.Cu,In1.Cu,In2.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste,Edge.Cuts,B.SilkS";
@@ -1332,6 +1446,7 @@ fn what_lies_beside_the_board_is_not_on_the_next_one() {
             from: F_CU,
             to: B_CU,
             locked: false,
+            finish: Default::default(),
         },
     );
     for panel in [

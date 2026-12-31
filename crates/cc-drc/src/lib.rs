@@ -579,6 +579,54 @@ impl Drc {
         }
     }
 
+    /// The errors that a track or a via of the board has with everything but the poured copper.
+    pub fn faults(&self, item: &Item) -> Vec<Finding> {
+        let Some(b) = &self.project.board else {
+            return Vec::new();
+        };
+        match item {
+            Item::Track(id) => {
+                let Some(t) = b.tracks.get(id) else {
+                    return Vec::new();
+                };
+                let mut out = self.clearance(Copper::Track(t));
+                self.check_width(item, t, &mut out);
+                out
+            }
+            Item::Via(id) => {
+                let Some(v) = b.vias.get(id) else {
+                    return Vec::new();
+                };
+                let mut out = self.clearance(Copper::Via(v));
+                self.check_size(item, v, &mut out);
+                self.check_ring(
+                    v.net.as_ref(),
+                    v.from,
+                    v.at,
+                    v.size - v.drill,
+                    item,
+                    &mut out,
+                );
+                let hole = via_shape(&Via {
+                    size: v.drill,
+                    ..v.clone()
+                });
+                let gap = HOLE_GAP.0 as f64;
+                let near = |(i, o): &(Item, Shape)| {
+                    i != item && hole.mask & o.mask != 0 && hole.gap(o) + EPS < gap
+                };
+                out.extend(holes(b).into_iter().filter(near).map(|(other, _)| {
+                    let m = format!(
+                        "The hole is closer than {} mm to another one",
+                        HOLE_GAP.to_mm()
+                    );
+                    finding("hole-to-hole", m, v.at, vec![item.clone(), other])
+                }));
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
     /// `own`: its index on the board; if given, each pair is reported once.
     /// The item itself is skipped because it has the same net (or both have none).
     fn hits(&self, s: &Shape, own: Option<usize>) -> Vec<Finding> {
@@ -781,54 +829,14 @@ impl Drc {
             return out;
         }
         for (id, v) in &b.vias {
-            if let Some((size, drill)) = self.allowed(v.net.as_ref(), v.at).via
-                && (v.size < size || v.drill < drill)
-            {
-                let m = format!(
-                    "Via {} / {} mm (size / drill), at least {} / {} mm required",
-                    v.size.to_mm(),
-                    v.drill.to_mm(),
-                    size.to_mm(),
-                    drill.to_mm()
-                );
-                out.push(finding("via-size", m, v.at, vec![Item::Via(*id)]));
-            }
+            self.check_size(&Item::Via(*id), v, &mut out);
         }
         for (id, t) in &b.tracks {
-            let s = track_shape(t);
-            let at = s.center();
-            if let Some((min, _, max)) = self.width_for(t.net.as_ref(), &s)
-                && (t.width < min || t.width > max)
-            {
-                let m = format!(
-                    "Track width {} mm, allowed {} - {} mm",
-                    t.width.to_mm(),
-                    min.to_mm(),
-                    max.to_mm()
-                );
-                out.push(finding("track-width", m, at, vec![Item::Track(*id)]));
-            }
+            self.check_width(&Item::Track(*id), t, &mut out);
         }
-        let mut ring = |net: Option<&NetName>, layer, at, diff: Nm, item: Item| {
-            if let Some(min) = self.limits_for(net, layer, at).annular
-                && diff.0 < 2 * min.0
-            {
-                let m = format!(
-                    "Annular ring {} mm, at least {} mm required",
-                    diff.to_mm() / 2.0,
-                    min.to_mm()
-                );
-                out.push(finding("annular-ring", m, at, vec![item]));
-            }
-        };
         for (id, v) in &b.vias {
-            ring(
-                v.net.as_ref(),
-                v.from,
-                v.at,
-                v.size - v.drill,
-                Item::Via(*id),
-            );
+            let (net, item) = (v.net.as_ref(), Item::Via(*id));
+            self.check_ring(net, v.from, v.at, v.size - v.drill, &item, &mut out);
         }
         for (id, f) in &b.footprints {
             for p in &f.footprint.pads {
@@ -836,11 +844,61 @@ impl Drc {
                     let diff = (p.size.x - d.size.x).min(p.size.y - d.size.y);
                     let at = place(p.at, f.at, f.rot, f.back);
                     let item = Item::Pad(*id, p.number.clone());
-                    ring(f.nets.get(&p.number), F_CU, at, diff, item);
+                    let net = f.nets.get(&p.number);
+                    self.check_ring(net, F_CU, at, diff, &item, &mut out);
                 }
             }
         }
         out
+    }
+
+    fn check_size(&self, item: &Item, v: &Via, out: &mut Vec<Finding>) {
+        if let Some((size, drill)) = self.allowed(v.net.as_ref(), v.at).via
+            && (v.size < size || v.drill < drill)
+        {
+            let m = format!(
+                "Via {} / {} mm (size / drill), at least {} / {} mm required",
+                v.size.to_mm(),
+                v.drill.to_mm(),
+                size.to_mm(),
+                drill.to_mm()
+            );
+            out.push(finding("via-size", m, v.at, vec![item.clone()]));
+        }
+    }
+    fn check_width(&self, item: &Item, t: &Track, out: &mut Vec<Finding>) {
+        let s = track_shape(t);
+        if let Some((min, _, max)) = self.width_for(t.net.as_ref(), &s)
+            && (t.width < min || t.width > max)
+        {
+            let m = format!(
+                "Track width {} mm, allowed {} - {} mm",
+                t.width.to_mm(),
+                min.to_mm(),
+                max.to_mm()
+            );
+            out.push(finding("track-width", m, s.center(), vec![item.clone()]));
+        }
+    }
+    fn check_ring(
+        &self,
+        net: Option<&NetName>,
+        layer: LayerId,
+        at: Pt,
+        diff: Nm,
+        item: &Item,
+        out: &mut Vec<Finding>,
+    ) {
+        if let Some(min) = self.limits_for(net, layer, at).annular
+            && diff.0 < 2 * min.0
+        {
+            let m = format!(
+                "Annular ring {} mm, at least {} mm required",
+                diff.to_mm() / 2.0,
+                min.to_mm()
+            );
+            out.push(finding("annular-ring", m, at, vec![item.clone()]));
+        }
     }
 
     fn check_keepouts(&self, b: &Board, out: &mut Vec<Finding>) {
@@ -1141,6 +1199,7 @@ mod tests {
             from: F_CU,
             to: B_CU,
             locked: false,
+            finish: Default::default(),
         }
     }
     /// Track A from (0,0) to (10 mm,0), on a 40 mm square board.
@@ -1304,6 +1363,7 @@ mod tests {
             name: String::new(),
             nets: vec![NetName("A".into())],
             limits: limits(3),
+            vias: Default::default(),
         };
         p.classes.insert(ClassId(1), class);
         assert_eq!(get(&p), Some(Nm(3)));
@@ -1795,6 +1855,7 @@ mod tests {
             },
             soft_width: true,
             soft_via: true,
+            vias: Default::default(),
         };
         p.classes.insert(ClassId(1), class);
         let limits = Limits {
@@ -1970,6 +2031,7 @@ mod tests {
                         name: String::new(),
                         nets: vec![NetName("A".into()), NetName("unrouted".into())],
                         limits: l,
+                        vias: Default::default(),
                     };
                     p.classes.insert(ClassId(1), class);
                 }

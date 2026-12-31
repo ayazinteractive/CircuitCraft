@@ -1,12 +1,14 @@
 //! Fabrication outputs. The Gerber/Excellon y axis points up; it is flipped only when writing.
 mod bom;
 pub mod common;
+mod fabrication;
 mod features;
 pub mod font;
 mod handoff;
 mod ipc2581;
 mod ipc356;
 mod layers;
+mod list;
 mod odb;
 mod panel;
 mod pdf;
@@ -14,21 +16,25 @@ mod picture;
 mod schematic;
 mod sheet;
 mod tar;
-pub use bom::{Bom, bom, bom_csv, not_fitted, pick_place_csv, same_field, without_symbol};
+pub use bom::{
+    Bom, bom, bom_csv, not_fitted, pick_place_csv, placed_angle, same_field, without_symbol,
+};
 use cc_geom::{cross, place};
 use cc_model::*;
 use common::{HEIGHT, bare_hole, centre, designators, outline};
+pub use fabrication::{Controlled, fabrication, impedances, stackup};
 use features::{Shape, features, halves, holes, sides};
-pub use handoff::bare;
+pub use handoff::{bare, now, reserved};
 pub use ipc356::ipc356;
 pub use ipc2581::ipc2581;
 pub use layers::board_layers;
 pub use odb::{odb, odb_tgz};
-pub use panel::{Plan, panel_auto, panel_default, panel_files, panel_plan};
+pub use panel::{Plan, panel_auto, panel_board, panel_default, panel_files, panel_plan};
 pub use picture::{Shot, board_svg, sheet_svg};
 pub use sheet::{pdf, title, variant};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+pub use tar::untar;
 
 const HAIRLINE: Nm = Nm(100_000);
 
@@ -366,7 +372,7 @@ pub fn is_fitted(f: &Placed, absent: &BTreeSet<SymbolId>) -> bool {
     f.symbol.map_or(!f.not_fitted, |s| !absent.contains(&s))
 }
 /// An old or missing fill would plot a board without its pours.
-fn check_fills(b: &Board) -> Result<(), String> {
+pub fn check_fills(b: &Board) -> Result<(), String> {
     match b
         .zones
         .values()
@@ -640,6 +646,7 @@ mod tests {
             from: F_CU,
             to,
             locked: false,
+            finish: Default::default(),
         };
         b.vias.insert(ViaId(1), via(B_CU));
         b.vias.insert(ViaId(2), via(LayerId(1)));
@@ -908,7 +915,7 @@ mod tests {
     fn csv_groups_sorts_and_escapes() {
         let mut p = board();
         assert!(pick_place_csv(&p).ends_with(
-            "U2,,,10.000000,-5.000000,90,top\r\nU10,,,10.000000,-5.000000,45,bottom\r\n"
+            "U2,,,10.000000,-5.000000,90,top\r\nU10,,,10.000000,-5.000000,225,bottom\r\n"
         ));
         p.parts.insert(
             PartId(1),

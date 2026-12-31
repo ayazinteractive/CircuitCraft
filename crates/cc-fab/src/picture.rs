@@ -4,7 +4,7 @@ use crate::common::{HEIGHT, bounds, designators, outline, trace};
 use crate::layers::{body, color, corners, drawing, layer, on_board, white_holes};
 use crate::pdf::{CAP, P, Paint, Pdf, Rgb, Style, width};
 use crate::sheet::{DIM, INK, NOT_FITTED, View};
-use crate::{art, is_fitted, opens, schematic};
+use crate::{art, draw_text, is_fitted, opens, schematic};
 use cc_geom::place;
 use cc_model::*;
 
@@ -130,6 +130,14 @@ pub fn board_svg(
     for f in b.footprints.values() {
         all.extend(corners(body(f)).map(|q| on_board(f, q)));
     }
+    // Dimensions stand beside the board, mostly on a layer nobody asks for.
+    let dims: Vec<Drawing> = (b.dimensions.iter().flat_map(|d| &d.drawings))
+        .filter_map(|id| b.drawings.get(id).cloned())
+        .flat_map(draw_text)
+        .collect();
+    for d in &dims {
+        all.extend(trace(&d.kind).into_iter().flatten());
+    }
     let all = bounds(all.iter()).ok_or("the board is empty")?;
     let absent = not_fitted(p);
     // The side that is looked at comes last.
@@ -164,6 +172,9 @@ pub fn board_svg(
         }
         for d in &art.edges {
             drawing(pdf, v, d, INK, true);
+        }
+        for d in &dims {
+            drawing(pdf, v, d, DIM, false);
         }
         let outer = if back { B_CU } else { F_CU };
         for f in b.footprints.values().filter(|_| order.contains(&outer)) {

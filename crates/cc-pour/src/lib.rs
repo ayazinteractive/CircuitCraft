@@ -469,6 +469,7 @@ mod tests {
             from: F_CU,
             to: B_CU,
             locked: false,
+            finish: Default::default(),
         };
         p.board.as_mut().unwrap().vias.insert(ViaId(1), v);
         assert!(covered(&fill(&p, ZoneId(1), F_CU), 25.0, 10.0));
@@ -696,6 +697,7 @@ mod tests {
                 from: F_CU,
                 to: B_CU,
                 locked: false,
+                finish: Default::default(),
             },
         );
         p
@@ -720,6 +722,7 @@ mod tests {
             from: F_CU,
             to: B_CU,
             locked: false,
+            finish: Default::default(),
         }
     }
 

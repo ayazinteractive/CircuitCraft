@@ -732,6 +732,27 @@ fn apply(
     }
 }
 
+/// The areas with a larger clearance than the board that a track only runs through in part. KiCad judges the whole
+/// track there, we only the part inside, so its check can find more.
+pub fn judged_whole(p: &Project, base: &Limits) -> Vec<String> {
+    let tracks = || p.board.iter().flat_map(|b| b.tracks.values());
+    let partly = |ring: &[Pt]| {
+        let next = ring.iter().cycle().skip(1);
+        let sides: Vec<(Pt, Pt)> = ring.iter().copied().zip(next.copied()).collect();
+        tracks().any(|t| {
+            let path = flatten(&t.seg);
+            path.windows(2).any(|w| {
+                sides
+                    .iter()
+                    .any(|s| cc_geom::segments_touch(w[0], w[1], s.0, s.1))
+            })
+        })
+    };
+    let strict = |r: &Rule| r.limits.clearance > base.clearance;
+    let all = areas(p).into_iter().filter(|a| strict(a.0) && partly(a.2));
+    all.map(|a| a.1).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

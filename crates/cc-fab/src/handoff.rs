@@ -2,7 +2,7 @@
 use crate::common::{bounds, centre, outline};
 use crate::features::{Hole, holes, pad_net, sides};
 use crate::layers::TECHNICAL;
-use crate::{Art, art, bom, is_fitted, not_fitted};
+use crate::{Art, bom, is_fitted, not_fitted};
 use cc_geom::{cross, dist, in_ring, place};
 use cc_model::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -22,7 +22,7 @@ pub(crate) fn degrees(a: Angle) -> String {
     mm(Nm(a * 1000))
 }
 /// UTC as (year, month, day, hour, minute, second).
-pub(crate) fn now() -> [u64; 6] {
+pub fn now() -> [u64; 6] {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     date(since.map_or(0, |d| d.as_secs()))
 }
@@ -77,6 +77,28 @@ impl Names {
         }
         name
     }
+}
+impl Names {
+    /// The name of a layer, step or job: ODB++ allows no dot or sign at its ends.
+    pub fn entity(&mut self, wanted: &str, max: usize) -> String {
+        let short: String = wanted.trim().chars().take(max).collect();
+        let short = short.trim_matches(['.', '-', '+']);
+        // They are folders in ODB++.
+        let mark = if reserved(short) { "_" } else { "" };
+        self.add(&format!("{mark}{short}"), max, plain)
+    }
+}
+/// Windows keeps these names for devices, whatever the case and the extension.
+pub fn reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let low = stem.to_lowercase();
+    let port = |p: &str| {
+        let n = low.strip_prefix(p);
+        n.is_some_and(|n| {
+            n.chars().count() == 1 && n.contains(|c| "123456789\u{b9}\u{b2}\u{b3}".contains(c))
+        })
+    };
+    ["con", "prn", "aux", "nul"].contains(&low.as_str()) || port("com") || port("lpt")
 }
 pub(crate) fn plain(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-_.+".contains(c)
@@ -140,6 +162,18 @@ pub(crate) struct Job<'a> {
     pub nets: Vec<&'a str>,
     /// The board edge, then the cutouts.
     pub edge: Vec<Vec<Seg>>,
+    /// The layer of the V-score lines, if a panel has some.
+    pub score: Option<String>,
+}
+/// What a panel adds to the copies of the board: its rails and how it is cut.
+pub(crate) struct Frame<'a> {
+    /// Fiducials, text and holes of the rails; the edge is what is left after routing.
+    pub art: Art<'a>,
+    /// The edge of the panel, then what is routed away inside.
+    pub edge: Vec<Vec<Seg>>,
+    pub score: &'a [(Pt, Pt)],
+    /// Where the origin of each copy lies, and its angle.
+    pub copies: Vec<(Pt, Angle)>,
 }
 /// A mounting hole: nothing to buy, place or connect.
 pub fn bare(f: &Placed) -> bool {
@@ -157,7 +191,7 @@ fn levels(art: &Art, names: &mut Names) -> Vec<Level> {
             .unwrap_or(format!("Layer {}", id.0));
         Level {
             id: (kind != LayerKind::Dielectric).then_some(id),
-            name: names.add(&name, 40, plain),
+            name: names.entity(&name, 40),
             kind,
             side,
             thickness: l.map_or(Nm(0), |l| l.thickness),
@@ -215,8 +249,12 @@ fn levels(art: &Art, names: &mut Names) -> Vec<Level> {
     }
     out
 }
-pub(crate) fn job(p: &Project) -> Result<Job<'_>, String> {
-    let art = art(p)?;
+/// The board as `art` has it, with the layers that the frame needs as well.
+pub(crate) fn job_of<'a>(
+    p: &'a Project,
+    art: Art<'a>,
+    frame: Option<&Frame>,
+) -> Result<Job<'a>, String> {
     let b = art.b;
     let absent = not_fitted(p);
     let table = bom(p, &[])?;
@@ -287,13 +325,20 @@ pub(crate) fn job(p: &Project) -> Result<Job<'_>, String> {
         names.add(name, 40, plain);
     }
     let layers = levels(&art, &mut names);
+    let lines = frame.filter(|f| !f.score.is_empty());
+    let score = lines.map(|_| names.entity("V-score", 40));
     let drill = |(bare, a, b): (bool, usize, usize)| {
         let kind = if bare { "NPTH" } else { "PTH" };
         let name = format!("Drill_{kind}_{}-{}", a + 1, b + 1);
         (names.add(&name, 40, plain), !bare, a, b)
     };
     let holes = holes(b, &art.copper)?;
-    let drills: BTreeSet<_> = holes.iter().map(|h| (!h.plated, h.from, h.to)).collect();
+    let more = match frame {
+        Some(f) => crate::features::holes(f.art.b, &art.copper)?,
+        None => Vec::new(),
+    };
+    let drills = holes.iter().chain(&more);
+    let drills: BTreeSet<_> = drills.map(|h| (!h.plated, h.from, h.to)).collect();
     let on_pads = b
         .footprints
         .values()
@@ -317,6 +362,7 @@ pub(crate) fn job(p: &Project) -> Result<Job<'_>, String> {
         nets: nets.into_iter().collect(),
         absent,
         art,
+        score,
     })
 }
 /// Corners of the box around the pads and the drawings of a footprint, in its own coordinates.
@@ -453,6 +499,27 @@ mod tests {
         assert_eq!(add("gnd a"), "gnd__2");
         assert_eq!(add("gnd,a"), "gnd__3");
         assert_eq!((add(""), add("ü")), ("_2".into(), "_".into()));
+    }
+    #[test]
+    fn device_names_are_changed() {
+        for n in ["CON", "aux", "Nul.gbr", "com1", "LPT9.a.b", "prn .x"] {
+            assert!(reserved(n), "{n}");
+        }
+        for n in [
+            "",
+            "CONN",
+            "com",
+            "com0",
+            "com10",
+            "auxiliary",
+            "a.con",
+            "_CON",
+        ] {
+            assert!(!reserved(n), "{n}");
+        }
+        let mut n = Names::default();
+        assert_eq!(n.entity("Aux", 40), "_Aux");
+        assert_eq!(n.entity("con.1", 40), "_con.1");
     }
     #[test]
     fn the_edge_is_put_in_order() {

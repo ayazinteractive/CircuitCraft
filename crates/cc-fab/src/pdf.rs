@@ -1,6 +1,7 @@
 //! A small PDF writer: vector paths, clipping and searchable text. Positions are millimetres from the top left corner.
 use crate::font;
 use cc_geom::{Angle, Nm, Pt, Seg};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 pub type P = (f64, f64);
@@ -53,12 +54,19 @@ impl Style {
 struct Page {
     size: P,
     body: String,
+    title: String,
+    /// Corners of what can be clicked, and the target it leads to.
+    links: Vec<(P, P, String)>,
 }
 #[derive(Default)]
 pub struct Pdf {
     pages: Vec<Page>,
     /// Characters that WinAnsi lacks, with their weight; `glyph` draws them in Type 3 fonts of 255 glyphs.
     drawn: Vec<(char, bool)>,
+    /// Where links lead: the page and the place at the top left of the window.
+    targets: BTreeMap<String, (usize, P)>,
+    /// Layers of the document that can be hidden, and whether they are shown at first.
+    layers: Vec<(String, bool)>,
     /// Page bodies are SVG in millimetres instead of PDF operators.
     svg: bool,
 }
@@ -125,7 +133,7 @@ impl Pdf {
         Pdf {
             pages: vec![Page {
                 size,
-                body: String::new(),
+                ..Default::default()
             }],
             svg: true,
             ..Default::default()
@@ -146,11 +154,33 @@ impl Pdf {
     pub fn end_group(&mut self) {
         self.put("</g>");
     }
-    pub fn page(&mut self, size: P) {
+    /// A place that links lead to; the first of a name counts.
+    pub fn target(&mut self, name: String, at: P) {
+        let page = self.pages.len().saturating_sub(1);
+        self.targets.entry(name).or_insert((page, at));
+    }
+    /// A click between the two corners leads to the target, if there is one in the end.
+    pub fn link(&mut self, a: P, b: P, target: String) {
+        if let Some(p) = self.pages.last_mut() {
+            p.links.push((a, b, target));
+        }
+    }
+    /// What follows until `end_layer` can be hidden in a viewer.
+    pub fn begin_layer(&mut self, name: &str, shown: bool) {
+        self.put(&format!("/OC /L{} BDC", self.layers.len()));
+        self.layers.push((name.into(), shown));
+    }
+    pub fn end_layer(&mut self) {
+        self.put("EMC");
+    }
+    /// Starts a page; the title is its bookmark.
+    pub fn page(&mut self, size: P, title: &str) {
         self.pages.push(Page {
             size,
             // Round caps and joins, as a pen draws.
             body: "1 J 1 j\n".into(),
+            title: title.into(),
+            links: Vec::new(),
         });
     }
     fn put(&mut self, s: &str) {
@@ -344,8 +374,30 @@ impl Pdf {
             left += wide;
         }
     }
+    /// The links of a page whose target exists; `first` is the object of the first page.
+    fn annotations(&self, p: &Page, first: usize) -> String {
+        let up = |at: P, p: &Page| (at.0 * PT, (p.size.1 - at.1) * PT);
+        let one = |(a, b, name): &(P, P, String)| {
+            let (page, at) = self.targets.get(name)?;
+            let (x, y) = up((at.0.max(0.0), at.1.max(0.0)), self.pages.get(*page)?);
+            let ((ax, ay), (bx, by)) = (up(*a, p), up(*b, p));
+            Some(format!(
+                "<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect [{:.2} {:.2} {:.2} {:.2}] /Dest [{} 0 R /XYZ {x:.2} {y:.2} 0] >>",
+                ax.min(bx),
+                ay.min(by),
+                ax.max(bx),
+                ay.max(by),
+                first + 2 * page
+            ))
+        };
+        let all: Vec<String> = p.links.iter().filter_map(one).collect();
+        if all.is_empty() {
+            return String::new();
+        }
+        format!(" /Annots [{}]", all.join("\n"))
+    }
     /// The file: objects, cross-reference table and trailer.
-    pub fn finish(self, title: &str) -> Vec<u8> {
+    pub fn finish(&self, title: &str) -> Vec<u8> {
         let mut o: Vec<String> = Vec::new();
         let stream = |s: &str| format!("<< /Length {} >>\nstream\n{s}\nendstream", s.len());
         // 1 catalogue, 2 page tree, 3 information, 4 and 5 fonts, 6 resources; then the drawn fonts and the pages.
@@ -386,7 +438,28 @@ impl Pdf {
         let kids: Vec<String> = (0..self.pages.len())
             .map(|i| format!("{} 0 R", first + 2 * i))
             .collect();
-        o.push("<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /DisplayDocTitle true /PrintScaling /None >> >>".into());
+        // After the pages: the bookmarks and then the layers.
+        let marks = first + 2 * self.pages.len();
+        let layer = |i: usize| format!("{} 0 R", marks + 1 + self.pages.len() + i);
+        let mut groups = String::new();
+        if !self.layers.is_empty() {
+            let refs = |f: &dyn Fn(&(String, bool)) -> bool| {
+                let all = self.layers.iter().enumerate().filter(|l| f(l.1));
+                all.map(|l| layer(l.0)).collect::<Vec<_>>().join(" ")
+            };
+            // The list of a viewer begins at the top of the board.
+            let order = (0..self.layers.len()).rev().map(layer).collect::<Vec<_>>();
+            groups = format!(
+                " /OCProperties << /OCGs [{}] /D << /Name (Layers) /Order [{}] /ON [{}] /OFF [{}] >> >>",
+                refs(&|_| true),
+                order.join(" "),
+                refs(&|l| l.1),
+                refs(&|l| !l.1)
+            );
+        }
+        o.push(format!(
+            "<< /Type /Catalog /Pages 2 0 R /Outlines {marks} 0 R /PageMode /UseOutlines{groups} /ViewerPreferences << /DisplayDocTitle true /PrintScaling /None >> >>"
+        ));
         o.push(format!(
             "<< /Type /Pages /Count {} /Kids [{}] >>",
             kids.len(),
@@ -401,16 +474,45 @@ impl Pdf {
                 "<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>"
             ));
         }
-        o.push(format!("<< /Font << {fonts} >> >>"));
+        let mut own = String::new();
+        for i in 0..self.layers.len() {
+            let _ = write!(own, " /L{i} {}", layer(i));
+        }
+        o.push(format!("<< /Font << {fonts} >> /Properties <<{own} >> >>"));
         o.extend(extra);
         for (i, p) in self.pages.iter().enumerate() {
             o.push(format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.3} {:.3}] /Resources 6 0 R /Contents {} 0 R >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.3} {:.3}] /Resources 6 0 R /Contents {} 0 R{} >>",
                 p.size.0 * PT,
                 p.size.1 * PT,
-                first + 2 * i + 1
+                first + 2 * i + 1,
+                self.annotations(p, first)
             ));
             o.push(stream(p.body.trim_end()));
+        }
+        let n = self.pages.len();
+        o.push(format!(
+            "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {n} >>",
+            marks + 1,
+            marks + n
+        ));
+        for (i, p) in self.pages.iter().enumerate() {
+            let at = marks + 1 + i;
+            let mut near = String::new();
+            if i > 0 {
+                let _ = write!(near, " /Prev {} 0 R", at - 1);
+            }
+            if i + 1 < n {
+                let _ = write!(near, " /Next {} 0 R", at + 1);
+            }
+            o.push(format!(
+                "<< /Title <FEFF{}> /Parent {marks} 0 R{near} /Dest [{} 0 R /Fit] >>",
+                utf16(&p.title),
+                first + 2 * i
+            ));
+        }
+        for (name, _) in &self.layers {
+            o.push(format!("<< /Type /OCG /Name <FEFF{}> >>", utf16(name)));
         }
         let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
         let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", o.len() + 1);

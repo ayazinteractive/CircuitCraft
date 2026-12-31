@@ -51,9 +51,46 @@ pub(crate) fn tgz(files: &[(String, Vec<u8>)], seconds: u64) -> Result<Vec<u8>, 
     out.extend((tar.len() as u32).to_le_bytes());
     Ok(out)
 }
+/// The files in an archive that `tgz` has made; `None` for any other.
+pub fn untar(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut rest = bytes.get(10..bytes.len().checked_sub(8)?)?;
+    let mut tar = Vec::new();
+    while let [_, a, b, _, _, more @ ..] = rest {
+        let n = usize::from(u16::from_le_bytes([*a, *b]));
+        tar.extend(more.get(..n)?);
+        rest = more.get(n..)?;
+    }
+    let mut out = Vec::new();
+    let mut rest = &tar[..];
+    while rest.first().is_some_and(|b| *b != 0) {
+        let text = |a: usize, b: usize| {
+            let field = rest.get(a..b)?.split(|c| *c == 0).next()?;
+            std::str::from_utf8(field).ok()
+        };
+        let size = usize::from_str_radix(text(124, 136)?, 8).ok()?;
+        out.push((
+            text(0, 100)?.to_owned(),
+            rest.get(512..512 + size)?.to_vec(),
+        ));
+        rest = rest.get(512 + size.next_multiple_of(512)..)?;
+    }
+    Some(out)
+}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_archive_is_read_back() {
+        let long = vec![7u8; 200_000];
+        let files = [("a/b".to_owned(), b"x".to_vec()), ("c".to_owned(), long)];
+        assert_eq!(
+            super::untar(&super::tgz(&files, 5).unwrap()).unwrap(),
+            files
+        );
+        for n in [0, 9, 17, 40, 700] {
+            assert_ne!(super::untar(&vec![0x31; n]), Some(files.to_vec()));
+        }
+    }
     #[test]
     fn checksum() {
         assert_eq!(super::crc(b"123456789"), 0xcbf4_3926);

@@ -1,9 +1,12 @@
 //! IPC-2581 revision C: one XML file with the board, its stack, its parts and its nets.
 use crate::bom::html as escaped;
-use crate::features::{Feature, Owner, Primitive, Symbol, features, pad_net, segment, symbol};
-use crate::handoff::{Job, Level, bend, body, degrees, job, mm, now, up};
+use crate::fabrication::{fabrication, mask_color};
+use crate::features::{
+    Feature, Hole, Owner, Primitive, Symbol, features, pad_net, segment, symbol,
+};
+use crate::handoff::{Frame, Job, Level, Names, bend, body, degrees, job_of, mm, now, up};
 use crate::sheet::{info, title};
-use crate::{check_fills, opens, span};
+use crate::{Art, art, check_fills, opens, span};
 use cc_model::*;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -167,6 +170,12 @@ fn layers(o: &mut Out, j: &Job, copper: &[&str]) {
             copper[*a], copper[*b]
         ));
     }
+    // The published lists of layer functions that we could read have none for a V-score; the name says it.
+    if let Some(name) = &j.score {
+        o.line(format!(
+            "<Layer name=\"{name}\" layerFunction=\"DOCUMENT\" side=\"ALL\" polarity=\"POSITIVE\"/>"
+        ));
+    }
     let total = j.layers.iter().filter(in_stack);
     let total = mm(total.fold(Nm(0), |n, l| n + l.thickness));
     let zero = "tolPlus=\"0\" tolMinus=\"0\"";
@@ -182,7 +191,7 @@ fn layers(o: &mut Out, j: &Job, copper: &[&str]) {
     }
     o.line("</StackupGroup>\n</Stackup>");
 }
-fn specs(o: &mut Out, j: &Job) {
+fn specs(o: &mut Out, p: &Project, j: &Job) {
     for l in j.layers.iter().filter(in_stack) {
         let material = match l.kind {
             LayerKind::Copper => "COPPER",
@@ -190,15 +199,28 @@ fn specs(o: &mut Out, j: &Job) {
             _ => &l.name,
         };
         o.line(format!(
-            "<Spec name=\"Spec_{}\">\n<General type=\"MATERIAL\">\n<Property text=\"{material}\"/>\n</General>",
+            "<Spec name=\"Spec_{}\">\n<General type=\"MATERIAL\">\n<Property text=\"{material}\"/>",
             l.name
         ));
+        if l.kind == LayerKind::Mask {
+            let c = mask_color(j.art.b);
+            o.line(format!("<Property text=\"Color : {c}\"/>"));
+        }
+        o.line("</General>");
         if let Some(e) = l.epsilon.filter(|e| e.is_finite()) {
             o.line(format!(
                 "<Dielectric type=\"DIELECTRIC_CONSTANT\">\n<Property value=\"{e}\"/>\n</Dielectric>"
             ));
         }
         o.line("</Spec>");
+    }
+    let words = fabrication(p);
+    if !words.is_empty() {
+        o.line("<Spec name=\"Fabrication\">\n<General type=\"MATERIAL\">");
+        for (key, text) in words {
+            o.line(format!("<Property text=\"{key} : {}\"/>", x(&text)));
+        }
+        o.line("</General>\n</Spec>");
     }
 }
 /// Name of the stack for a pad or via, which is defined on first use.
@@ -248,7 +270,13 @@ fn stacks(o: &mut Out, j: &Job) -> Result<BTreeMap<Owner, String>, String> {
     for (id, v) in &j.art.b.vias {
         let (a, b) = span(v, &j.art.copper)?;
         let here = copper[a..=b].iter();
-        let here = here.map(|n| (n.to_string(), Symbol::Round(v.size), "REGULAR"));
+        let mask = j
+            .layers
+            .iter()
+            .filter(|l| l.id.is_some_and(|l| crate::features::opened(j.art.b, v, l)));
+        let here = here.map(|n| n.to_string());
+        let here = here.chain(mask.map(|l| l.name.clone()));
+        let here = here.map(|n| (n, Symbol::Round(v.size), "REGULAR"));
         out.insert(Owner::Via(*id), stack(o, Some((v.drill, "VIA")), here));
     }
     Ok(out)
@@ -339,11 +367,9 @@ fn components(o: &mut Out, j: &Job, copper: &[&str]) {
 }
 /// The parts on each net, and where the net can be touched.
 fn nets(o: &mut Out, j: &Job, copper: &[&str]) -> Result<(), String> {
+    // The schema wants at least one pin in each of these; a net of vias and copper alone is only a physical one.
     let mut logical: BTreeMap<&str, String> = BTreeMap::new();
     let mut physical = logical.clone();
-    for n in &j.nets {
-        logical.insert(n, String::new());
-    }
     for c in &j.components {
         let k = &j.packages[c.package];
         for (pad, pin) in c.placed.footprint.pads.iter().zip(&k.pins) {
@@ -389,8 +415,9 @@ fn nets(o: &mut Out, j: &Job, copper: &[&str]) -> Result<(), String> {
             .map(|n| n.0.as_str())
             .filter(|n| !n.is_empty())
         {
-            for i in [a, b] {
-                point(o, net, v.at, copper[i], true, false, Symbol::Round(v.size));
+            let open = j.art.b.via(v).open;
+            for (i, open) in [(a, open[0]), (b, open[1])] {
+                point(o, net, v.at, copper[i], true, open, Symbol::Round(v.size));
             }
         }
     }
@@ -420,6 +447,8 @@ fn layer_feature(
     name: &str,
     mut all: Vec<Feature>,
     stacks: &BTreeMap<Owner, String>,
+    // The pads of a panel's own copper are its fiducials.
+    fiducials: bool,
 ) {
     let refs: BTreeMap<FootprintId, _> = j.components.iter().map(|c| (c.id, c)).collect();
     // A set holds one net and one kind of thing; what clears comes last.
@@ -474,6 +503,7 @@ fn layer_feature(
                         "<Pad padstackDefRef=\"{s}\">\n{place}{}\n</Pad>",
                         pin.unwrap_or_default()
                     ),
+                    None if fiducials => format!("<GlobalFiducial>\n{place}\n</GlobalFiducial>"),
                     None => format!("<Features>\n{place}\n</Features>"),
                 });
             }
@@ -485,12 +515,71 @@ fn layer_feature(
     }
     o.line("</LayerFeature>");
 }
-fn drill_features(o: &mut Out, j: &Job, stacks: &BTreeMap<Owner, String>) {
+/// The edge of the board or panel on its layer.
+fn edge_feature(o: &mut Out, name: &str, edge: &[Vec<Seg>]) {
+    let all: Vec<Primitive> = edge.iter().flatten().map(|s| segment(s, Nm(0))).collect();
+    lines_feature(o, name, &all);
+}
+fn lines_feature(o: &mut Out, name: &str, all: &[Primitive]) {
+    o.line(format!(
+        "<LayerFeature layerRef=\"{name}\">\n<Set>\n<Features>\n<Location x=\"0\" y=\"0\"/>\n<UserSpecial>"
+    ));
+    all.iter().for_each(|q| o.drawn(q));
+    o.line("</UserSpecial>\n</Features>\n</Set>\n</LayerFeature>");
+}
+fn profile(o: &mut Out, edge: &[Vec<Seg>]) {
+    o.line("<Datum x=\"0\" y=\"0\"/>\n<Profile>");
+    for (i, ring) in edge.iter().enumerate() {
+        let tag = if i == 0 { "Polygon" } else { "Cutout" };
+        o.line(format!("<{tag}>"));
+        curves(&mut o.text, ring);
+        o.line(format!("</{tag}>"));
+    }
+    o.line("</Profile>");
+}
+/// The step that repeats the board and has the rails.
+fn panel(o: &mut Out, j: &Job, f: &Frame, step: &str, name: &str) -> Result<(), String> {
+    // shortcut: PALLET is not confirmed by a schema we could read, check when a CAM program refuses the file
+    o.line(format!("<Step name=\"{name}\" type=\"PALLET\">"));
+    profile(o, &f.edge);
+    for (by, angle) in &f.copies {
+        // One entry for each copy: programs do not agree whether nx counts the first one, and with dx = 0 it does
+        // not matter.
+        let (x, y) = up(*by);
+        o.line(format!(
+            "<StepRepeat stepRef=\"{step}\" x=\"{x}\" y=\"{y}\" nx=\"1\" ny=\"1\" dx=\"0\" dy=\"0\" angle=\"{}\" mirror=\"false\"/>",
+            degrees(*angle)
+        ));
+    }
+    let none = BTreeMap::new();
+    for l in &j.layers {
+        let Some(id) = l.id else { continue };
+        let all = features(&f.art, &j.absent, id)?;
+        if id == EDGE {
+            edge_feature(o, &l.name, &f.edge);
+        } else if !all.is_empty() {
+            layer_feature(o, j, &l.name, all, &none, l.kind == LayerKind::Copper);
+        }
+    }
+    let holes = crate::features::holes(f.art.b, &j.art.copper)?;
+    drill_features(o, j, &holes, &none);
+    if let Some(name) = &j.score {
+        let line = |(a, b): &(Pt, Pt)| Primitive::Line(*a, *b, crate::HAIRLINE);
+        let all: Vec<Primitive> = f.score.iter().map(line).collect();
+        lines_feature(o, name, &all);
+    }
+    o.line("</Step>");
+    Ok(())
+}
+fn drill_features(o: &mut Out, j: &Job, holes: &[Hole], stacks: &BTreeMap<Owner, String>) {
     let mut n = 0;
     for (name, plated, a, b) in &j.drills {
+        let here = |h: &&Hole| (h.plated, h.from, h.to) == (*plated, *a, *b);
+        if !holes.iter().any(|h| here(&h)) {
+            continue;
+        }
         o.line(format!("<LayerFeature layerRef=\"{name}\">"));
-        let here = |h: &&crate::features::Hole| (h.plated, h.from, h.to) == (*plated, *a, *b);
-        for h in j.holes.iter().filter(here) {
+        for h in holes.iter().filter(here) {
             n += 1;
             let plating = match h.owner {
                 Owner::Via(_) => "VIA",
@@ -526,6 +615,9 @@ fn drill_features(o: &mut Out, j: &Job, stacks: &BTreeMap<Owner, String>) {
     }
 }
 fn parts_list(o: &mut Out, j: &Job, step: &str, revision: &str, copper: &[&str]) {
+    if j.items.is_empty() {
+        return;
+    }
     o.line(format!(
         "<Bom name=\"BOM\">\n<BomHeader assembly=\"{step}\" revision=\"{revision}\">\n<StepRef name=\"{step}\"/>\n</BomHeader>"
     ));
@@ -567,10 +659,16 @@ fn parts_list(o: &mut Out, j: &Job, step: &str, revision: &str, copper: &[&str])
 
 /// The board in one file for fabrication, assembly and test.
 pub fn ipc2581(p: &Project) -> Result<String, String> {
-    let j = job(p)?;
+    write(p, art(p)?, None)
+}
+/// The same with a second step that repeats the board on a panel.
+pub(crate) fn write(p: &Project, art: Art, frame: Option<&Frame>) -> Result<String, String> {
+    let j = job_of(p, art, frame)?;
     check_fills(j.art.b)?;
     let copper = copper_names(&j);
-    let step = crate::handoff::Names::default().add(title(p), 64, crate::handoff::plain);
+    let mut taken = Names::default();
+    let step = taken.entity(title(p), 64);
+    let whole = frame.map(|_| taken.entity("Panel", 64));
     let revision = match info(p, "revision") {
         "" => "1".into(),
         r => x(r),
@@ -580,7 +678,7 @@ pub fn ipc2581(p: &Project) -> Result<String, String> {
     o.line(format!(
         "<Ecad name=\"{step}\">\n<CadHeader units=\"MILLIMETER\">"
     ));
-    specs(&mut o, &j);
+    specs(&mut o, p, &j);
     o.line("</CadHeader>\n<CadData>");
     layers(&mut o, &j, &copper);
     o.line(format!("<Step name=\"{step}\" type=\"BOARD\">"));
@@ -593,14 +691,7 @@ pub fn ipc2581(p: &Project) -> Result<String, String> {
         .map(|(t, n)| format!("<PadStackDef name=\"PADSTACK_{n}\">\n{t}</PadStackDef>\n"))
         .collect();
     o.text = before + &defined;
-    o.line("<Datum x=\"0\" y=\"0\"/>\n<Profile>");
-    for (i, ring) in j.edge.iter().enumerate() {
-        let tag = if i == 0 { "Polygon" } else { "Cutout" };
-        o.line(format!("<{tag}>"));
-        curves(&mut o.text, ring);
-        o.line(format!("</{tag}>"));
-    }
-    o.line("</Profile>");
+    profile(&mut o, &j.edge);
     packages(&mut o, &j);
     components(&mut o, &j, &copper);
     nets(&mut o, &j, &copper)?;
@@ -608,21 +699,20 @@ pub fn ipc2581(p: &Project) -> Result<String, String> {
         let Some(id) = l.id else { continue };
         let all = features(&j.art, &j.absent, id)?;
         if id == EDGE {
-            o.line(
-                "<LayerFeature layerRef=\"".to_owned()
-                    + &l.name
-                    + "\">\n<Set>\n<Features>\n<Location x=\"0\" y=\"0\"/>\n<UserSpecial>",
-            );
-            for s in j.edge.iter().flatten() {
-                o.drawn(&segment(s, Nm(0)));
+            // On a panel the tabs cross the edge of the board; only the panel says what is cut.
+            if frame.is_none() {
+                edge_feature(&mut o, &l.name, &j.edge);
             }
-            o.line("</UserSpecial>\n</Features>\n</Set>\n</LayerFeature>");
         } else if !all.is_empty() {
-            layer_feature(&mut o, &j, &l.name, all, &refs);
+            layer_feature(&mut o, &j, &l.name, all, &refs, false);
         }
     }
-    drill_features(&mut o, &j, &refs);
-    o.line("</Step>\n</CadData>\n</Ecad>");
+    drill_features(&mut o, &j, &j.holes, &refs);
+    o.line("</Step>");
+    if let (Some(f), Some(name)) = (frame, &whole) {
+        panel(&mut o, &j, f, &step, name)?;
+    }
+    o.line("</CadData>\n</Ecad>");
 
     let [year, month, day, h, m, s] = now();
     let date = format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z");
@@ -633,34 +723,50 @@ pub fn ipc2581(p: &Project) -> Result<String, String> {
         makers.entry(i.cell("Manufacturer")).or_insert(next);
     }
     makers.remove("");
-    o.line(format!(
-        "<Avl name=\"AVL\">\n<AvlHeader title=\"BOM\" source=\"CircuitCraft\" author=\"Owner\" datetime=\"{date}\" version=\"1\"/>"
-    ));
-    for i in &j.items {
-        let (number, maker) = (i.cell("Part number"), i.cell("Manufacturer"));
-        o.line(format!("<AvlItem OEMDesignNumber=\"{}\">", i.name));
-        if let (false, Some(n)) = (number.is_empty(), makers.get(maker)) {
+    // Only what has a maker and a part number: the schema has no entry without one.
+    let known: Vec<_> = j
+        .items
+        .iter()
+        .filter_map(|i| {
+            let (number, maker) = (i.cell("Part number"), i.cell("Manufacturer"));
+            let n = makers.get(maker).filter(|_| !number.is_empty())?;
+            Some((&i.name, x(number), n))
+        })
+        .collect();
+    if !known.is_empty() {
+        o.line(format!(
+            "<Avl name=\"AVL\">\n<AvlHeader title=\"BOM\" source=\"CircuitCraft\" author=\"Owner\" datetime=\"{date}\" version=\"1\"/>"
+        ));
+        for (name, number, n) in &known {
             o.line(format!(
-                "<AvlVmpn qualified=\"false\" chosen=\"true\">\n<AvlMpn name=\"{}\"/>\n<AvlVendor enterpriseRef=\"MAKER_{n}\"/>\n</AvlVmpn>",
-                x(number)
+                "<AvlItem OEMDesignNumber=\"{name}\">\n<AvlVmpn qualified=\"false\" chosen=\"true\">\n<AvlMpn name=\"{number}\"/>\n<AvlVendor enterpriseRef=\"MAKER_{n}\"/>\n</AvlVmpn>\n</AvlItem>"
             ));
         }
-        o.line("</AvlItem>");
+        o.line("</Avl>");
     }
-    o.line("</Avl>\n</IPC-2581>");
+    o.line("</IPC-2581>");
 
     let mut head = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<IPC-2581 revision=\"C\" xmlns=\"http://webstds.ipc.org/2581\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://webstds.ipc.org/2581 http://webstds.ipc.org/2581/IPC-2581C.xsd\">\n",
     );
     let _ = writeln!(
         head,
-        "<Content roleRef=\"Owner\">\n<FunctionMode mode=\"USERDEF\"/>\n<StepRef name=\"{step}\"/>"
+        "<Content roleRef=\"Owner\">\n<FunctionMode mode=\"USERDEF\"/>"
     );
+    for name in whole.iter().chain([&step]) {
+        let _ = writeln!(head, "<StepRef name=\"{name}\"/>");
+    }
     let names = j.layers.iter().map(|l| &l.name);
-    for name in names.chain(j.drills.iter().map(|d| &d.0)) {
+    for name in names.chain(j.drills.iter().map(|d| &d.0)).chain(&j.score) {
         let _ = writeln!(head, "<LayerRef name=\"{name}\"/>");
     }
-    head.push_str("<BomRef name=\"BOM\"/>\n<AvlRef name=\"AVL\"/>\n<DictionaryLineDesc units=\"MILLIMETER\">\n");
+    if !j.items.is_empty() {
+        head.push_str("<BomRef name=\"BOM\"/>\n");
+    }
+    if !known.is_empty() {
+        head.push_str("<AvlRef name=\"AVL\"/>\n");
+    }
+    head.push_str("<DictionaryLineDesc units=\"MILLIMETER\">\n");
     for (w, n) in &o.pens {
         let _ = writeln!(
             head,

@@ -381,10 +381,25 @@ fn beside(path: &[Pt]) -> Vec<Spot> {
     }
     out
 }
-/// The channels of one box are at one place, so only the first is drawn.
-fn boxes(sheet: &Sheet) -> impl Iterator<Item = &SheetRef> {
-    let first = |c: &&SheetRef| c.channel.is_none_or(|x| x.0 == 1);
-    sheet.children.iter().filter(first)
+/// The boxes as they are drawn: the channels of a repeated one follow each other at the same place.
+fn boxes(sheet: &Sheet) -> impl Iterator<Item = &[SheetRef]> {
+    let one = |a: &SheetRef, b: &SheetRef| {
+        let next = a.channel.zip(b.channel).is_some_and(|(a, b)| a.0 < b.0);
+        next && (a.at, a.size, &a.ports) == (b.at, b.size, &b.ports)
+    };
+    sheet.children.chunk_by(one)
+}
+/// "CH1, CH3 to 4": a channel with a sheet of its own is not in the box any more.
+fn channel_names(p: &Project, group: &[SheetRef]) -> String {
+    let number = |c: &SheetRef| c.channel.map_or(0, |x| x.0);
+    let runs = group.chunk_by(|a, b| number(a) + 1 == number(b));
+    let name = |c: &SheetRef| p.sheets.get(&c.sheet).map_or("?", |s| s.name.as_str());
+    let run = |r: &[SheetRef]| match r {
+        [a, .., z] => format!("{} to {}", name(a), number(z)),
+        [a] => name(a).to_owned(),
+        [] => String::new(),
+    };
+    runs.map(run).collect::<Vec<_>>().join(", ")
 }
 fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
     let mut l = Labeler::default();
@@ -411,7 +426,7 @@ fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
             part.pins.iter().for_each(|n| l.pin(&part, y, n));
         }
     }
-    for c in boxes(sheet) {
+    for c in boxes(sheet).filter_map(<[_]>::first) {
         for (name, at) in &c.ports {
             let (a, b) = (*at - c.at, c.at + c.size - *at);
             let (dx, dy) = (Pt::new(GAP * 2, 0), Pt::new(0, GAP * 2));
@@ -433,9 +448,9 @@ fn labels(p: &Project, sheet: &Sheet) -> Vec<Text> {
     // Only now: the box of a part with several units also holds the wires between them.
     l.taken
         .extend(sheet.symbols.values().map(|y| symbol_box(p, y)));
-    for c in boxes(sheet) {
+    for (group, c) in boxes(sheet).filter_map(|g| Some((g, g.first()?))) {
         let name = p.sheets.get(&c.sheet).map(|s| match c.channel {
-            Some((_, of)) => format!("{} to {of}", s.name),
+            Some(_) => channel_names(p, group),
             None if c.repeat > 0 => format!("{} ({} channels)", s.name, c.repeat),
             None => s.name.clone(),
         });
@@ -505,7 +520,7 @@ fn draw(pdf: &mut Pdf, p: &Project, sheet: &Sheet, labels: &[Text], v: View) {
     for d in sheet.shapes.values() {
         drawing(pdf, v, d, DIM, |q| q);
     }
-    for c in boxes(sheet) {
+    for c in boxes(sheet).filter_map(<[_]>::first) {
         let paint = Paint {
             line: Some((wire, INK)),
             fill: Some(FILL),
@@ -544,6 +559,10 @@ fn draw(pdf: &mut Pdf, p: &Project, sheet: &Sheet, labels: &[Text], v: View) {
         let Some(part) = p.shown_part(y) else {
             continue;
         };
+        let (a, b) = symbol_box(p, y);
+        let (a, b) = (v.at(a), v.at(b));
+        pdf.target(crate::list::on_sheet(&y.designator), (a.0, a.1 - 30.0));
+        pdf.link(a, b, crate::list::in_list(&y.designator));
         let to = |q: Pt| place(q, y.at, y.rot, y.mirror);
         for d in &part.drawings {
             drawing(pdf, v, d, INK, to);
@@ -644,6 +663,46 @@ mod tests {
         let mark = Pt::mm(250.0, 190.0);
         p.sheets.get_mut(&p.root).unwrap().no_connects.push(mark);
         assert_eq!(scale(&p), "1:2");
+    }
+    #[test]
+    fn a_repeated_box_names_the_channels_it_has() {
+        let mut p = samples::divider();
+        let ids = [SheetId(7), SheetId(8)];
+        for (id, name) in ids.into_iter().zip(["CH", "AMP2"]) {
+            let new = Sheet {
+                name: name.into(),
+                ..Default::default()
+            };
+            p.sheets.insert(id, new);
+            let at = Pt::mm(300.0, 50.0 * id.0 as f64);
+            let new = SheetRef {
+                sheet: id,
+                at,
+                size: Pt::mm(20.0, 20.0),
+                ports: vec![],
+                repeat: 4,
+                channel: None,
+            };
+            p.sheets.get_mut(&p.root).unwrap().children.push(new);
+        }
+        for (apart, want) in [
+            (vec![], "CH1 to 4"),
+            (vec![2], "CH1, CH3 to 4"),
+            // Without its first channel the box is still drawn.
+            (vec![1], "CH2 to 4"),
+            (vec![1, 3], "CH2, CH4"),
+            (vec![1, 2, 4], "CH3"),
+        ] {
+            p.sheets.get_mut(&ids[0]).unwrap().apart = apart;
+            let q = p.resolved();
+            let sheet = &q.sheets[&q.root];
+            assert_eq!(boxes(sheet).count(), 2, "{want}");
+            let all = labels(&q, sheet);
+            for text in [want, "AMP2_1 to 4"] {
+                let n = all.iter().filter(|l| l.text == text).count();
+                assert_eq!(n, 1, "{text}");
+            }
+        }
     }
     #[test]
     fn sheets_come_after_their_parent_and_only_once() {

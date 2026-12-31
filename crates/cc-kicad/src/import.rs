@@ -219,7 +219,7 @@ pub fn import(path: &Path, host: &Host) -> Result<Import, String> {
         }
         let read = sch::read(&files, host, &vars, &known, &mut log)?;
         (project, symbols, flags) = (read.project, read.symbols, read.flags);
-        log.note("in the schematic, colours, line styles, fonts and the places of field texts are not kept", "");
+        log.note("in the schematic, colors, line styles, fonts and the places of field texts are not kept", "");
     }
     let stem = path
         .file_stem()
@@ -613,6 +613,7 @@ fn rules(
             soft_via: c["via_diameter"].is_number(),
             nets: nets.into_iter().map(NetName).collect(),
             name,
+            vias: Default::default(),
         });
     }
     members.remove("Default");

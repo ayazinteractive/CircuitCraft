@@ -10,10 +10,17 @@ pub const SILK_PEN: Nm = Nm(80_000);
 
 struct Opening {
     shape: Shape,
-    /// The part and the pad number; none for a drawing on the mask layer.
-    pad: Option<(FootprintId, String)>,
+    /// None for a drawing on the mask layer.
+    of: Option<Of>,
     /// A hole without copper: nothing there can be joined by solder.
     bare: bool,
+}
+/// The pad or via that is open.
+struct Of {
+    item: Item,
+    /// Findings are gathered by part, and by via.
+    group: Item,
+    title: String,
 }
 /// Front and back.
 const SIDES: [(LayerId, LayerId, LayerId); 2] = [(F_MASK, F_SILK, F_CU), (B_MASK, B_SILK, B_CU)];
@@ -27,7 +34,13 @@ fn near<'a>(tree: &'a RTree<Node>, s: &Shape, k: f64) -> impl Iterator<Item = us
     tree.locate_in_envelope_intersecting(&window)
         .map(|n| n.data)
 }
-fn openings(b: &Board, layer: LayerId, copper: LayerId, drawn: &[Art]) -> Vec<Opening> {
+fn openings(
+    b: &Board,
+    rules: &ViaRules,
+    layer: LayerId,
+    copper: LayerId,
+    drawn: &[Art],
+) -> Vec<Opening> {
     let mut out = Vec::new();
     for (id, f) in &b.footprints {
         let on = |l: &LayerId| art::other_side(*l, f.back) == layer;
@@ -37,15 +50,33 @@ fn openings(b: &Board, layer: LayerId, copper: LayerId, drawn: &[Art]) -> Vec<Op
                 shape.mask = bit(copper);
                 out.push(Opening {
                     shape,
-                    pad: Some((*id, p.number.clone())),
+                    of: Some(Of {
+                        item: Item::Pad(*id, p.number.clone()),
+                        group: Item::Footprint(*id),
+                        title: format!("{}.{}", f.designator, p.number),
+                    }),
                     bare: bare_hole(p),
                 });
             }
         }
     }
+    let side = usize::from(layer == B_MASK);
+    let open = b.vias.iter().filter(|(_, v)| rules.of(v).open[side]);
+    out.extend(open.map(|(id, v)| Opening {
+        shape: Shape {
+            mask: bit(copper),
+            ..via_shape(v)
+        },
+        of: Some(Of {
+            item: Item::Via(*id),
+            group: Item::Via(*id),
+            title: "a via".into(),
+        }),
+        bare: false,
+    }));
     out.extend(drawn.iter().filter(|a| a.layer == layer).map(|a| Opening {
         shape: Shape::new(a.pts.clone(), a.closed, a.r, bit(copper), None),
-        pad: None,
+        of: None,
         bare: false,
     }));
     out
@@ -70,11 +101,12 @@ impl Drc {
     pub(crate) fn check_print(&self, b: &Board, cancel: &Cancel, out: &mut Vec<Finding>) {
         let drawn = art::art_on(b, |l| [F_MASK, B_MASK, F_SILK, B_SILK].contains(&l));
         let labels = designators(b);
+        let rules = self.project.via_rules();
         for (mask, silk, copper) in SIDES {
-            let open = openings(b, mask, copper, &drawn);
+            let open = openings(b, &rules, mask, copper, &drawn);
             let tree = tree(open.iter().map(|o| &o.shape));
             let mut found = Found::new();
-            self.mask(b, &open, &tree, cancel, &mut found);
+            self.mask(&open, &tree, cancel, &mut found);
             self.silk(b, silk, &open, &tree, (&drawn, &labels), cancel, &mut found);
             if cancel.is_cancelled() {
                 return;
@@ -91,40 +123,33 @@ impl Drc {
         }
         self.small_text(b, out);
     }
-    fn mask(
-        &self,
-        b: &Board,
-        open: &[Opening],
-        tree: &RTree<Node>,
-        cancel: &Cancel,
-        found: &mut Found,
-    ) {
+    fn mask(&self, open: &[Opening], tree: &RTree<Node>, cancel: &Cancel, found: &mut Found) {
         let least = self.base.mask.unwrap_or_default().0 as f64;
         let name = |n: &Option<NetName>| n.as_ref().map_or("no net".into(), |n| n.0.clone());
-        let title = |(id, pad): &(FootprintId, String)| {
-            let part = b.footprints.get(id).map_or("", |f| &f.designator);
-            format!("{part}.{pad}")
-        };
+        let compared: std::collections::BTreeSet<&Item> = open
+            .iter()
+            .filter_map(|o| Some(&o.of.as_ref()?.item))
+            .collect();
         for (i, o) in open.iter().enumerate() {
             if cancel.is_cancelled() {
                 return;
             }
-            let Some(own) = &o.pad else {
+            let Some(own) = &o.of else {
                 self.window(o, open, tree, found);
                 continue;
             };
             for k in near(tree, &o.shape, least).filter(|k| *k > i) {
                 let x = &open[k];
-                let Some(other) = &x.pad else { continue };
+                let Some(other) = &x.of else { continue };
                 // Pieces of one pad, and pads that are one connection.
-                if own == other || (o.shape.net.is_some() && o.shape.net == x.shape.net) {
+                if own.item == other.item || (o.shape.net.is_some() && o.shape.net == x.shape.net) {
                     continue;
                 }
                 let gap = o.shape.gap(&x.shape);
                 let at = o.shape.meet(x.shape.lo, x.shape.hi);
-                let subjects = [own, other].map(|p| Item::Pad(p.0, p.1.clone())).to_vec();
-                let whom = vec![Item::Footprint(own.0), Item::Footprint(other.0)];
-                let (p, q) = (title(own), title(other));
+                let subjects = vec![own.item.clone(), other.item.clone()];
+                let whom = vec![own.group.clone(), other.group.clone()];
+                let (p, q) = (&own.title, &other.title);
                 if gap <= EPS {
                     if !o.bare && !x.bare {
                         let m = format!(
@@ -148,21 +173,23 @@ impl Drc {
             if o.bare {
                 continue;
             }
-            // Copper of another net that lies open beside the pad. Other pads have been compared above.
+            // Copper of another net that lies open beside it. Other pads and open vias have been compared above.
             for (item, s, gap) in self.under(&o.shape) {
-                if s.net == o.shape.net || matches!(item, Item::Pad(..) | Item::Footprint(_)) {
+                if s.net == o.shape.net
+                    || matches!(item, Item::Pad(..) | Item::Footprint(_))
+                    || compared.contains(item)
+                {
                     continue;
                 }
                 let m = format!(
                     "The solder mask opening of {} ({}) also bares copper of {}",
-                    title(own),
+                    own.title,
                     name(&o.shape.net),
                     name(&s.net)
                 );
                 let at = o.shape.meet(s.lo, s.hi);
-                let pad = Item::Pad(own.0, own.1.clone());
-                let whom = vec![Item::Footprint(own.0), item.clone()];
-                let f = warn("mask-bridge", m, at, vec![pad, item.clone()]);
+                let whom = vec![own.group.clone(), item.clone()];
+                let f = warn("mask-bridge", m, at, vec![own.item.clone(), item.clone()]);
                 add(found, "mask-bridge", whom, gap, f);
             }
         }
@@ -178,9 +205,9 @@ impl Drc {
     /// A drawing on the mask layer is there to bare copper, but not of two nets.
     fn window(&self, o: &Opening, open: &[Opening], tree: &RTree<Node>, found: &mut Found) {
         let pads = near(tree, &o.shape, 0.0).filter_map(|k| {
-            let (id, n) = open[k].pad.as_ref()?;
+            let of = open[k].of.as_ref()?;
             let hit = !open[k].bare && open[k].shape.gap(&o.shape) < -EPS;
-            hit.then(|| (Item::Pad(*id, n.clone()), &open[k].shape.net))
+            hit.then(|| (of.item.clone(), &open[k].shape.net))
         });
         let copper = self.under(&o.shape).map(|(i, s, _)| (i.clone(), &s.net));
         let mut nets: BTreeMap<&NetName, Item> = BTreeMap::new();
@@ -226,16 +253,18 @@ impl Drc {
                 _ => None,
             };
             for k in near(tree, s, 0.0) {
-                let Some((id, pad)) = &open[k].pad else {
+                let Some(of) = &open[k].of else {
                     continue;
                 };
                 let gap = s.gap(&open[k].shape);
                 if gap < -EPS {
-                    let of = b.footprints.get(id).map_or("", |f| &f.designator);
-                    let m = format!("{what} is cut off by the solder mask opening of {of}.{pad}");
+                    let m = format!(
+                        "{what} is cut off by the solder mask opening of {}",
+                        of.title
+                    );
                     let at = s.meet(open[k].shape.lo, open[k].shape.hi);
-                    let subjects = vec![item.clone(), Item::Pad(*id, pad.clone())];
-                    let whom = vec![item.clone(), Item::Footprint(*id)];
+                    let subjects = vec![item.clone(), of.item.clone()];
+                    let whom = vec![item.clone(), of.group.clone()];
                     let f = warn("silk-over-mask", m, at, subjects);
                     add(found, "silk-over-mask", whom, gap, f);
                 }
@@ -480,6 +509,43 @@ mod tests {
             let p = project(vec![part(at, pads, vec![])], vec![window]);
             assert_eq!(codes(&p), want);
         }
+    }
+    #[test]
+    fn open_vias_leave_enough_mask_and_no_print() {
+        let at = Pt::mm(10.0, 10.0);
+        let mut p = project(vec![part(at, vec![pad("1", 0.0, 0.0)], vec![])], vec![]);
+        let via = |x: f64, net: &str| Via {
+            net: Some(NetName(net.into())),
+            at: Pt::mm(x, 10.0),
+            size: Nm::mm(0.6),
+            drill: Nm::mm(0.3),
+            from: F_CU,
+            to: B_CU,
+            locked: false,
+            finish: ViaFinish::default(),
+        };
+        // 0.05 mm beside the pad, and one far away under a line of the silkscreen.
+        let b = p.board.as_mut().unwrap();
+        b.vias.insert(ViaId(1), via(10.5, "X"));
+        b.vias.insert(ViaId(2), via(20.0, "X"));
+        let line = draw(F_SILK, Pt::mm(18.0, 10.0), Pt::mm(22.0, 10.0));
+        b.drawings.insert(ShapeId(1), line);
+        assert!(codes(&p).is_empty());
+        p.board.as_mut().unwrap().finish.vias.back = Some(Cover::Open);
+        assert!(codes(&p).is_empty());
+        p.board.as_mut().unwrap().finish.vias.front = Some(Cover::Open);
+        assert_eq!(codes(&p), ["mask-sliver", "silk-over-mask"]);
+        // Closer, the two openings are one; it is said once.
+        let vias = |p: &mut Project, v| p.board.as_mut().unwrap().vias.insert(ViaId(1), v);
+        vias(&mut p, via(10.4, "X"));
+        assert_eq!(codes(&p), ["mask-bridge", "silk-over-mask"]);
+        let mut shut = via(10.4, "X");
+        shut.finish.front = Some(Cover::Covered);
+        vias(&mut p, shut);
+        assert_eq!(codes(&p), ["mask-bridge", "silk-over-mask"]);
+        // On the net of the pad there is nothing to join.
+        vias(&mut p, via(10.4, "1"));
+        assert_eq!(codes(&p), ["silk-over-mask"]);
     }
     #[test]
     fn silkscreen_that_is_cut_off_or_too_small() {

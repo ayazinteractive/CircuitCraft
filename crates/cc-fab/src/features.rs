@@ -39,6 +39,11 @@ pub(crate) fn pad_net<'a>(f: &'a Placed, pad: &Pad) -> Option<&'a str> {
     let net = f.nets.get(&pad.number)?;
     Some(net.0.as_str()).filter(|n| !n.is_empty())
 }
+/// Does the via leave an opening on this mask layer?
+pub(crate) fn opened(b: &Board, v: &Via, mask: LayerId) -> bool {
+    let [front, back] = b.via(v).open;
+    mask == F_MASK && front || mask == B_MASK && back
+}
 pub(crate) fn features<'a>(
     art: &'a Art<'a>,
     absent: &BTreeSet<SymbolId>,
@@ -87,6 +92,10 @@ pub(crate) fn features<'a>(
                     add(net, dark, Owner::Pin(*id, i), Shape::Pad(f, shape));
                 }
             }
+        }
+        for (id, v) in b.vias.iter().filter(|(_, v)| opened(b, v, on)) {
+            let net = name(&v.net).filter(|_| dark);
+            add(net, dark, Owner::Via(*id), Shape::Via(v));
         }
     };
     pads(layer, true);

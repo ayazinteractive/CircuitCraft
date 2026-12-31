@@ -225,11 +225,12 @@ fn frame(pdf: &mut Pdf, p: &Project, size: P, l: &Label, (n, m): (usize, usize))
     cell(104.0, 27.0, 26.0, 8.0, "Sheet", &page, false);
 }
 
-/// The schematic, one page per sheet, and then the board: the given layers and an assembly drawing of each side.
+/// The schematic, one page per sheet, with its parts list, and then the board: the given layers and an assembly drawing of each side.
 pub fn pdf(p: &Project, schematic: bool, board: Option<&[LayerId]>) -> Result<Vec<u8>, String> {
     let mut pages = Vec::new();
     if schematic {
         pages.extend(schematic::pages(p));
+        pages.extend(crate::list::pages(p)?);
     }
     if let Some(wanted) = board {
         pages.extend(layers::pages(p, wanted)?);
@@ -243,7 +244,7 @@ pub(crate) fn print(p: &Project, pages: &[Page]) -> Result<Vec<u8>, String> {
     }
     let mut out = Pdf::default();
     for (i, page) in (1..).zip(pages) {
-        out.page(page.size);
+        out.page(page.size, &page.label.name);
         let inside = (page.size.0 - INNER, page.size.1 - INNER);
         out.clip((INNER, INNER), inside);
         (page.draw)(&mut out);

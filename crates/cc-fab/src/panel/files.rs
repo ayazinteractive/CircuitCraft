@@ -1,6 +1,7 @@
 //! The files of a panel: the plan as one board, plotted like any other.
 use super::*;
 use crate::bom::pick_place_csv;
+use crate::handoff::Frame;
 use crate::layers::{drawing, size_lines};
 use crate::pdf::{Paint, Pdf, Style};
 use crate::sheet::{DIM, INK, Label, Page, fit, paper, print, ratio, usual};
@@ -13,6 +14,7 @@ fn repeat(art: &Art, plan: &Plan) -> Board {
     let b = art.b;
     let mut out = Board {
         layers: b.layers.clone(),
+        finish: b.finish,
         ..Default::default()
     };
     let mut n = 0;
@@ -93,6 +95,15 @@ fn repeat(art: &Art, plan: &Plan) -> Board {
             out.zones.insert(ZoneId(id()), zone);
         }
     }
+    furnish(&mut out, plan, n);
+    out
+}
+/// What is on the rails, and the holes of the tabs. The new items get the numbers after `n`.
+fn furnish(out: &mut Board, plan: &Plan, mut n: u128) {
+    let mut id = || {
+        n += 1;
+        n
+    };
     for c in &plan.fiducials {
         for (layer, r) in [
             (F_CU, FIDUCIAL),
@@ -144,11 +155,17 @@ fn repeat(art: &Art, plan: &Plan) -> Board {
         nets: BTreeMap::new(),
     };
     out.footprints.insert(FootprintId(id()), holes);
-    out
 }
 
-/// The files of the panel, by folder: `gerber`, `assembly` and `docs`. The plan tells what speaks against sending them.
-pub fn panel_files(p: &Project) -> Result<(Plan, Files), String> {
+/// The board as every copy has it, and the whole panel as one board.
+struct Built {
+    plan: Plan,
+    own: trim::Trimmed,
+    copper: Vec<LayerId>,
+    edges: Vec<Drawing>,
+    board: Board,
+}
+fn built(p: &Project) -> Result<Built, String> {
     let whole = art(p)?;
     check_fills(whole.b)?;
     let (own, one) = copy(&whole, &not_fitted(p))?;
@@ -156,20 +173,85 @@ pub fn panel_files(p: &Project) -> Result<(Plan, Files), String> {
     let single = Art {
         b: &own.board,
         copper: whole.copper,
-        drawings: own.drawings,
+        drawings: own.drawings.clone(),
         edges: whole.edges,
     };
-    let board = repeat(&single, &plan);
+    let mut board = repeat(&single, &plan);
     let edge = |q: &Poly| Drawing {
         layer: EDGE,
         width: Nm(0),
         kind: DrawingKind::Poly(q.clone()),
     };
+    board.outline = plan.material.iter().map(edge).collect();
+    let Art { copper, edges, .. } = single;
+    Ok(Built {
+        plan,
+        own,
+        copper,
+        edges,
+        board,
+    })
+}
+/// The panel as one board with every part, for its 3D model.
+pub fn panel_board(p: &Project) -> Result<Board, String> {
+    Ok(built(p)?.board)
+}
+/// IPC-2581 and ODB++: the board once, and a step that repeats it. Every copy has its own nets that way.
+fn exchange(p: &Project, b: &Built) -> Result<Files, String> {
+    let mut rails = Board {
+        layers: b.board.layers.clone(),
+        ..Default::default()
+    };
+    furnish(&mut rails, &b.plan, 0);
+    let single = || Art {
+        b: &b.own.board,
+        copper: b.copper.clone(),
+        drawings: b.own.drawings.clone(),
+        edges: b.edges.clone(),
+    };
+    let frame = Frame {
+        edge: rings(&b.board.outline)
+            .map_err(|_| "the panel falls apart into several pieces".to_owned())?,
+        art: Art {
+            b: &rails,
+            copper: b.copper.clone(),
+            drawings: rails.drawings.values().cloned().collect(),
+            edges: b.board.outline.clone(),
+        },
+        score: &b.plan.score,
+        copies: b.plan.spots.iter().map(|s| (s.by, s.rot())).collect(),
+    };
+    Ok(vec![
+        (
+            "fab/ipc-2581-panel.xml".into(),
+            crate::ipc2581::write(p, single(), Some(&frame))?.into_bytes(),
+        ),
+        (
+            "fab/odb-panel.tgz".into(),
+            crate::odb::archive(p, single(), Some(&frame))?,
+        ),
+    ])
+}
+
+/// The files of the panel, by folder: `gerber`, `fab`, `assembly` and `docs`. The plan tells what speaks against sending them.
+pub fn panel_files(p: &Project) -> Result<(Plan, Files), String> {
+    let mut made = built(p)?;
+    let exchange = exchange(p, &made);
+    if let Err(why) = &exchange {
+        let text = format!("The panel has no IPC-2581 and ODB++: {why}");
+        made.plan.say(Severity::Warning, "panel.exchange", text);
+    }
+    let Built {
+        plan,
+        copper,
+        board,
+        ..
+    } = made;
     let all = Art {
         b: &board,
-        copper: single.copper.clone(),
+        copper,
         drawings: board.drawings.values().cloned().collect(),
-        edges: plan.material.iter().map(edge).collect(),
+        edges: board.outline.clone(),
     };
     let plots = plots(&all, &not_fitted(p))?;
     let mut files: Files = plots
@@ -191,6 +273,7 @@ pub fn panel_files(p: &Project) -> Result<(Plan, Files), String> {
             .collect();
     }
     files.push(("assembly/bom-panel.csv".into(), list.csv().into_bytes()));
+    files.extend(exchange.into_iter().flatten());
     let page = page(&plan, &all);
     files.push(("docs/panel.pdf".into(), print(p, &[page])?));
     let whole = Project {

@@ -78,8 +78,8 @@ fn the_pdf_is_sound_and_searchable() {
         ]
     );
     let o = objects(&cc_fab::pdf(&p, true, Some(&layers)).unwrap());
-    // Two sheets, nine layers and two assembly drawings.
-    assert_eq!(pages(&o), 2 + 9 + 2);
+    // Two sheets, the parts list, two assembly drawings, all layers, nine layers and the fabrication notes.
+    assert_eq!(pages(&o), 2 + 1 + 2 + 1 + 9 + 1);
     let all = o.join("\n");
     for text in [
         "(R1) Tj",
@@ -87,7 +87,7 @@ fn the_pdf_is_sound_and_searchable() {
         "(GND) Tj",
         "(G\\374\\347 \\(kart) Tj",
         "(2:1) Tj",
-        "(1 of 13) Tj",
+        "(1 of 16) Tj",
         "(Board edge and drill drawing) Tj",
     ] {
         assert!(all.contains(text), "{text}");
@@ -97,6 +97,29 @@ fn the_pdf_is_sound_and_searchable() {
         assert!(all.contains(unicode), "{unicode}");
     }
     assert!(all.contains("/MediaBox [0 0 841.890 595.276]"));
+    // Every page has a bookmark, every layer can be hidden, and R1 leads to its line in the list and back.
+    assert_eq!(all.matches("/Parent ").count(), 2 * 16);
+    assert_eq!(all.matches("/Type /OCG ").count(), 9);
+    assert_eq!(
+        (all.matches(" BDC").count(), all.matches("\nEMC").count()),
+        (9, 9)
+    );
+    assert!(all.contains("/OCProperties") && all.contains("/Outlines"));
+    let page = |o: &&String| o.contains("/Type /Page ");
+    let links: Vec<usize> = o
+        .iter()
+        .filter(page)
+        .map(|o| o.matches("/Subtype /Link").count())
+        .collect();
+    let parts = p
+        .symbols()
+        .filter(|(_, s)| !s.designator.starts_with('#'))
+        .count();
+    assert!(
+        links[0] >= links[2] && links[2] > 0 && links[2] <= parts,
+        "{links:?}"
+    );
+    assert_eq!(links[3..].iter().sum::<usize>(), 0);
     // Nothing at all is still a valid page.
     let mut empty = Project::default();
     assert!(cc_fab::pdf(&empty, true, None).is_err());
@@ -293,4 +316,44 @@ fn a_board_without_a_schematic_still_has_a_parts_list() {
         .unwrap()
         .1;
     assert!(String::from_utf8_lossy(list).contains("\"R1_1,R1_2,R1_3,R1_4\",4,,0805"));
+}
+
+/// Twenty sheets of a hundred parts each. The time limit only holds in release builds.
+#[test]
+fn twenty_sheets_print_quickly() {
+    let mut p = samples::divider();
+    let sheet = p.sheets.values().next().unwrap().clone();
+    let mut n = 0;
+    for i in 0..20u32 {
+        let mut s = Sheet {
+            name: format!("Sheet {i}"),
+            paper: "A3".into(),
+            ..Default::default()
+        };
+        for k in 0..25 {
+            let by = Pt::mm(f64::from(k % 5) * 70.0, f64::from(k / 5) * 50.0);
+            for y in sheet.symbols.values() {
+                n += 1;
+                let mut y = y.clone();
+                y.at = y.at + by;
+                y.designator = format!("R{n}");
+                s.symbols.insert(SymbolId(10_000 + n), y);
+            }
+            for w in sheet.wires.values() {
+                n += 1;
+                let mut w = w.clone();
+                w.path.iter_mut().for_each(|q| *q = *q + by);
+                s.wires.insert(WireId(10_000 + n), w);
+            }
+        }
+        p.sheets.insert(SheetId(100 + u128::from(i)), s);
+    }
+    let clock = std::time::Instant::now();
+    let bytes = cc_fab::pdf(&p, true, None).unwrap();
+    let took = clock.elapsed();
+    println!("{n} parts and wires, {} kB in {took:?}", bytes.len() / 1000);
+    if !cfg!(debug_assertions) {
+        assert!(took.as_secs_f64() < 2.0);
+    }
+    assert!(pages(&objects(&bytes)) > 21);
 }

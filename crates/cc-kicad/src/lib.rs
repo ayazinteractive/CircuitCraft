@@ -9,7 +9,7 @@ mod symbol;
 use cc_fab::common;
 use cc_model::*;
 use common::bridged;
-pub use dru::{own_rules, write_rules};
+pub use dru::{judged_whole, own_rules, write_rules};
 pub use footprint::{pad_count, parse_footprint};
 pub use import::{Host, Import, NetPins, clean, escape, import};
 use sexp::S;
@@ -320,6 +320,17 @@ fn drawing(d: &Drawing, pre: &str, layer: LayerId, turn: i32) -> Result<String, 
     })
 }
 
+/// Solder mask and filling of a via as KiCad 10 writes them; older versions cannot read these.
+fn finish(d: ViaDone) -> String {
+    let yes = |v: bool| if v { "yes" } else { "no" };
+    let [front, back] = d.open.map(|open| yes(!open));
+    let plugged = yes(d.hole == Hole::Plugged);
+    format!(
+        " (tenting (front {front}) (back {back})) (plugging (front {plugged}) (back {plugged})) (capping {}) (filling {})",
+        yes(d.hole == Hole::Capped),
+        yes(matches!(d.hole, Hole::Capped | Hole::Filled))
+    )
+}
 /// KiCad 8 format (20240108). Up-to-date zone fills are written too.
 /// The thickness of the board in mm and its layers from top to bottom.
 fn stackup(b: &Board) -> Result<(f64, String), String> {
@@ -398,10 +409,17 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
         let kind = if l.0 < 32 { "signal" } else { "user" };
         let _ = writeln!(o, "({} {} {kind})", l.0, q(&layer_name(l)?));
     }
+    let usual = b.finish.vias.done();
+    let vias = if b.finish.vias.is_default() {
+        String::new()
+    } else {
+        finish(usual)
+    };
     let _ = write!(
         o,
-        ")\n(setup{stackup} (pad_to_mask_clearance 0))\n(net 0 \"\")\n"
+        ")\n(setup{stackup} (pad_to_mask_clearance 0){vias})\n(net 0 \"\")\n"
     );
+    let rules = p.via_rules();
     for (n, i) in &nets {
         let _ = writeln!(o, "(net {i} {})", q(n));
     }
@@ -437,9 +455,16 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
     }
     for v in b.vias.values() {
         let through = v.from.min(v.to) == F_CU && v.from.max(v.to) == B_CU;
+        // In this version of the format a via without words has an empty hole, whatever the board says.
+        let done = rules.of(v);
+        let finish = if done == usual && usual.hole == Hole::Empty {
+            String::new()
+        } else {
+            finish(done)
+        };
         let _ = writeln!(
             o,
-            "(via{} (at {}) (size {}) (drill {}) (layers {} {}){} (net {}))",
+            "(via{} (at {}) (size {}) (drill {}) (layers {} {}){}{} (net {}))",
             if through { "" } else { " blind" },
             xy(v.at),
             v.size.to_mm(),
@@ -447,6 +472,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
             q(&layer_name(v.from)?),
             q(&layer_name(v.to)?),
             lock(v.locked),
+            finish,
             net(&v.net)
         );
     }
@@ -521,27 +547,41 @@ fn anchor(p: &Pad, ring: &[Pt]) -> Nm {
     let hole = p.drill.as_ref().map_or(0, |d| d.size.x.min(d.size.y).0);
     Nm(room.max(hole).max(1_000))
 }
-/// KiCad cannot shrink every free shape by its margins as we do; then the openings are pads of their own.
+/// KiCad has no margins for a pad without copper, and cannot shrink every free shape by them as we do; then the openings
+/// are pads of their own, as large as they are.
 fn apart(p: &Pad) -> Vec<Cow<'_, Pad>> {
     let m = p.margin;
-    let PadShape::Polygon(ring) = &p.shape else {
-        return vec![Cow::Borrowed(p)];
-    };
-    let differs = |l: &LayerId| match *l {
-        F_MASK | B_MASK => m.mask.0 < -anchor(p, ring).0 / 2,
-        F_PASTE | B_PASTE => m.paste_ratio != 0.0,
+    let bare = !p.layers.iter().any(|l| *l <= B_CU);
+    let differs = |l: &LayerId| match (*l, &p.shape) {
+        (F_MASK | B_MASK, _) if bare => m.mask.0 != 0,
+        (F_PASTE | B_PASTE, _) if bare => m.paste.0 != 0 || m.paste_ratio != 0.0,
+        (F_MASK | B_MASK, PadShape::Polygon(ring)) => m.mask.0 < -anchor(p, ring).0 / 2,
+        (F_PASTE | B_PASTE, PadShape::Polygon(_)) => m.paste_ratio != 0.0,
         _ => false,
     };
     let (own, rest): (Vec<LayerId>, Vec<LayerId>) = p.layers.iter().partition(|l| differs(l));
     if own.is_empty() {
         return vec![Cow::Borrowed(p)];
     }
-    let mut out = vec![Cow::Owned(Pad {
-        layers: rest,
-        ..p.clone()
-    })];
+    let mut out = Vec::new();
+    if !rest.is_empty() || p.drill.is_some() {
+        out.push(Cow::Owned(Pad {
+            layers: rest,
+            ..p.clone()
+        }));
+    }
     for layer in own {
         for piece in common::opening(p, layer) {
+            if !matches!(piece.shape, PadShape::Polygon(_)) {
+                out.push(Cow::Owned(Pad {
+                    number: String::new(),
+                    drill: None,
+                    layers: vec![layer],
+                    margin: PadMargin::default(),
+                    ..piece.into_owned()
+                }));
+                continue;
+            }
             let ring = common::outline(&piece);
             let c = footprint::inner_point(&ring);
             out.push(Cow::Owned(Pad {

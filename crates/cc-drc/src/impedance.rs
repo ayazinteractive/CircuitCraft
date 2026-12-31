@@ -167,10 +167,10 @@ impl Line {
                 "Edge-coupled microstrip, Kirschning-Jansen 1984 (static); width and gap 0.1 to 10 times the dielectric height"
             }
             (Some(_), None) => {
-                "Stripline, Wheeler 1978, width from the copper thickness up to 20 times the distance to the nearer plane; off centre: mean of two centred striplines with an edge correction, about 2 % off"
+                "Stripline, Wheeler 1978, width from the copper thickness up to 20 times the distance to the nearer plane; off center: mean of two centered striplines with an edge correction, about 2 % off"
             }
             (Some(_), Some(_)) => {
-                "Edge-coupled stripline, Cohn 1955 with Wheeler 1978, width and gap from the copper thickness up; off centre: mean of two centred striplines with an edge correction, about 3 % off"
+                "Edge-coupled stripline, Cohn 1955 with Wheeler 1978, width and gap from the copper thickness up; off center: mean of two centered striplines with an edge correction, about 3 % off"
             }
         };
         format!(

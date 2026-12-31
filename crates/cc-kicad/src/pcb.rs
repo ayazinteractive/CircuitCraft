@@ -39,6 +39,56 @@ fn locked(s: &S) -> bool {
     s.items().iter().any(|i| i.text() == "locked")
         || s.get("locked").is_some_and(|l| l.arg(1) != "no")
 }
+/// Solder mask and filling of a via, or in `setup` those of the board. The file format's description leaves these out;
+/// what they mean was found with files saved by KiCad 9 and 10. A word such as `(tenting front)` names what is covered.
+fn finish(s: &S, board: Option<ViaFinish>, inherits: bool, log: &mut Log) -> ViaFinish {
+    let side = |k: &str, side: &str| -> Option<bool> {
+        let g = s.get(k)?;
+        match g.get(side) {
+            Some(v) if v.arg(1) == "none" => None,
+            Some(v) => Some(v.arg(1) != "no"),
+            None if g.items().iter().any(|i| i.text() == side) => Some(true),
+            // On a via, what is not named is as on the board.
+            None => board.is_none().then_some(false),
+        }
+    };
+    let cover =
+        |name| side("tenting", name).map(|yes| if yes { Cover::Covered } else { Cover::Open });
+    let both = |k: &str| [side(k, "front"), side(k, "back")].contains(&Some(true));
+    let yes = |k: &str| s.get(k).is_some_and(|v| v.arg(1) == "yes");
+    if both("covering") {
+        log.note("second cover of solder mask on vias is not kept", "");
+    }
+    let hole = match () {
+        () if yes("capping") => Hole::Capped,
+        () if yes("filling") => Hole::Filled,
+        () if both("plugging") => Hole::Plugged,
+        () => Hole::Empty,
+    };
+    let sides = ["front", "back"].map(|n| side("plugging", n).is_some());
+    let told = |k: &str| s.get(k).is_some_and(|v| v.arg(1) != "none");
+    let silent = !(told("capping") || told("filling") || sides.contains(&true));
+    // Otherwise only what differs from the board is kept.
+    let usual = board.unwrap_or_default().hole.unwrap_or_default();
+    let same = hole == usual || silent && (inherits || told_none(s));
+    let mut out = ViaFinish {
+        front: cover("front"),
+        back: cover("back"),
+        hole: (!same).then_some(hole),
+    };
+    if board.is_none() {
+        // The program's own default needs no words.
+        let plain = |c: Option<Cover>| c.filter(|c| *c == Cover::Open);
+        (out.front, out.back) = (plain(out.front), plain(out.back));
+    }
+    out
+}
+/// Does it say that the board decides about the hole?
+fn told_none(s: &S) -> bool {
+    ["capping", "filling"]
+        .iter()
+        .any(|k| s.get(k).is_some_and(|v| v.arg(1) == "none"))
+}
 fn copper(name: &str) -> Result<LayerId, String> {
     let layer = layer_id(name).filter(|l| l.0 <= B_CU.0);
     layer.ok_or_else(|| format!("{name:?} is not a copper layer"))
@@ -66,6 +116,13 @@ pub(crate) fn read(
         Some(s) => footprint::margin(s, PadMargin::default())?,
         None => PadMargin::default(),
     };
+    // Files before this version mean "not filled" when a via does not say it; found by trying.
+    let version = root.get("version").and_then(|v| v.arg(1).parse().ok());
+    let inherits = version.is_some_and(|v: u32| v >= 20_250_228);
+    if let Some(s) = root.get("setup") {
+        b.finish.vias = finish(s, None, inherits, log);
+    }
+    let usual = b.finish.vias;
     for item in root.items() {
         let head = item.head();
         let mut one = || -> Result<(), String> {
@@ -117,10 +174,11 @@ pub(crate) fn read(
                         from: copper(span.arg(1))?,
                         to: copper(span.arg(2))?,
                         locked: locked(item),
+                        finish: finish(item, Some(usual), inherits, log),
                     };
                     let all = [
                         "at", "size", "drill", "layers", "net", "uuid", "tstamp", "locked", "free",
-                        "status",
+                        "status", "tenting", "covering", "plugging", "filling", "capping",
                     ];
                     log.rest("via", item, &all, "");
                     b.vias.insert(ViaId::new(), via);

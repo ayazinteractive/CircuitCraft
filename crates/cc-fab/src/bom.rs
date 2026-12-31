@@ -354,6 +354,12 @@ pub fn bom_csv(p: &Project) -> String {
     // Only an unknown group key is an error, and there is none.
     bom(p, &[]).map(|b| b.csv()).unwrap_or_default()
 }
+/// The angle of a part as assemblers get it, in degrees counterclockwise seen from the top. As in KiCad's list a part
+/// goes to the bottom over its top edge, not over its side as in the model, which is half a turn more.
+pub fn placed_angle(f: &Placed) -> f64 {
+    let turn = if f.back { 180_000 } else { 0 };
+    f64::from((f.rot.0.rem_euclid(360_000) + turn) % 360_000) / 1000.0
+}
 /// Coordinates use the same axes as Gerber (mm, y up). Parts that are not fitted and bare holes are left out.
 pub fn pick_place_csv(p: &Project) -> String {
     let mut out = String::from("Designator,Value,Package,X (mm),Y (mm),Rotation,Side\r\n");
@@ -372,7 +378,7 @@ pub fn pick_place_csv(p: &Project) -> String {
         let value = symbol.map_or(f.value.as_str(), |s| {
             field(s, p.parts.get(&s.part), &["value"])
         });
-        let rot = f64::from(f.rot.0.rem_euclid(360_000)) / 1000.0;
+        let rot = placed_angle(f);
         let face = if f.back { "bottom" } else { "top" };
         let _ = write!(
             out,

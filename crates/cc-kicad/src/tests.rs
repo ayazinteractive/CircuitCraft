@@ -417,6 +417,7 @@ fn writes_board() {
             from: F_CU,
             to: B_CU,
             locked: false,
+            finish: Default::default(),
         },
     );
     b.zones.insert(
@@ -770,6 +771,25 @@ fn margins_of_pads_are_read_and_written() {
     assert_eq!(of(&read.project), want);
     let again = open_board(&write_pcb(&read.project).unwrap()).unwrap();
     assert_eq!(of(&again.project), want);
+    // KiCad has no margin without copper: such an opening is written as large as it is.
+    let mut p = read.project;
+    let b = p.board.as_mut().unwrap();
+    let f = b.footprints.values_mut().next().unwrap();
+    f.footprint.pads[2].layers = vec![F_PASTE, F_MASK];
+    f.footprint.pads[2].margin = margin(0.1, -0.05, -0.1);
+    let text = write_pcb(&p).unwrap();
+    let again = open_board(&text).unwrap().project.board.unwrap();
+    let f = again.footprints.values().next().unwrap();
+    let got: Vec<_> = f.footprint.pads[2..]
+        .iter()
+        .map(|p| (p.layers.clone(), p.size, p.margin))
+        .collect();
+    let none = PadMargin::default();
+    let want = [
+        (vec![F_PASTE], Pt::mm(0.7, 0.7), none),
+        (vec![F_MASK], Pt::mm(1.2, 1.2), none),
+    ];
+    assert_eq!(got, want, "{text}");
 }
 
 #[test]
@@ -944,6 +964,7 @@ fn rules_for_places_and_nets_come_back() {
         name: "Fine".into(),
         nets: vec![net("B")],
         limits: gap(180_000),
+        vias: Default::default(),
     };
     p.classes.insert(ClassId(1), class);
     let base = Limits {
@@ -1067,4 +1088,93 @@ fn values_of_a_board_without_a_schematic_stay() {
     let list = cc_fab::bom_csv(&read);
     assert!(list.contains("4k7 1%"), "{list}");
     assert!(cc_fab::pick_place_csv(&read).contains("4k7 1%"));
+}
+
+#[test]
+fn vias_keep_their_solder_mask_and_filling() {
+    let read = |version: u32, setup: &str, via: &str| {
+        let text = format!(
+            "(kicad_pcb (version {version}) (setup {setup}) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal))
+              (via (at 1 1) (size 0.8) (drill 0.4) (layers \"F.Cu\" \"B.Cu\") {via}))"
+        );
+        let b = open_board(&text).unwrap().project.board.unwrap();
+        let v = b.vias.values().next().unwrap();
+        let done = b.via(v);
+        (done.open, done.hole)
+    };
+    let (old, new) = (20_240_108, 20_260_206);
+    let covered = [false, false];
+    assert_eq!(read(old, "", ""), (covered, Hole::Empty));
+    assert_eq!(
+        read(new, "(tenting front back)", ""),
+        (covered, Hole::Empty)
+    );
+    // KiCad 9 names what is covered; what a via does not name is as on the board.
+    assert_eq!(
+        read(old, "(tenting front)", "(tenting back)"),
+        (covered, Hole::Empty)
+    );
+    assert_eq!(
+        read(new, "(tenting none)", "(tenting none)").0,
+        [true, true]
+    );
+    assert_eq!(
+        read(new, "", "(tenting (front no) (back none))").0,
+        [true, false]
+    );
+    assert_eq!(read(new, "(filling yes)", ""), (covered, Hole::Filled));
+    assert_eq!(read(old, "(filling yes)", ""), (covered, Hole::Empty));
+    assert_eq!(read(new, "(filling yes)", "(filling no)").1, Hole::Empty);
+    assert_eq!(read(old, "(filling yes)", "(filling none)").1, Hole::Filled);
+    assert_eq!(read(new, "", "(capping yes) (filling yes)").1, Hole::Capped);
+    assert_eq!(
+        read(new, "", "(plugging (front no) (back yes))").1,
+        Hole::Plugged
+    );
+
+    // Every pair of a board and a via comes back.
+    let mut p = samples::divider();
+    let covers = [None, Some(Cover::Covered), Some(Cover::Open)];
+    let holes = [
+        None,
+        Some(Hole::Empty),
+        Some(Hole::Plugged),
+        Some(Hole::Filled),
+        Some(Hole::Capped),
+    ];
+    let mut all = Vec::new();
+    for hole in holes {
+        for front in covers {
+            all.extend(covers.map(|back| ViaFinish { front, back, hole }));
+        }
+    }
+    for usual in &all {
+        let b = p.board.as_mut().unwrap();
+        b.finish.vias = *usual;
+        b.vias = (0u32..)
+            .zip(&all)
+            .map(|(i, f)| {
+                let via = Via {
+                    net: None,
+                    at: Pt::mm(f64::from(i), 1.0),
+                    size: Nm(800_000),
+                    drill: Nm(400_000),
+                    from: F_CU,
+                    to: B_CU,
+                    locked: false,
+                    finish: *f,
+                };
+                (ViaId(u128::from(i)), via)
+            })
+            .collect();
+        let again = open_board(&write_pcb(&p).unwrap()).unwrap();
+        let again = again.project.board.unwrap();
+        let b = p.board.as_ref().unwrap();
+        let list = |b: &Board| {
+            let mut v: Vec<_> = b.vias.values().map(|v| (v.at.x, b.via(v))).collect();
+            v.sort_by_key(|v| v.0);
+            v
+        };
+        assert!(list(b) == list(&again), "{usual:?}");
+    }
 }

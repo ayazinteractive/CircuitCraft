@@ -143,6 +143,7 @@ fn the_board_is_one_closed_solid_with_arcs_and_holes() {
         from: F_CU,
         to,
         locked: false,
+        finish: Default::default(),
     };
     b.vias.insert(ViaId(1), via(Pt::mm(105.0, 70.0), B_CU));
     b.vias

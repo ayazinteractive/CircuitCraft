@@ -11,7 +11,7 @@ mod files;
 mod trim;
 use cc_geom::{dist_seg_seg, in_ring, ops, place, segments_touch};
 use cc_model::*;
-pub use files::panel_files;
+pub use files::{panel_board, panel_files};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MM: i64 = 1_000_000;

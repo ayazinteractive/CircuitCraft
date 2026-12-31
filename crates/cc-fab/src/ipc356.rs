@@ -170,6 +170,7 @@ pub fn ipc356(p: &Project) -> Result<String, String> {
     for v in b.vias.values() {
         let (from, to) = span(v, copper)?;
         let through = (from, to) == (0, last - 1);
+        let open = b.via(v).open;
         points.push(Point {
             code: if through { "317" } else { "307" },
             net: short(v.net.as_ref().map(|n| n.0.as_str())),
@@ -187,8 +188,7 @@ pub fn ipc356(p: &Project) -> Result<String, String> {
                 y: Nm(0),
             },
             angle: 0,
-            // Vias have no opening in the mask.
-            mask: 3,
+            mask: u8::from(!open[0]) + 2 * u8::from(!open[1]),
             span: (!through).then_some((from, to)),
         });
     }
