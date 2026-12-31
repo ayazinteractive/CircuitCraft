@@ -735,8 +735,9 @@ fn failure(log: &str) -> Option<String> {
     Some(reason.join(" "))
 }
 
-/// Commands from a request of ours: a known word and three numbers, nothing else gets in.
-fn spectrum_script(request: &str) -> Option<String> {
+/// Commands from a request of ours: a known word and three numbers, nothing else gets in. Also the distance of two
+/// frequencies in the result.
+fn spectrum_script(request: &str) -> Option<(String, f64)> {
     let mut words = request.split(' ');
     let word = words.next()?;
     let window = WINDOWS.iter().find(|w| **w == word)?;
@@ -745,11 +746,22 @@ fn spectrum_script(request: &str) -> Option<String> {
         return None;
     };
     numbers.iter().all(|n| n.is_finite()).then(|| {
-        format!(
+        let script = format!(
             "let lin-tstart = {start:e}\nlet lin-tstop = {stop:e}\nlet lin-tstep = {step:e}\nlinearize\n\
              set specwindow={window}\nfft all\n"
-        )
+        );
+        let samples = ((stop - start) / step).round() + 1.0;
+        (script, 1.0 / (samples * step))
     })
+}
+/// The frequencies of a spectrum. ngspice 45 divides by one interval less than there are samples, 1 in 8,000 too high.
+fn spectrum_axis(x: &mut [f64], bin: f64) {
+    let last = x.len().saturating_sub(1) as f64 * bin;
+    if x.last().is_some_and(|f| (f / last - 1.0).abs() < 1e-2) {
+        for (i, f) in x.iter_mut().enumerate() {
+            *f = i as f64 * bin;
+        }
+    }
 }
 /// Is the input of a noise or a transfer analysis a current source?
 fn from_current(cards: &[String]) -> bool {
@@ -852,7 +864,7 @@ fn run_in(
     let plot = if spectrum.is_some() { "Spectrum" } else { plot };
     if noise {
         text += "run\nsetplot noise2\nwrite total.raw\nsetplot noise1\nwrite out.raw onoise_spectrum inoise_spectrum\n";
-    } else if let Some((script, _)) = spectrum {
+    } else if let Some(((script, _), _)) = &spectrum {
         text += &format!("run\n{script}write out.raw\n");
     } else if plot == "Transfer Function" {
         text += "run\nwrite out.raw\n";
@@ -897,6 +909,9 @@ fn run_in(
     let bytes =
         fs::read(dir.join("out.raw")).map_err(|_| failed("ngspice produced no result".into()))?;
     let mut data = raw::parse(&bytes, &names, plot).map_err(failed)?;
+    if let Some(((_, bin), _)) = &spectrum {
+        spectrum_axis(&mut data.x, *bin);
+    }
     if noise {
         let bytes = fs::read(dir.join("total.raw")).map_err(io)?;
         let total = raw::parse(&bytes, &names, "Integrated Noise").map_err(failed)?;

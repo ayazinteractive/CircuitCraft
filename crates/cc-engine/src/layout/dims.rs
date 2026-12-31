@@ -103,7 +103,7 @@ fn pt(p: V) -> Pt {
 }
 fn unit(d: V) -> Option<V> {
     let l = d.0.hypot(d.1);
-    (l > 1.0).then(|| (d.0 / l, d.1 / l))
+    (l > 1.0).then_some((d.0 / l, d.1 / l))
 }
 /// Two strokes from the tip against the direction `d`.
 fn arrow(tip: V, d: V, size: f64) -> [(V, V); 2] {

@@ -136,6 +136,21 @@ fn spectrum_of_a_square_wave() {
     assert_eq!(deck(&p, &fft("x")).unwrap_err()[0].code, "spice.fft");
 }
 #[test]
+fn the_axis_of_a_spectrum_is_right_in_every_ngspice() {
+    let (script, bin) = spectrum_script("none 0 1.5e-3 5e-4").unwrap();
+    assert!(script.contains("linearize") && (bin - 500.0).abs() < 1e-9);
+    // As ngspice 45 writes it for 8192 samples: one interval short.
+    let mut x: Vec<f64> = (0..4097)
+        .map(|i| f64::from(i) * 100.0 * 8192.0 / 8191.0)
+        .collect();
+    spectrum_axis(&mut x, 100.0);
+    assert!((x[1] - 100.0).abs() < 1e-9 && (x[4096] - 409_600.0).abs() < 1e-6);
+    // Something else is not ours to correct.
+    let mut other = vec![0.0, 70.0, 140.0];
+    spectrum_axis(&mut other, 100.0);
+    assert_eq!(other, [0.0, 70.0, 140.0]);
+}
+#[test]
 fn only_our_own_requests_reach_the_command_script() {
     let run = |request: &str| {
         let d = format!("t\n{SPECTRUM}{request}\nV1 a 0 1\nR1 a 0 1\n.tran 1u 1m\n.end\n");
