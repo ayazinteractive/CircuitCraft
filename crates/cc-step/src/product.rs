@@ -16,16 +16,22 @@ const DEPTH: usize = 24;
 const PLACED: usize = 50_000;
 
 /// One representation: a set of items with common units.
-struct Shape {
-    items: Vec<u32>,
+pub struct Shape {
+    pub items: Vec<u32>,
     /// Millimetres per length unit.
-    unit: f64,
+    pub unit: f64,
+    /// Radians per angle unit; a merged file has several.
+    angle: f64,
+    /// Its units and precision.
+    pub context: Option<u32>,
 }
 /// `child` stands in `parent`; the motion is in millimetres.
-struct Place {
-    parent: u32,
-    child: u32,
+pub struct Place {
+    pub parent: u32,
+    pub child: u32,
     at: Frame,
+    /// The relationship that says so.
+    pub relation: u32,
 }
 #[derive(Default)]
 pub struct Loaded {
@@ -37,14 +43,16 @@ pub struct Loaded {
     /// Volume of the solids that are closed.
     #[cfg(test)]
     pub volumes: Vec<f64>,
+    /// The first triangle of every solid, in the order they are placed.
+    #[cfg(test)]
+    pub bodies: Vec<usize>,
 }
-struct Reader<'a> {
+pub struct Reader<'a> {
     file: &'a File<'a>,
     tol: f64,
-    angle: f64,
     start: Instant,
     colors: HashMap<u32, Color>,
-    shapes: BTreeMap<u32, Shape>,
+    pub shapes: BTreeMap<u32, Shape>,
     solids: HashMap<u32, Rc<Solid<'a>>>,
     placed: usize,
     out: Loaded,
@@ -171,34 +179,40 @@ fn colors(file: &File) -> HashMap<u32, Color> {
     out
 }
 
-pub fn load(text: &[u8], tol: f64) -> Result<Loaded, String> {
-    let file = File::new(text)?;
+/// Finds the representations of a file.
+pub fn reader<'a>(file: &'a File<'a>, tol: f64) -> Reader<'a> {
     let mut shapes = BTreeMap::new();
-    let mut angle = 1.0;
     for (id, e) in file.all(|n| n.ends_with("SHAPE_REPRESENTATION")) {
         // Several types: the arguments stand at the general one.
         let whole = e.part("REPRESENTATION").unwrap_or(e.first());
         if e.part("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION").is_some() {
             continue;
         }
-        let (unit, rad) = whole.id(2).map_or((1.0, 1.0), |c| units(&file, c));
+        let context = whole.id(2).ok();
+        let (unit, angle) = context.map_or((1.0, 1.0), |c| units(file, c));
         let items = whole.ids(1).collect();
-        if rad != 1.0 {
-            angle = rad;
-        }
-        shapes.insert(id, Shape { items, unit });
+        let shape = Shape {
+            items,
+            unit,
+            angle,
+            context,
+        };
+        shapes.insert(id, shape);
     }
-    let mut r = Reader {
-        colors: colors(&file),
-        file: &file,
+    Reader {
+        colors: colors(file),
+        file,
         tol,
-        angle,
         start: Instant::now(),
         shapes,
         solids: HashMap::new(),
         placed: 0,
         out: Loaded::default(),
-    };
+    }
+}
+pub fn load(text: &[u8], tol: f64) -> Result<Loaded, String> {
+    let file = File::new(text)?;
+    let mut r = reader(&file, tol);
     let places = r.places();
     let children: HashSet<u32> = places.iter().map(|p| p.child).collect();
     let mut tree: HashMap<u32, Vec<&Place>> = HashMap::new();
@@ -224,7 +238,7 @@ impl<'a> Reader<'a> {
     fn unit(&self, shape: u32) -> f64 {
         self.shapes.get(&shape).map_or(1.0, |s| s.unit)
     }
-    fn frame(&self, id: u32, unit: f64) -> Result<Frame, String> {
+    pub fn frame(&self, id: u32, unit: f64) -> Result<Frame, String> {
         let f = frame(self.file, id)?;
         Ok(Frame {
             o: mul(f.o, unit),
@@ -232,7 +246,7 @@ impl<'a> Reader<'a> {
         })
     }
     /// All places of assemblies. What cannot be read is reported as missing.
-    fn places(&mut self) -> Vec<Place> {
+    pub fn places(&mut self) -> Vec<Place> {
         let file = self.file;
         // Product to its representation.
         let mut of = HashMap::new();
@@ -278,6 +292,7 @@ impl<'a> Reader<'a> {
                     parent,
                     child,
                     at: Frame::WORLD,
+                    relation: id,
                 });
                 continue;
             };
@@ -306,12 +321,14 @@ impl<'a> Reader<'a> {
                     parent: a,
                     child: b,
                     at: at.inverse(),
+                    relation: id,
                 }
             } else {
                 Place {
                     parent: b,
                     child: a,
                     at,
+                    relation: id,
                 }
             });
         }
@@ -332,7 +349,7 @@ impl<'a> Reader<'a> {
         let Some(shape) = self.shapes.get(&id) else {
             return Ok(());
         };
-        let (items, unit) = (shape.items.clone(), shape.unit);
+        let (items, unit, angle) = (shape.items.clone(), shape.unit, shape.angle);
         let outer = self.colors.get(&id).copied().or(outer);
         for item in items {
             let e = match self.file.get(item) {
@@ -343,7 +360,7 @@ impl<'a> Reader<'a> {
                 }
             };
             let Some(m) = e.part("MAPPED_ITEM") else {
-                self.solid(item, &e, &at, unit, outer)?;
+                self.solid(item, &e, &at, (unit, angle), outer)?;
                 continue;
             };
             let place = || {
@@ -371,7 +388,7 @@ impl<'a> Reader<'a> {
         id: u32,
         e: &Entity<'a>,
         at: &Frame,
-        unit: f64,
+        (unit, angle): (f64, f64),
         outer: Option<Color>,
     ) -> Result<(), String> {
         // Shells, and whether they belong to a solid.
@@ -397,7 +414,7 @@ impl<'a> Reader<'a> {
         let solid = match self.solids.get(&id) {
             Some(s) => s.clone(),
             None => {
-                let mut s = Solid::new(self.file, self.tol / unit, self.angle, self.start);
+                let mut s = Solid::new(self.file, self.tol / unit, angle, self.start);
                 for shell in &shells {
                     s.shell(*shell, true, 0)?;
                 }
@@ -425,6 +442,8 @@ impl<'a> Reader<'a> {
             .iter()
             .map(|p| at.out(mul(*p, unit)).map(|v| v as f32))
             .collect();
+        #[cfg(test)]
+        self.out.bodies.push(self.out.tris.len());
         self.out
             .tris
             .extend(solid.tris.iter().map(|(t, face)| Triangle {

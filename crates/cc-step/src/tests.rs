@@ -7,7 +7,7 @@ use std::time::Instant;
 
 const KICAD: &str = "/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels";
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -17,7 +17,7 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
-fn bounds(t: &[Triangle]) -> [f32; 3] {
+pub fn bounds(t: &[Triangle]) -> [f32; 3] {
     [0, 1, 2].map(|k| {
         let v = t.iter().flat_map(|t| t.at).map(|p| p[k]);
         v.clone().fold(f32::MIN, f32::max) - v.fold(f32::MAX, f32::min)
@@ -186,7 +186,7 @@ const X: [f64; 3] = [1.0, 0.0, 0.0];
 /// A cylinder of radius 1 and height 2 with a dome of the same radius, red with a blue wall.
 /// `seam`: the wall and the dome have the edge that other programs leave out.
 /// It stands in an assembly at x = 10, turned upside down, and is measured in centimetres.
-fn capsule(seam: bool) -> Vec<u8> {
+pub fn capsule(seam: bool) -> Vec<u8> {
     let mut p = Pen::default();
     let (low, high) = (p.vertex([1.0, 0.0, 0.0]), p.vertex([1.0, 0.0, 2.0]));
     let circle = |p: &mut Pen, z: f64, v: u32| {

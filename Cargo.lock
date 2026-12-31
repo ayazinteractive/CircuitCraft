@@ -658,7 +658,9 @@ name = "cc-mcp"
 version = "0.1.0"
 dependencies = [
  "cc-engine",
+ "cc-geom",
  "cc-model",
+ "resvg",
  "serde",
  "serde_json",
  "uuid",
@@ -723,8 +725,11 @@ dependencies = [
 name = "cc-step"
 version = "0.1.0"
 dependencies = [
+ "cc-engine",
  "cc-geom",
+ "cc-library",
  "cc-model",
+ "serde_json",
 ]
 
 [[package]]

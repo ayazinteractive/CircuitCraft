@@ -57,6 +57,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         input: r#"{"type":"object","properties":{"path":{"type":"string","description":"A folder for the ODB++ job, or a file name that ends in .tgz for one archive"},"overwrite":{"type":"boolean"}},"required":["path"],"additionalProperties":false}"#,
     },
     CommandSpec {
+        id: "export.step",
+        label: "Export STEP",
+        icon: "view3d",
+        shortcut: None,
+        effect: Effect::File,
+        input: r#"{"type":"object","properties":{"path":{"type":"string","description":"One STEP file (AP214, mm): the board from its lower left corner, z = 0 at its underside, and the 3D models of the fitted parts. The answer lists the parts that are missing in it"},"overwrite":{"type":"boolean"},"parts":{"type":"boolean","description":"false: the bare board; the default is true"},"vias":{"type":"boolean","description":"Also cut the holes of through vias; the default is false"}},"required":["path"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
         id: "export.all",
         label: "Export everything",
         icon: "gerber",
@@ -83,6 +91,7 @@ params! {
     BomP { path: Option<PathBuf>, format: Option<Format>, #[serde(default)] group: Vec<String>, #[serde(default)] overwrite: bool }
     PdfP { path: PathBuf, what: What, layers: Option<Vec<LayerId>>, #[serde(default)] overwrite: bool }
     PickP { path: PathBuf, #[serde(default)] overwrite: bool }
+    StepP { path: PathBuf, #[serde(default)] overwrite: bool, parts: Option<bool>, #[serde(default)] vias: bool }
     AllP { path: PathBuf, #[serde(default)] overwrite: bool, #[serde(default)] force: bool }
 }
 /// `None` if the command is not one of this module's.
@@ -106,6 +115,18 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
             one(access, &q.path, text.into_bytes(), q.overwrite)
         }),
         "export.odb" => parse(v).and_then(|q: PickP| odb(q, next, access)),
+        "export.step" => parse(v).and_then(|q: StepP| {
+            let made = step(next, access, q.parts != Some(false), q.vias)?;
+            let missing: Vec<Value> = made.missing.iter().map(absent).collect();
+            let mut out = one(access, &q.path, made.bytes, q.overwrite)?;
+            out["parts"] = json!(made.parts);
+            out["models"] = json!(made.models);
+            out["missing"] = json!(missing);
+            out["notes"] = json!(made.notes);
+            out["size_mm"] = json!(made.size);
+            out["origin"] = json!(made.origin);
+            Ok(out)
+        }),
         "export.all" => parse(v).and_then(|q| all(q, next, access)),
         _ => return None,
     })
@@ -143,6 +164,23 @@ fn one(access: &Access, path: &Path, bytes: Vec<u8>, overwrite: bool) -> Res<Val
     let path = access.check(path)?;
     write_all(&[(path.clone(), bytes)], overwrite)?;
     Ok(json!({"file": path}))
+}
+fn step(p: &Project, access: &Access, parts: bool, vias: bool) -> Res<cc_step::Export> {
+    let off = cc_fab::not_fitted(p);
+    let options = cc_step::Options {
+        name: cc_fab::title(p),
+        parts,
+        vias,
+        fitted: &|f| f.symbol.is_none_or(|s| !off.contains(&s)),
+        locate: cc_library::model_file,
+        cancel: &access.cancel,
+    };
+    let made = cc_step::export(board(p)?, &options);
+    stop(access)?;
+    made.map_err(failed)
+}
+fn absent(m: &cc_step::Missing) -> Value {
+    json!({"designator": m.designator, "model": m.model, "reason": m.reason})
 }
 fn odb(q: PickP, p: &Project, access: &Access) -> Res<Value> {
     board(p)?;
@@ -269,7 +307,7 @@ impl State {
     }
 }
 /// What `board.update_from_schematic` would change. A board that was drawn without a schematic has nothing to compare.
-fn differences(p: &Project) -> Vec<String> {
+pub(crate) fn differences(p: &Project) -> Vec<String> {
     let drawn = p.sheets.values().any(|s| !s.symbols.is_empty());
     let boards = p.board.iter().flat_map(|b| b.footprints.values());
     if !drawn && boards.clone().all(|f| f.symbol.is_none()) {
@@ -374,8 +412,36 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
             Err(e) => return Err(failed(e)),
         }
     }
+    // Nobody makes the board from this one, so it never holds back the rest.
+    let name = "assembly/board.step";
+    match step(p, access, true, false) {
+        Ok(made) => {
+            let line = |m: &cc_step::Missing| {
+                format!("{name}: {} is not in it, {}", m.designator, m.reason)
+            };
+            left_out.extend(made.missing.iter().map(line));
+            left_out.extend(made.notes.iter().map(|n| format!("{name}: {n}")));
+            add(name, made.bytes);
+        }
+        Err(e) if e.code == "cancelled" => return Err(e),
+        Err(e) => left_out.push(format!("{name}: {}", e.message)),
+    }
     let pcb = cc_kicad::write_pcb(p).map_err(failed)?;
     add(&format!("{}.kicad_pcb", file_name(p)), pcb.into_bytes());
+    // KiCad's own smallest track is wider than ours; without this its check reports tracks that keep our rules.
+    let limits = p
+        .rules
+        .values()
+        .map(|r| &r.limits)
+        .chain(p.classes.values().map(|c| &c.limits));
+    let own = drc.limits_for(None, F_CU, Pt::default()).width;
+    let least = limits.filter_map(|l| l.width).chain(own).map(|w| w.0).min();
+    if let Some(least) = least {
+        let file = format!("{}.kicad_pro", file_name(p));
+        let rules = json!({"min_track_width": least.to_mm()});
+        let v = json!({"board": {"design_settings": {"rules": rules}}, "meta": {"filename": file, "version": 1}});
+        files.push((file, format!("{v:#}").into_bytes()));
+    }
     let text = readme(p, &drc, &files, &left_out, &state)?;
     files.push(("README.txt".into(), text.into_bytes()));
     stop(access)?;
@@ -394,6 +460,7 @@ fn about(name: &str) -> String {
         "assembly/pick-and-place.csv" => {
             "Part positions, mm, same origin as the Gerber files; angles counterclockwise, seen from the top".into()
         }
+        "assembly/board.step" => "Board with its parts in 3D, STEP AP214, mm".into(),
         "fab/ipc-d-356a.ipc" => {
             "Netlist for the electrical test of the bare board, IPC-D-356A, mm".into()
         }
@@ -407,6 +474,7 @@ fn about(name: &str) -> String {
         "gerber/drill-npth.drl" => "Holes without plating".into(),
         "gerber/drill-pth.drl" => "Plated holes through the whole board".into(),
         n if n.ends_with(".kicad_pcb") => "Board for KiCad 8 or later".into(),
+        n if n.ends_with(".kicad_pro") => "KiCad project with the smallest track width".into(),
         n => match n.strip_prefix("gerber/") {
             Some(l) if l.starts_with("copper-L") => {
                 format!("Copper layer {}, counted from the top", layer(&l[8..]))
@@ -594,6 +662,7 @@ mod tests {
             "fab/ipc-d-356a.ipc",
             "fab/ipc-2581.xml",
             "fab/odb.tgz",
+            "assembly/board.step",
         ] {
             assert!(wanted.iter().any(|w| w == f), "{f}");
         }
@@ -616,7 +685,7 @@ mod tests {
         assert!(e.is_err(), "{e:?}");
         let r = go(&mut open, json!({"overwrite": true, "force": true})).unwrap();
         let left = r["left_out"].as_array().unwrap();
-        assert!(left.len() == 2 && left[0].as_str().unwrap().contains("not closed"));
+        assert!(left.len() == 3 && left[0].as_str().unwrap().contains("not closed"));
         assert!(out.join("Front_end.kicad_pcb").exists());
         let readme = std::fs::read_to_string(out.join("README.txt")).unwrap();
         assert!(
@@ -728,6 +797,7 @@ mod tests {
             "export.ipc356",
             "export.ipc2581",
             "export.odb",
+            "export.step",
         ] {
             let mut v = json!({"path": outside.join("x")});
             if id == "export.pdf" {
@@ -786,6 +856,7 @@ mod tests {
             ("export.ipc356", "b.ipc", &b"P  JOB   divider"[..]),
             ("export.ipc2581", "b.xml", b"<?xml"),
             ("export.odb", "b.TGZ", &[0x1f, 0x8b]),
+            ("export.step", "b.step", b"ISO-10303-21;"),
         ] {
             let v = json!({"path": d.0.join(name)});
             run(&mut s, id, v.clone()).unwrap();

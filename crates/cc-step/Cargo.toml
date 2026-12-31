@@ -9,4 +9,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-i_overlay.workspace = true
+cc-geom.workspace = true
+cc-model.workspace = true
+
+[dev-dependencies]
+cc-engine.workspace = true
+cc-library.workspace = true
+serde_json.workspace = true

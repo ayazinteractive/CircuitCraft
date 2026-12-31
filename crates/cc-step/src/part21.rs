@@ -131,6 +131,57 @@ impl<'a> File<'a> {
         self.parse(&self.records[r])
             .ok_or_else(|| format!("#{id} is not readable"))
     }
+    /// Appends the record without comments, with new numbers for the records it refers to. `None` if it is not
+    /// written as the standard asks, or a number is not known.
+    pub fn copy(
+        &self,
+        id: u32,
+        number: impl Fn(u32) -> Option<u32>,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        let i = self.records.binary_search_by_key(&id, |r| r.id).ok()?;
+        let r = &self.records[i];
+        let mut c = Cursor {
+            text: &self.text[..r.end],
+            at: r.start,
+        };
+        if c.peek()? == b'(' {
+            c.at += 1;
+            while c.peek()? != b')' {
+                c.part()?;
+            }
+            c.at += 1;
+        } else {
+            c.part()?;
+        }
+        if c.peek().is_some() || c.at > r.end {
+            return None;
+        }
+        c.at = r.start;
+        while let Some(b) = c.peek() {
+            c.at += 1;
+            match b {
+                b'#' => {
+                    let old = c.take(|b| b.is_ascii_digit()).parse().ok()?;
+                    out.extend(format!("#{}", number(old)?).bytes());
+                }
+                b'\'' => {
+                    let end = find(c.text, c.at, b"'");
+                    let plain = |b: &u8| if (32..127).contains(b) { *b } else { b'_' };
+                    out.push(b);
+                    out.extend(c.text.get(c.at..end)?.iter().map(plain));
+                    out.push(b);
+                    c.at = end + 1;
+                }
+                b')' if out.last() == Some(&b',') => return None,
+                b if b.is_ascii_alphanumeric() || b"_.,()+-*$\"".contains(&b) => {
+                    out.push(b.to_ascii_uppercase());
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
     fn parse(&self, r: &Record) -> Option<Entity<'a>> {
         let mut c = Cursor {
             text: &self.text[..r.end],

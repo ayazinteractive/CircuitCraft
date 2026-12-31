@@ -1,13 +1,19 @@
-//! Reads the 3D bodies of parts: STEP files (ISO 10303-21) turned into colored triangles.
+//! 3D bodies of parts: reads STEP files (ISO 10303-21) as colored triangles, and writes a board with its parts.
+mod board;
+#[cfg(test)]
+mod board_tests;
 mod curve;
 mod face;
 mod mesh;
 mod part21;
 mod product;
+mod region;
 mod surface;
 #[cfg(test)]
 mod tests;
 mod vec;
+mod write;
+pub use board::{Export, Missing, Options, export, placement};
 use std::path::Path;
 
 /// Larger files are not read.
@@ -30,17 +36,22 @@ pub fn read(path: &Path, tolerance: f64) -> Result<Vec<Triangle>, String> {
     }
 }
 fn load(path: &Path, tolerance: f64) -> Result<product::Loaded, String> {
+    parse(&bytes(path)?, tolerance)
+}
+fn bytes(path: &Path) -> Result<Vec<u8>, String> {
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
     if std::fs::metadata(path).map_err(fail)?.len() > BYTES {
         return Err(format!("{} is too large", path.display()));
     }
-    let text = std::fs::read(path).map_err(fail)?;
-    let first = product::load(&text, tolerance.max(1e-4))?;
+    std::fs::read(path).map_err(fail)
+}
+fn parse(text: &[u8], tolerance: f64) -> Result<product::Loaded, String> {
+    let first = product::load(text, tolerance.max(1e-4))?;
     let crossed = |l: &product::Loaded| l.failed.iter().any(|f| f == face::CROSSED);
     // Chords of a thin ring cross each other; finer ones do not. Large bodies would grow too much.
     if crossed(&first) && first.tris.len() < 100_000 {
         for k in [4.0, 16.0] {
-            let finer = product::load(&text, (tolerance / k).max(1e-4))?;
+            let finer = product::load(text, (tolerance / k).max(1e-4))?;
             if !crossed(&finer) {
                 return Ok(finer);
             }
