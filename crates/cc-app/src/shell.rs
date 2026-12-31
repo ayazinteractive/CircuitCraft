@@ -16,6 +16,8 @@ use std::path::PathBuf;
 
 const WORKSPACES: [&str; 5] = ["Schematic", "PCB", "Simulate", "3D", "Library"];
 const LIBRARY: usize = 4;
+/// Width of the assistant.
+const CHAT: f32 = 340.0;
 const NOTICE_SECONDS: f64 = 4.0;
 /// These need parameters, but the shell fills them in or asks for them.
 const HANDLED: [&str; 2] = ["project.save", "project.open"];
@@ -54,6 +56,10 @@ struct App {
     toast: Option<Toast>,
     /// Cmd+S was pressed in a text field: save when the field has committed its text.
     save_later: bool,
+    /// The right dock makes room for the assistant.
+    yields: bool,
+    /// The user wants the right dock although the canvas is narrow.
+    keep_right: bool,
     screenshot: Option<PathBuf>,
     frames: u32,
 }
@@ -179,6 +185,8 @@ impl App {
             store,
             toast: None,
             save_later: false,
+            yields: false,
+            keep_right: false,
             screenshot: None,
             frames: 0,
         }
@@ -296,9 +304,13 @@ impl App {
             }
             "app.preferences" => self.window = Some(Window::Preferences(Default::default())),
             "app.search" => self.palette = Some(palette::Palette::new(&self.s, self.workspace)),
-            "app.assistant" => self.s.chat.open = !self.s.chat.open,
+            "app.assistant" => {
+                self.s.chat.open = !self.s.chat.open;
+                self.keep_right = false;
+            }
             "app.theme" => self.s.prefs.light = !self.s.prefs.light,
             "app.left_dock" => self.s.prefs.left_dock = !self.s.prefs.left_dock,
+            "app.right_dock" if self.yields => self.keep_right = true,
             "app.right_dock" => self.s.prefs.right_dock = !self.s.prefs.right_dock,
             // These run in the background through their workspace.
             "route.auto" | "drc.run" => {
@@ -395,7 +407,7 @@ impl App {
             can_undo,
             can_redo,
             assistant: self.s.chat.open,
-            docks: (!start).then_some([p.left_dock, p.right_dock]),
+            docks: (!start).then_some([p.left_dock, p.right_dock && !self.yields]),
         };
         let before = self.workspace;
         let hit = cc_ui::shell::top_bar(ui, &bar, &mut self.workspace, &|id| p.key_text(id));
@@ -682,8 +694,14 @@ impl eframe::App for App {
 impl App {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        self.shortcuts(&ctx);
         let open = |app: &Self| app.palette.is_some() || app.window.is_some();
+        // The start page is not a window: menus work beside it.
+        let above = |app: &Self| {
+            app.palette.is_some()
+                || matches!(&app.window, Some(w) if !matches!(w, Window::Start(_)))
+        };
+        let before = above(self);
+        self.shortcuts(&ctx);
         let modal = open(self);
         if self.palette.is_none()
             && matches!(self.window, Some(Window::Start(_)))
@@ -704,8 +722,9 @@ impl App {
         self.s.libraries.poll();
         chat::poll(&ctx, &mut self.s);
         self.guard_close(&ctx);
+        self.yields = self.makes_room(ctx.content_rect().width());
         let p = &self.s.prefs;
-        dock::set_open(&ctx, [p.left_dock, p.right_dock]);
+        dock::set_open(&ctx, [p.left_dock, p.right_dock && !self.yields]);
         self.bars_and_workspace(ui);
         if std::mem::take(&mut self.save_later) {
             self.command("project.save");
@@ -719,6 +738,10 @@ impl App {
         }
         if std::mem::take(&mut self.s.parts.open_preferences) {
             self.window = Some(Window::Preferences(preferences::Page::libraries()));
+        }
+        if above(self) && !before {
+            // A menu left open below would take the Escape meant for the window.
+            egui::Popup::close_all(&ctx);
         }
         if open(self) && !modal {
             ctx.request_repaint();
@@ -734,6 +757,20 @@ impl App {
         self.capture(&ctx);
     }
 
+    /// Beside the assistant and both docks a narrow window leaves the canvas no room, so the right dock goes
+    /// unless the active tool asks for something there.
+    fn makes_room(&self, width: f32) -> bool {
+        let s = &self.s;
+        let asks = match self.workspace {
+            0 => ["sheet", "port", "text", "annotate", "replace"].contains(&&*s.schematic.tool),
+            1 => s.board.tool != "select",
+            _ => false,
+        };
+        let left = s.prefs.left_dock && self.workspace != 3;
+        let canvas = width - CHAT - 280.0 - if left { 240.0 } else { 0.0 };
+        s.chat.open && s.prefs.right_dock && !self.keep_right && !asks && canvas < 560.0
+    }
+
     fn bars_and_workspace(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let t = Tokens::get(&ctx);
@@ -745,7 +782,7 @@ impl App {
             });
         if self.s.chat.open {
             Panel::right("cc_chat")
-                .exact_size(340.0)
+                .exact_size(CHAT)
                 .resizable(false)
                 .frame(Frame::NONE.fill(t.panel))
                 .show(ui, |ui| chat::show(ui, &mut self.s));
@@ -776,7 +813,11 @@ impl App {
 #[cfg(test)]
 mod drive;
 #[cfg(test)]
+mod far;
+#[cfg(test)]
 mod look;
+#[cfg(test)]
+mod monkey;
 #[cfg(test)]
 mod render;
 #[cfg(test)]

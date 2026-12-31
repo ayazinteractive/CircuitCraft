@@ -811,3 +811,38 @@ fn units_of_installed_parts() {
     assert_eq!(b.footprints.len(), 0, "neither has a footprint of its own");
     u.shot("wired");
 }
+
+#[test]
+fn a_window_over_an_open_menu_still_closes() {
+    let mut u = User::new(samples::divider());
+    let r1 = u.pt(u.symbol("R1").at);
+    u.right_click(r1);
+    assert!(egui::Popup::is_any_open(&u.ctx));
+    u.cmd(Key::Comma);
+    assert!(u.app.window.is_some());
+    u.press(Key::Escape);
+    assert!(u.app.window.is_none(), "{:?}", u.app.window);
+}
+#[test]
+fn the_right_dock_makes_room_for_the_assistant() {
+    let mut u = User::new(samples::divider());
+    assert!(u.find("Project").is_some());
+    let wide = u.canvas().width();
+    u.app.command("app.assistant");
+    u.wait(0.3);
+    assert!(u.canvas().width() > wide - 100.0, "{:?}", u.canvas());
+    // A tool that asks for a name gets its dock, and only as long as it is active.
+    u.app.action("tool.text");
+    u.wait(0.3);
+    u.see("New text");
+    u.press(Key::Escape);
+    u.wait(0.3);
+    assert!(u.canvas().width() > 600.0);
+    // The user has the last word.
+    u.cmd(Key::Num2);
+    u.wait(0.3);
+    assert!(u.canvas().width() < 450.0);
+    u.cmd(Key::Num2);
+    u.wait(0.3);
+    assert!(u.canvas().width() > 600.0 && !u.app.s.prefs.right_dock);
+}
