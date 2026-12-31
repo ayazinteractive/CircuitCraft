@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, ci-builds]
+    branches: [main]
   pull_request:
 
 permissions:
@@ -60,6 +60,9 @@ jobs:
           key: ${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-${{ steps.rust.outputs.version }}-
       - run: cargo fmt --all --check
+      - name: The guide has the labels, keys and commands of the program
+        if: runner.os == 'Linux'
+        run: python3 docs/guide/check.py
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       # Also after a lint failure, so one run shows everything.
       - if: ${{ !cancelled() }}

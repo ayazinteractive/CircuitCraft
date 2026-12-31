@@ -342,6 +342,7 @@ fn against_kicad(tag: &str, open: &str, from: &Path) {
         .execute("export.step", &serde_json::json!({"path": ours}))
         .unwrap();
     let ms = start.elapsed().as_millis();
+    s.execute("pour.fill", &serde_json::json!({})).unwrap();
     s.execute("export.kicad_pcb", &serde_json::json!({"path": pcb}))
         .unwrap();
     let origin: Pt = serde_json::from_value(r["origin"].clone()).unwrap();
