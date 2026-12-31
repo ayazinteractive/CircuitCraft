@@ -411,7 +411,13 @@ impl App {
         line(ui);
         let tabs = self.tabs(self.workspace);
         let here = |id: &str| tabs.iter().any(|t| has(t, id));
-        let main = MAIN[self.workspace].iter().copied().find(|id| here(id));
+        // The tab's own main action, or that of the workspace.
+        let now = |id: &&str| tabs.get(self.tab).is_some_and(|t| has(t, id));
+        let mut mains = MAIN[self.workspace].iter().copied();
+        let main = mains
+            .clone()
+            .find(now)
+            .or_else(|| mains.find(|id| here(id)));
         let (p, workspace) = (&self.s.prefs, self.workspace);
         let key = |id: &str| key_of(p, workspace, id);
         if let Some(id) = cc_ui::shell::toolbar(ui, &tabs, &mut self.tab, main, &key) {
@@ -625,7 +631,7 @@ fn expand_home(path: &str) -> String {
 /// The main action of each workspace: the first of these that has a button.
 const MAIN: [&[&str]; 5] = [
     &["board.update_from_schematic"],
-    &["export.all", "route.auto"],
+    &["route.auto", "drc.run", "window.output"],
     &["sim.run"],
     &[],
     &["part.save"],
@@ -769,6 +775,8 @@ impl App {
 
 #[cfg(test)]
 mod drive;
+#[cfg(test)]
+mod look;
 #[cfg(test)]
 mod render;
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! The layer stack: a table, a drawn cross-section, presets and the impedance calculator.
 use super::{color, copper_layers, length_row, local, mm, tools};
 use crate::state::AppState;
+use cc_canvas::net_label;
 use cc_look::{Tokens, fonts};
 use cc_model::*;
 use cc_ui::{dock, forms, shell, shell::Tone};
@@ -263,7 +264,7 @@ fn rows(ui: &mut Ui, layers: &mut [Layer]) {
     ui.spacing_mut().item_spacing = vec2(Tokens::GAP, 2.0);
     ui.horizontal(|ui| {
         ui.add_space(20.0);
-        for (text, w) in ["Name", "Material", "Thickness mm", "Er"]
+        for (text, w) in ["Name", "Material", "Thickness (mm)", "εr"]
             .into_iter()
             .zip(W)
         {
@@ -357,7 +358,8 @@ fn impedance(ui: &mut Ui, s: &mut AppState, d: &mut Draft) {
         if let Ok(v) = ask(s, round) {
             let ohms = v["ohms"].as_f64().unwrap_or(0.0);
             let model = v["model"].as_str().unwrap_or_default();
-            forms::info_row(ui, "Gives", &format!("{ohms:.1} Ω  {model}"));
+            forms::info_row(ui, "Impedance", &format!("{ohms:.1} Ω"));
+            forms::info_row(ui, "Model", model);
         }
         let class = p.classes.iter().map(|(id, c)| For::Class(*id, c.clone()));
         let nets = local(|l| l.nets.clone()).into_iter().map(For::Net);
@@ -366,7 +368,7 @@ fn impedance(ui: &mut Ui, s: &mut AppState, d: &mut Draft) {
             .iter()
             .map(|f| match f {
                 For::Class(_, c) => format!("Class {}", c.name),
-                For::Net(n) => n.0.clone(),
+                For::Net(n) => net_label(n).into(),
             })
             .collect();
         let names: Vec<_> = names.iter().map(String::as_str).collect();
@@ -398,7 +400,7 @@ fn make_rule(s: &mut AppState, f: &For, d: &Draft, width: Nm) {
             let (id, mut rule) = old.next().map_or_else(
                 || {
                     let rule = Rule {
-                        name: format!("{} {} ohm", n.0, d.target),
+                        name: format!("{} {} ohm", net_label(n), d.target),
                         scope: Scope::Net(n.clone()),
                         limits: Default::default(),
                     };

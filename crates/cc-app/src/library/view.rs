@@ -16,7 +16,7 @@ fn rows(l: &Library, p: &Project) -> Vec<Row> {
     let row = |id: String, label: String, selected| Row {
         id,
         label,
-        icon: "part".into(),
+        icon: "component".into(),
         depth: 0,
         open: None,
         visible: None,

@@ -43,7 +43,7 @@ pub(crate) fn chooser(
     let edge = if r.has_focus() {
         tk.accent
     } else {
-        tk.control_border
+        tk.field_border
     };
     let fill = if r.hovered() {
         tk.hover

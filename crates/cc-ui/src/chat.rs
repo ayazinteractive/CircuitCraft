@@ -76,6 +76,57 @@ pub fn chat(
 fn body(text: &str, color: Color32) -> RichText {
     RichText::new(text).size(Tokens::BODY).color(color)
 }
+/// Agents answer in Markdown: headings, bold text, code and lists are shown as such, the rest as it is.
+fn rich(ui: &Ui, tk: &Tokens, text: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |text: &str, font| {
+        job.append(text, 0.0, egui::TextFormat::simple(font, tk.text));
+    };
+    let strong = || cc_look::fonts::semibold(ui.ctx(), Tokens::BODY);
+    let mut fence = false;
+    for (n, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fence = !fence;
+            continue;
+        }
+        if n > 0 {
+            add("\n", cc_look::fonts::body());
+        }
+        if fence {
+            add(line, cc_look::fonts::mono());
+            continue;
+        }
+        let bare = line.trim_start_matches('#');
+        if bare.len() < line.len() && bare.starts_with(' ') {
+            add(bare.trim_start(), strong());
+            continue;
+        }
+        let rest = line.trim_start();
+        let item = rest.strip_prefix("- ").or(rest.strip_prefix("* "));
+        let mut rest = item.map_or_else(|| line.to_owned(), |x| format!("•  {x}"));
+        // A sign without its partner is only a sign.
+        while let Some((at, sign)) = ["**", "`"]
+            .into_iter()
+            .filter_map(|s| Some((rest.find(s)?, s)))
+            .min()
+        {
+            let from = at + sign.len();
+            let Some(len) = rest[from..].find(sign) else {
+                break;
+            };
+            add(&rest[..at], cc_look::fonts::body());
+            let font = if sign == "`" {
+                cc_look::fonts::mono()
+            } else {
+                strong()
+            };
+            add(&rest[from..from + len], font);
+            rest = rest[from + len + sign.len()..].to_owned();
+        }
+        add(&rest, cc_look::fonts::body());
+    }
+    job
+}
 fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item) {
     match item {
         Item::User(text) => {
@@ -93,7 +144,7 @@ fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item) {
             });
         }
         Item::Agent(text) => {
-            ui.add(Label::new(body(text, tk.text)).wrap());
+            ui.add(Label::new(rich(ui, tk, text)).wrap());
         }
         Item::Tool { title, status } => {
             Frame::NONE
@@ -101,8 +152,21 @@ fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item) {
                 .corner_radius(Tokens::RADIUS)
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(body(status, tk.text_dim));
+                    // One line: a centered layout would take all the height that is left.
+                    let size = vec2(ui.available_width(), Tokens::ICON);
+                    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                        let (text, icon) = match status.as_str() {
+                            "completed" => ("Done", Some(("check", tk.success))),
+                            "failed" => ("Failed", Some(("error", tk.error))),
+                            "pending" | "in_progress" => ("Running…", None),
+                            other => (other, None),
+                        };
+                        ui.label(body(text, tk.text_dim));
+                        if let Some((icon, ink)) = icon {
+                            let size = egui::Vec2::splat(13.0);
+                            let (at, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                            cc_look::icons::paint(ui, at, icon, ink);
+                        }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(Label::new(body(title, tk.text)).truncate());
                         });
@@ -110,7 +174,7 @@ fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item) {
                 });
         }
         Item::Notice(text) => {
-            ui.add(Label::new(body(text, tk.warning)).wrap());
+            crate::dock::note(ui, crate::shell::Tone::Warning, text);
         }
     }
 }
@@ -142,7 +206,10 @@ fn compose(ui: &mut Ui, tk: &Tokens, draft: &mut String, busy: bool) -> Option<E
         });
     let stop = ui
         .with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let clicked = button(ui, tk, t(if busy { "Stop" } else { "Send" }), !busy).clicked();
+            let clicked = {
+                let ready = !busy && !draft.trim().is_empty();
+                button(ui, tk, t(if busy { "Stop" } else { "Send" }), ready).clicked()
+            };
             send |= clicked;
             clicked && busy
         })
@@ -160,6 +227,15 @@ mod test {
     use super::*;
     use crate::tree::test::{click, frame};
     use egui::{Context, Event as Input, pos2};
+    #[test]
+    fn markdown_loses_its_signs_and_nothing_else() {
+        let ctx = Context::default();
+        frame(&ctx, vec![], |ui| {
+            let text = "# Plan\n- put **C3** at `VCC`\n2 * 3 ** 4 `\n```\na - b\n```";
+            let job = rich(ui, &Tokens::dark(), text);
+            assert_eq!(job.text, "Plan\n•  put C3 at VCC\n2 * 3 ** 4 `\na - b");
+        });
+    }
     #[test]
     fn enter_sends_and_shift_enter_breaks_line() {
         let ctx = Context::default();

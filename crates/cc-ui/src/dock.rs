@@ -51,7 +51,7 @@ fn show(
         });
 }
 /// The space to leave at both sides: none inside something that already has it.
-fn edge(ui: &Ui) -> f32 {
+pub(crate) fn edge(ui: &Ui) -> f32 {
     if ui.max_rect().left() - ui.clip_rect().left() < 6.0 {
         Tokens::PAD
     } else {
@@ -101,8 +101,26 @@ pub fn title(ui: &mut Ui, text: &str, count: Option<usize>) {
     let room = right - at.x;
     line(ui, at, Align2::LEFT_CENTER, text, font, tk.text, room);
 }
+/// Rows right below the title of a dock, which needs no second heading.
+pub fn rows(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    padded(ui, 0, 10, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        body(ui);
+    });
+}
 /// Collapsible group of rows inside a dock; remembers whether it is open.
 pub fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    group(ui, title, |ui| rows(ui, body));
+}
+/// A section with lines of a list, which reach from edge to edge like those of a tree.
+pub fn list_section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    group(ui, title, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        body(ui);
+        ui.add_space(10.0);
+    });
+}
+fn group(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     let tk = Tokens::get(ui.ctx());
     let id = ui.scope_id().with(("section", title));
     let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(true);
@@ -134,12 +152,7 @@ pub fn section(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
     let small = egui::Rect::from_center_size(center, egui::Vec2::splat(12.0));
     cc_look::icons::paint(ui, small, icon, ink);
     if open {
-        ui.push_id(id, |ui| {
-            padded(ui, 0, 10, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                body(ui);
-            });
-        });
+        ui.push_id(id, body);
     }
 }
 /// Filter field that reports a change on every keystroke.

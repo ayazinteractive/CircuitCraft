@@ -109,7 +109,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                     [button(
                         "tool.part",
                         "Part from the library",
-                        "part",
+                        "library",
                         true,
                         false,
                     )]
@@ -164,10 +164,13 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                 ),
                 section(
                     "Check",
-                    vec![
-                        button("erc.run", "Electrical rule check", "erc", true, c.findings),
-                        button("net.list", "Net list", "netlist", true, false),
-                    ],
+                    vec![button(
+                        "erc.run",
+                        "Electrical rule check",
+                        "erc",
+                        true,
+                        c.findings,
+                    )],
                 ),
                 update,
             ],
@@ -250,9 +253,9 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
         "erc.run" => {
             s.schematic.findings = !s.schematic.findings && s.run(id, json!({})).is_some();
         }
-        "net.list" | "board.update_from_schematic" => {
+        "board.update_from_schematic" => {
             if let Some(v) = s.run(id, json!({})) {
-                s.notice = Some(summary(id, &v));
+                s.notice = Some(summary(&v));
             }
         }
         _ => {
@@ -312,21 +315,16 @@ fn select_new(s: &mut AppState, made: Option<Value>) {
         s.schematic.selected = items;
     }
 }
-fn summary(id: &str, v: &Value) -> String {
-    let (key, what) = match id {
-        "net.list" => ("nets", "nets"),
-        _ => ("changes", "board changes"),
-    };
-    let list = v[key].as_array().map(Vec::as_slice).unwrap_or_default();
-    if list.is_empty() && key == "changes" {
+/// What an update of the board changed, for the notice.
+fn summary(v: &Value) -> String {
+    let list = v["changes"].as_array().map_or(&[][..], Vec::as_slice);
+    if list.is_empty() {
         return "The board already matches the schematic.".into();
     }
-    let mut out = format!("{} {what}", list.len());
+    let changes = if list.len() == 1 { "change" } else { "changes" };
+    let mut out = format!("{} board {changes}", list.len());
     for x in list.iter().take(8) {
-        if let Some(t) = [x, &x["message"], &x["name"]]
-            .iter()
-            .find_map(|t| t.as_str())
-        {
+        if let Some(t) = x.as_str().or_else(|| x["message"].as_str()) {
             out += &format!("\n{t}");
         }
     }
@@ -736,7 +734,7 @@ fn status(s: &AppState, l: &Local, d: &Derived) -> Vec<Status> {
     }
     let selected = movable(&s.schematic.selected).len();
     if selected > 0 {
-        out.push(entry("", format!("Selected: {selected}"), Tone::Plain));
+        out.push(entry("", format!("{selected} selected"), Tone::Plain));
     }
     if let Some(q) = s.schematic.cursor {
         let at = format!("{}, {}", number(q.x, l.mil), number(q.y, l.mil));
@@ -744,10 +742,10 @@ fn status(s: &AppState, l: &Local, d: &Derived) -> Vec<Status> {
     }
     let unit = if l.mil { "mil" } else { "mm" };
     out.push(entry("unit", unit.into(), Tone::Plain));
-    let grid = format!("Grid {}", number(Nm(GRID), l.mil));
+    let grid = format!("Grid {} {unit}", number(Nm(GRID), l.mil));
     out.push(entry("grid", grid, Tone::Plain));
     // 100 %: ten points for a millimetre.
-    let zoom = format!("{:.0} %", s.schematic.view.scale * 1e7);
+    let zoom = format!("{:.0}%", s.schematic.view.scale * 1e7);
     out.push(entry("fit", zoom, Tone::Plain));
     out
 }

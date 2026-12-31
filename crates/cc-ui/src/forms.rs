@@ -64,7 +64,19 @@ pub(crate) fn button(ui: &mut Ui, tk: &Tokens, text: &str, primary: bool) -> Res
 /// A standard button for use inside windows; returns `true` when clicked.
 pub fn push_button(ui: &mut Ui, text: &str, primary: bool) -> bool {
     let tk = Tokens::get(ui.ctx());
+    if primary {
+        let now = ui.ctx().cumulative_frame_nr();
+        ui.data_mut(|d| d.insert_temp(primary_id(), now));
+    }
     button(ui, &tk, text, primary).clicked()
+}
+fn primary_id() -> egui::Id {
+    egui::Id::unique("cc_primary")
+}
+/// Did a form show its main action in the last frame? Then the toolbar's own steps back: one at a time.
+pub(crate) fn has_primary(ui: &Ui) -> bool {
+    let last = ui.data(|d| d.get_temp::<u64>(primary_id()));
+    last.is_some_and(|n| n + 1 >= ui.ctx().cumulative_frame_nr())
 }
 /// A 28 pt icon button with a tooltip; returns `true` when clicked.
 pub fn icon_push(ui: &mut Ui, icon: &str, text: &str) -> bool {
@@ -236,12 +248,19 @@ pub(crate) fn select_all(ui: &Ui, id: egui::Id, text: &str) {
 }
 /// `true` only on Enter, or when focus is lost with changed text; Escape discards the typed text.
 pub fn text_row(ui: &mut Ui, label: &str, value: &mut String) -> bool {
+    typed_row(ui, label, value, false)
+}
+/// `text_row` for numbers written with a range or a suffix, such as "5.8-6.2" or "10u".
+pub fn figure_row(ui: &mut Ui, label: &str, value: &mut String) -> bool {
+    typed_row(ui, label, value, true)
+}
+fn typed_row(ui: &mut Ui, label: &str, value: &mut String, mono: bool) -> bool {
     row(ui, label, |ui, _| {
         let mut look = Look {
             hint: "",
             unit: "",
             bad: false,
-            mono: false,
+            mono,
         };
         let Some((text, enter)) = draft_field(ui, label, value, &mut look, |_| true) else {
             return false;
@@ -399,7 +418,7 @@ pub(crate) fn menu_row(ui: &mut Ui, text: &str, key: &str, chosen: bool) -> Resp
         text_width(ui, &key, fonts::body()) + 24.0
     };
     let need = text_width(ui, text, fonts::body()) + 40.0 + keys;
-    let size = vec2(ui.available_width().max(need), 26.0);
+    let size = vec2(ui.available_width().max(need), Tokens::MENU_ROW);
     let r = crate::base::hit(ui, size, text, ui.is_enabled(), false);
     let ink = if ui.is_enabled() {
         tk.text
@@ -467,7 +486,7 @@ pub fn segmented_row(ui: &mut Ui, label: &str, options: &[&str], index: &mut usi
 }
 pub fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
     let tk = Tokens::get(ui.ctx());
-    let size = vec2(ui.available_width(), Tokens::CONTROL);
+    let size = vec2(ui.available_width(), Tokens::ROW);
     let (rect, mut r) = ui.allocate_exact_size(size, Sense::click());
     if r.clicked() {
         *value = !*value;

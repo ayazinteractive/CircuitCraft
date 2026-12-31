@@ -476,11 +476,11 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                         curves && sim.axis.view.is_some(),
                         false,
                     ),
-                    button("sim.decibel", "Decibels", "simulate", ac, !sim.linear),
+                    button("sim.decibel", "Decibels", "plot", ac, !sim.linear),
                     button(
                         "sim.reference",
                         "Keep as reference",
-                        "layer",
+                        "copy",
                         curves,
                         sim.reference.is_some(),
                     ),
@@ -696,11 +696,21 @@ fn centre(ui: &mut Ui, s: &mut AppState, stale: bool) {
     let t = Tokens::get(ui.ctx());
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, t.canvas);
+    let empty = s
+        .session
+        .project()
+        .sheets
+        .values()
+        .all(|x| x.symbols.is_empty());
     let sim = &mut s.sim;
     let Some(kind) = sim.kind() else {
         let (text, color) = match sim.log.iter().find(|e| e.error) {
             Some(e) if sim.failure => (e.text.clone(), t.error),
             _ if s.work.is_some() => ("Simulating…".into(), t.text_dim),
+            _ if empty => (
+                "Nothing to simulate yet. Draw a circuit in the schematic first.".into(),
+                t.text_dim,
+            ),
             _ => (
                 "No results yet. Choose an analysis on the right and press Run (F5).".into(),
                 t.text_dim,
@@ -971,6 +981,8 @@ fn signal_row(
     ui.painter().galley(at, galley, ink);
     let r = if cut { r.on_hover_text(&q.name) } else { r };
     r.context_menu(|ui| {
+        Tokens::menu(ui);
+        ui.set_min_width(200.0);
         let show = if color.is_some() { "Hide" } else { "Show" };
         if ui.button(show).clicked() {
             event = Some(RowEvent::Toggle);
@@ -1012,8 +1024,7 @@ fn signals(ui: &mut Ui, sim: &mut Sim) {
                 if rows.is_empty() {
                     continue;
                 }
-                dock::section(ui, title, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
+                dock::list_section(ui, title, |ui| {
                     for q in rows {
                         let value = sim.data.as_ref().and_then(|d| match at {
                             _ if d.x.len() < 2 => q.y(d).first().copied(),
@@ -1102,14 +1113,7 @@ fn messages(ui: &mut Ui, sim: &Sim) {
 /// `true` when Run was clicked. Every value applies as soon as it is entered.
 fn settings(ui: &mut Ui, f: &mut Form, p: &Project) {
     dock::title(ui, "Analysis", None);
-    let pad = egui::Margin {
-        left: Tokens::PAD as i8,
-        right: Tokens::PAD as i8,
-        top: 0,
-        bottom: 12,
-    };
-    egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
+    dock::rows(ui, |ui| {
         forms::choice_row(ui, "Type", &KINDS.map(|k| k.1), &mut f.kind);
         let (labels, values): (&[&str], &mut [String]) = match f.kind {
             0 => (&[], &mut []),
@@ -1140,7 +1144,7 @@ fn settings(ui: &mut Ui, f: &mut Form, p: &Project) {
             }
         };
         for (label, value) in labels.iter().zip(values) {
-            forms::text_row(ui, label, value);
+            forms::figure_row(ui, label, value);
         }
         let problem = f.analysis().err();
         if let Some(e) = &problem {

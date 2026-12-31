@@ -14,6 +14,7 @@ pub(crate) mod tests;
 mod tools;
 use crate::state::{AppState, Done};
 use cc_canvas::board::{self, layer_color};
+use cc_canvas::net_label;
 use cc_look::tokens::{EdaTokens, Tokens};
 use cc_model::*;
 use cc_ui::shell::{Button, Section, Status, Tab, Tone};
@@ -97,6 +98,8 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
         title: title.into(),
         sections,
     };
+    let filled = s.session.project().board.as_ref();
+    let filled = filled.is_some_and(|b| !b.footprints.is_empty());
     let zones = s
         .session
         .project()
@@ -183,7 +186,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                         b("tool.keepout", "Keepout", "keepout", true),
                         b("tool.stitch", "Stitch zones with vias", "stitch", true),
                         teardrops,
-                        b("pour.fill", "Fill zones", "layer", true),
+                        b("pour.fill", "Fill zones", "fill", true),
                     ],
                 ),
                 sec(
@@ -198,18 +201,31 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                 // The labelled button of the toolbar.
                 sec(
                     "Auto",
-                    vec![b("route.auto", "Autoroute", "autoroute", !routing)],
+                    vec![b(
+                        "route.auto",
+                        "Autoroute",
+                        "autoroute",
+                        !routing && filled,
+                    )],
                 ),
             ],
         ),
         tab(
             "Check",
             vec![
-                sec("Check", vec![b("drc.run", "Run DRC", "drc", true)]),
+                sec(
+                    "Check",
+                    vec![b("drc.run", "Check design rules", "drc", true)],
+                ),
                 sec(
                     "Setup",
                     vec![
-                        b("window.rules", "Design rules and net classes", "rule", true),
+                        b(
+                            "window.rules",
+                            "Design rules and net classes",
+                            "netlist",
+                            true,
+                        ),
                         b("tool.area", "Rule for an area", "polygon", true),
                         b("window.stackup", "Layer stack", "stackup", true),
                     ],
@@ -223,15 +239,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                 vec![
                     b("window.output", "Export for manufacturing", "export", true),
                     b("export.gerber", "Export Gerber only", "gerber", true),
-                    b("export.ipc2581", "Export IPC-2581 only", "layer", true),
-                    b("export.odb", "Export ODB++ only", "folder", true),
-                    b(
-                        "export.ipc356",
-                        "Export IPC-D-356 netlist only",
-                        "netlist",
-                        true,
-                    ),
-                    b("export.bom", "Export BOM only", "bom", true),
+                    b("export.bom", "Export parts list only", "bom", true),
                     b("export.kicad_pcb", "Export KiCad PCB only", "kicad", true),
                     b("export.pdf", "Export PDF only", "pdf", true),
                 ],
@@ -556,6 +564,10 @@ fn mm(v: Nm) -> String {
     format!("{} mm", (v.to_mm() * 1e4).round() / 1e4)
 }
 /// `forms::number_row` for a length. An impossible number is refused with a notice.
+/// The length of copper; nobody makes or needs it finer than 0.01 mm.
+fn length(v: Nm) -> String {
+    format!("{:.2} mm", v.to_mm())
+}
 fn length_row(ui: &mut egui::Ui, label: &str, value: &mut Option<Nm>) -> bool {
     let mut v = value.map(|v| (v.to_mm() * 1e6).round() / 1e6);
     if forms::number_row(ui, label, &mut v, "mm")
@@ -722,7 +734,7 @@ fn menu(s: &AppState) -> Vec<board::MenuItem> {
     let item = |id: &str, label: &str, key: &str| board::MenuItem {
         id: id.into(),
         label: label.into(),
-        key: s.prefs.key_text(key),
+        key: shell::keycap(&s.prefs.key_text(key)),
     };
     let line = board::MenuItem::default;
     let list = items(s);
@@ -838,6 +850,8 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
             };
             add("checks", verdict(s), tone);
             match local(|l| l.open.values().sum::<usize>()) {
+                // Nothing to connect is not a success.
+                0 if local(|l| l.nets.is_empty()) => {}
                 0 => add("nets", "All routed".into(), Tone::Good),
                 n => add("nets", format!("{n} unrouted"), Tone::Warning),
             }
@@ -925,8 +939,10 @@ fn workspace(ui: &mut egui::Ui, s: &mut AppState) {
         s.session.squash(start);
     }
     tools::popup(ui.ctx(), s);
-    if p.board.is_none() {
-        no_board(ui, s, canvas);
+    let blank =
+        |b: &Board| b.footprints.is_empty() && b.outline.is_empty() && b.drawings.is_empty();
+    if p.board.is_none() || (p.board.as_ref().is_some_and(blank) && s.board.tool == "select") {
+        no_board(ui, s, canvas, p.board.is_some());
     } else {
         let nav = [
             ("fit", "fit", "Fit the board"),
@@ -958,7 +974,8 @@ fn prune(s: &mut AppState, b: Option<&Board>) {
         })
     });
 }
-fn no_board(ui: &egui::Ui, s: &mut AppState, canvas: Rect) {
+/// What to do when there is nothing to see: no board at all, or one without a part and an outline.
+fn no_board(ui: &egui::Ui, s: &mut AppState, canvas: Rect, empty: bool) {
     // The canvas is dark in both themes, so the words on it need their own ground.
     let t = Tokens::get(ui.ctx());
     egui::Area::new(egui::Id::unique("pcb_empty"))
@@ -972,6 +989,15 @@ fn no_board(ui: &egui::Ui, s: &mut AppState, canvas: Rect) {
                 .show(ui, |ui| {
                     ui.set_width(320.0);
                     ui.vertical_centered(|ui| {
+                        if empty {
+                            forms::heading(ui, "The board is empty");
+                            ui.label("Draw a schematic, then choose Update PCB there: its parts are placed here. The size of the board is on the right.");
+                            ui.add_space(Tokens::GAP);
+                            if forms::push_button(ui, "Go to the schematic", false) {
+                                s.go = Some(crate::state::Workspace::Schematic);
+                            }
+                            return;
+                        }
                         forms::heading(ui, "No board yet");
                         ui.label("Create it from the schematic: every part with a footprint is placed on it. Then set the size of the board on the right.");
                         ui.add_space(Tokens::GAP);

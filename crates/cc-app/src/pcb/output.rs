@@ -78,7 +78,7 @@ pub fn export(s: &mut AppState, id: &str) -> Result<String, String> {
     Ok(format!("Exported: {}", path.display()))
 }
 
-const FILES: [(&str, &str); 7] = [
+const FILES: [(&str, &str); 8] = [
     ("Gerber X2", "copper, mask, paste, silkscreen, outline"),
     ("Drill files", "plated and unplated holes"),
     ("Parts list", "BOM as CSV"),
@@ -86,16 +86,33 @@ const FILES: [(&str, &str); 7] = [
     ("PDF", "schematic and board"),
     ("Exchange", "IPC-2581, ODB++ and IPC-D-356 netlist"),
     ("KiCad PCB", "the board for other tools"),
+    ("3D board", "STEP for mechanical design"),
 ];
 /// Single files: the button, the command, and what the file is called after the name of the project.
-const SINGLE: [(&str, &str, &str); 6] = [
+const SINGLE: [(&str, &str, &str); 7] = [
     ("Gerber", "export.gerber", "-gerber"),
     ("IPC-2581", "export.ipc2581", ".xml"),
     ("ODB++ folder", "export.odb", "-odb"),
     ("ODB++ .tgz", "export.odb", "-odb.tgz"),
     ("IPC-D-356 netlist", "export.ipc356", ".ipc"),
     ("PDF", "export.pdf", ".pdf"),
+    ("STEP", "export.step", ".step"),
 ];
+/// The parts whose 3D model could not be read, as a sentence after the result.
+fn without_model(reply: &serde_json::Value) -> String {
+    let missing = reply["missing"].as_array().into_iter().flatten();
+    let mut names: Vec<_> = missing.filter_map(|m| m["designator"].as_str()).collect();
+    // `export.all` tells the same in words, among everything else it left out.
+    let left = reply["left_out"].as_array().into_iter().flatten();
+    names.extend(left.filter_map(|v| {
+        let text = v.as_str()?.strip_prefix("assembly/board.step: ")?;
+        Some(text.split_once(" is not in it")?.0)
+    }));
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(". Parts without a readable 3D model: {}", names.join(", "))
+}
 fn write(s: &mut AppState, form: &mut Form, go: Go) {
     let path = match form.folder.trim() {
         "" => folder(s),
@@ -132,13 +149,17 @@ fn write(s: &mut AppState, form: &mut Form, go: Go) {
         params["force"] = json!(go.force);
     }
     match s.session.execute(id, &params) {
-        Ok(_) if go.one.is_some() => {
+        Ok(v) if go.one.is_some() => {
             let to = params["path"].as_str().unwrap_or_default();
-            form.done = Some(format!("Written: {to}"));
+            form.done = Some(format!("Written: {to}{}", without_model(&v)));
         }
         Ok(v) => {
             let n = v["files"].as_array().map_or(0, Vec::len);
-            form.done = Some(format!("{n} files written to {}", path.display()));
+            form.done = Some(format!(
+                "{n} files written to {}{}",
+                path.display(),
+                without_model(&v)
+            ));
         }
         Err(e) => {
             let retry = match e.code.as_str() {
@@ -286,6 +307,17 @@ mod tests {
     fn names_are_safe() {
         assert_eq!(safe_name("../a/b"), "___a_b");
         assert_eq!(safe_name(""), "board");
+    }
+    #[test]
+    fn parts_without_a_model_are_named() {
+        assert_eq!(without_model(&json!({"missing": []})), "");
+        let text = without_model(&json!({"missing": [{"designator": "U1"}, {"designator": "J2"}]}));
+        assert!(text.ends_with("3D model: U1, J2"), "{text}");
+        let left = json!([
+            "fab/x: other",
+            "assembly/board.step: U3 is not in it, no file"
+        ]);
+        assert!(without_model(&json!({"left_out": left})).ends_with("3D model: U3"));
     }
     #[test]
     fn asks_before_it_writes_a_bad_board_or_over_files() {

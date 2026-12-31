@@ -117,17 +117,16 @@ pub(super) fn rows(
     let joined = |n: &&cc_net::Net| !n.wires.is_empty() || n.pins.len() > 1;
     let nets = d.nets.iter().filter(joined).map(|n| {
         let sel = selected.contains(&Item::Net(n.name.clone()));
-        (format!("net:{}", n.name.0), net_label(n), "net", 0, sel)
+        (
+            format!("net:{}", n.name.0),
+            cc_canvas::net_label(&n.name).to_owned(),
+            "net",
+            0,
+            sel,
+        )
     });
     group("g:nets", "Nets", "net", nets.collect());
     out
-}
-/// SPICE calls ground "0"; everybody else calls it GND.
-pub(super) fn net_label(n: &cc_net::Net) -> String {
-    match n.name.0.as_str() {
-        "0" => "GND (0)".into(),
-        name => name.into(),
-    }
 }
 /// Power symbols are only names of nets.
 pub(super) fn is_component(p: &Project, y: &Symbol) -> bool {

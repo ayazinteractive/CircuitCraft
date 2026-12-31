@@ -373,6 +373,6 @@ fn drawn_areas_become_zones_outlines_and_rules() {
 }
 
 pub(crate) mod hand;
-mod pictures;
+pub(crate) mod pictures;
 mod placing;
 mod sessions;

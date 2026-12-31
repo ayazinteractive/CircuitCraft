@@ -1,9 +1,8 @@
 //! Right dock: the properties of the selection, of the sheet, or what the active tool needs.
-use super::project::{is_component, net_label, select_symbol};
+use super::project::{is_component, select_symbol};
 use super::{Derived, Local, free_units, go_to, movable, number, place_rest, set_tool};
 use crate::parts_panel::{Chooser, chooser, web};
 use crate::state::AppState;
-use cc_look::Tokens;
 use cc_model::*;
 use cc_ui::shell::Tone;
 use cc_ui::tree::{self, Entry};
@@ -79,20 +78,6 @@ pub(super) fn show(ui: &mut Ui, s: &mut AppState, l: &mut Local, d: &Derived) {
             }
         });
 }
-/// A padded group of rows without a title.
-fn body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    let margin = egui::Margin {
-        left: Tokens::PAD as i8,
-        right: Tokens::PAD as i8,
-        top: 0,
-        bottom: 10,
-    };
-    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        add(ui);
-    });
-}
-
 // --- Tools ---
 fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
     let (title, label, how) = match tool {
@@ -118,7 +103,7 @@ fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
     };
     dock::title(ui, title, None);
     if let Some(part) = s.schematic.ghost_part.clone().filter(|_| tool == "place") {
-        body(ui, |ui| {
+        dock::rows(ui, |ui| {
             about_part(ui, &part);
             if s.schematic.ghost_unit > 0 {
                 let name = s.schematic.ghost_name.as_deref().unwrap_or("New");
@@ -128,7 +113,7 @@ fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
         });
     }
     if !label.is_empty() {
-        body(ui, |ui| {
+        dock::rows(ui, |ui| {
             // The next port needs a name too, so every new one gives the field the keyboard again.
             let made = (tool.to_string(), s.session.revision());
             let id = ui.scope_id().with("pending");
@@ -139,7 +124,7 @@ fn pending(ui: &mut Ui, s: &mut AppState, tool: &str) {
         });
     }
     dock::empty(ui, how, None);
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         if forms::push_button(ui, "Cancel", false) {
             set_tool(s, "select");
         }
@@ -150,7 +135,7 @@ fn annotate(ui: &mut Ui, s: &mut AppState, c: &mut Props) {
     let (all, across) = &mut c.annotate;
     let (mut scope, mut order) = (usize::from(*all), usize::from(*across));
     let mut act = None;
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         if forms::segmented_row(ui, "Number", &["Missing", "All"], &mut scope) {
             *all = scope == 1;
         }
@@ -163,7 +148,7 @@ fn annotate(ui: &mut Ui, s: &mut AppState, c: &mut Props) {
             "Every designator with a number changes. The board follows with the next Update PCB.";
         dock::note(ui, Tone::Warning, text);
     }
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         ui.horizontal(|ui| {
             for (text, main) in [("Annotate", true), ("Cancel", false)] {
                 if forms::push_button(ui, text, main) {
@@ -195,7 +180,7 @@ fn replace(ui: &mut Ui, s: &mut AppState, c: &mut Props) {
     dock::title(ui, "Find and replace", None);
     let (find, with, place) = &mut c.replace;
     let mut act = None;
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         forms::text_row(ui, "Find", find);
         // Enter in the last field does what the button does.
         if forms::text_row(ui, "Replace with", with)
@@ -294,7 +279,7 @@ fn several(ui: &mut Ui, items: &[Item]) {
         ("Sheets", count(|i| matches!(i, Item::Sheet(..)))),
         ("Texts and shapes", count(|i| matches!(i, Item::Shape(..)))),
     ];
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         for (what, n) in rows.into_iter().filter(|x| x.1 > 0) {
             forms::info_row(ui, what, &n.to_string());
         }
@@ -338,7 +323,7 @@ fn power(ui: &mut Ui, p: &Project, all: &[(SymbolId, &Symbol)]) {
     dock::title(ui, "Power port", count);
     let net = |y: &Symbol| p.parts.get(&y.part).map_or("", |x| &x.name);
     let net = shared(all.iter().map(|x| net(x.1))).unwrap_or("Mixed");
-    body(ui, |ui| forms::info_row(ui, "Net", net));
+    dock::rows(ui, |ui| forms::info_row(ui, "Net", net));
     dock::empty(
         ui,
         "Every power port with this name is the same net, on all sheets.",
@@ -371,7 +356,7 @@ fn components(
         dock::note(ui, Tone::Plain, &text);
     }
     let part = shared(all.iter().map(|x| x.1.part)).and_then(|id| Some((id, p.parts.get(&id)?)));
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         if let Some(y) = one {
             let mut name = y.designator.clone();
             if forms::text_row(ui, "Designator", &mut name) && name != y.designator {
@@ -566,8 +551,8 @@ fn fields(
     }
     ui.push_id("new field", |ui| {
         let (key, value) = &mut c.field;
-        forms::text_row(ui, "New field", key);
-        let entered = forms::text_row(ui, "Its value", value)
+        forms::text_row(ui, "Field name", key);
+        let entered = forms::text_row(ui, "Field value", value)
             && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let ready = !key.trim().is_empty() && !value.trim().is_empty();
         let add = ui.add_enabled_ui(ready, |ui| forms::push_button(ui, "Add field", false));
@@ -720,7 +705,7 @@ fn wire(ui: &mut Ui, s: &mut AppState, d: &Derived, net: &cc_net::Net, items: &[
     let name = |w: &WireId| Some((*w, wires?.get(w)?.net_name.clone()?));
     let label = here.iter().find_map(name);
     let at = label.or_else(|| Some((*here.first()?, String::new())));
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         match at {
             Some((wire, old)) => {
                 let mut now = old.clone();
@@ -729,10 +714,10 @@ fn wire(ui: &mut Ui, s: &mut AppState, d: &Derived, net: &cc_net::Net, items: &[
                     s.run("net.rename", q);
                 }
                 if old.is_empty() {
-                    forms::info_row(ui, "Known as", &net_label(net));
+                    forms::info_row(ui, "Known as", cc_canvas::net_label(&net.name));
                 }
             }
-            None => forms::info_row(ui, "Name", &net_label(net)),
+            None => forms::info_row(ui, "Name", cc_canvas::net_label(&net.name)),
         }
         forms::info_row(ui, "Wires", &net.wires.len().to_string());
     });
@@ -776,7 +761,7 @@ fn child(ui: &mut Ui, s: &mut AppState, p: &Project, on: SheetId, id: SheetId) {
         return;
     };
     dock::title(ui, "Child sheet", None);
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         let mut name = sheet.name.clone();
         if forms::text_row(ui, "Name", &mut name) && name.trim() != sheet.name {
             s.run(
@@ -829,7 +814,7 @@ fn shape(ui: &mut Ui, s: &mut AppState, p: &Project, sheet: SheetId, id: ShapeId
         DrawingKind::Poly(_) => "Polygon",
     };
     dock::title(ui, title, None);
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         if let DrawingKind::Text {
             text, height, rot, ..
         } = &mut new.kind
@@ -871,7 +856,7 @@ fn document(ui: &mut Ui, s: &mut AppState, p: &Project) {
         return;
     };
     dock::title(ui, "Sheet", None);
-    body(ui, |ui| {
+    dock::rows(ui, |ui| {
         let mut name = sheet.name.clone();
         if forms::text_row(ui, "Name", &mut name) && name.trim() != sheet.name {
             s.run(

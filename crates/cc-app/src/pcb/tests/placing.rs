@@ -136,7 +136,7 @@ fn new_parts_are_placed_by_hand_and_by_the_program() {
     left::open(&mut h.s, left::Shown::Components);
     h.wait(2);
     let n = h.board().footprints.len();
-    assert!(h.sees(&format!("Not on the board: {n}")), "{}", h.all());
+    assert!(h.sees(&format!("Not on the board ({n})")), "{}", h.all());
     h.shot("place_1_new");
     h.press("Place one by one");
     let first = footprints(&h.s)[0];

@@ -237,8 +237,8 @@ impl Draw {
         if room.min_elem() < LABEL_ROOM || !self.r.expand(room.max_elem()).contains(q) {
             return;
         }
-        let net = f.nets.get(&pad.number).map_or("", |n| n.0.as_str());
-        let two = !net.is_empty() && room.y >= 2.0 * LABEL_ROOM;
+        let net = f.nets.get(&pad.number).map_or("", crate::net_label);
+        let two = !net.is_empty() && room.y >= 2.5 * LABEL_ROOM;
         let line = |text: &str, dy: f32, most: f32| {
             let fit = room.x * 0.9 / (0.62 * text.chars().count().max(1) as f32);
             let size = most.min(fit).min(16.0);
@@ -316,7 +316,11 @@ impl Draw {
                     let c = tint(c, &z.net);
                     match (fresh, is_teardrop(z)) {
                         (true, true) => self.area(&v, c),
-                        (true, false) => self.fill(&v, c.gamma_multiply(0.35)),
+                        // A bright plane would drown everything on it.
+                        (true, false) => {
+                            let hot = z.net.as_ref().is_some_and(|n| hot.contains(&n));
+                            self.fill(&v, c.gamma_multiply(if hot { 0.22 } else { 0.35 }));
+                        }
                         (false, _) => self.fill(&v, c.gamma_multiply(0.1)),
                     }
                 }
@@ -349,7 +353,7 @@ impl Draw {
                 .flat_map(|f| f.footprint.pads.iter().map(move |q| (f, q)))
             {
                 let Some(d) = &q.drill else { continue };
-                if d.plated {
+                if !cc_fab::common::bare_hole(q) {
                     self.pad(f, q, tint(self.e.pad, &net_of(f, q)));
                 }
                 let hole = Pad {
@@ -453,7 +457,9 @@ impl Draw {
             return;
         };
         let font = FontId::monospace(size);
-        let text = self.p.layout_no_wrap(net.0.clone(), font, Color32::WHITE);
+        let text = self
+            .p
+            .layout_no_wrap(crate::net_label(net).to_owned(), font, Color32::WHITE);
         if from.distance(*to) < text.size().x + 12.0 {
             return;
         }

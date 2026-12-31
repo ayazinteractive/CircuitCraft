@@ -11,10 +11,10 @@ pub const ALIGN: [(&str, &str); 8] = [
     ("right", "Align right"),
     ("top", "Align top"),
     ("bottom", "Align bottom"),
-    ("center_x", "Align centres, one above the other"),
-    ("center_y", "Align centres, side by side"),
-    ("distribute_x", "Same space from left to right"),
-    ("distribute_y", "Same space from top to bottom"),
+    ("center_x", "Align horizontal centers"),
+    ("center_y", "Align vertical centers"),
+    ("distribute_x", "Distribute horizontally"),
+    ("distribute_y", "Distribute vertically"),
 ];
 const TURNS: [&str; 4] = ["0°", "90°", "180°", "270°"];
 
@@ -71,10 +71,10 @@ fn board_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
         tools::refill(ui, s);
     }
     dock::section(ui, "Size", |ui| {
-        tools::outline_size(ui, s, b);
         if cc_canvas::board::outline_size(b).is_none() {
             dock::note(ui, Tone::Warning, "The board has no outline yet.");
         }
+        tools::outline_size(ui, s, b);
         if forms::push_button(ui, "Draw outline", false) {
             action(s, "tool.outline");
         }
@@ -95,7 +95,7 @@ fn board_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
     });
     dock::section(ui, "Setup", |ui| {
         ui.horizontal_wrapped(|ui| {
-            for (text, id) in [("Rules", "window.rules"), ("Stackup", "window.stackup")] {
+            for (text, id) in [("Rules", "window.rules"), ("Layer stack", "window.stackup")] {
                 if forms::push_button(ui, text, false) {
                     action(s, id);
                 }
@@ -211,7 +211,7 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
         None => dock::title(ui, "Parts", Some(all.len())),
     }
     let locked = same(all.iter().map(|x| x.1.locked));
-    dock::section(ui, "Part", |ui| {
+    dock::rows(ui, |ui| {
         if let Some((_, f)) = one
             && let Some((y, id)) = symbol(f).zip(f.symbol)
         {
@@ -284,7 +284,7 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
             }
         });
         lock_row(ui, s, locked);
-        forms::check_row(ui, "Tracks follow  (Alt: not)", &mut s.prefs.drag_tracks);
+        forms::check_row(ui, "Tracks follow the part", &mut s.prefs.drag_tracks);
     });
     if all.len() > 1 {
         align_section(ui, s);
@@ -295,7 +295,7 @@ fn part_panel(ui: &mut Ui, s: &mut AppState, b: &Board) {
                 if q.number.is_empty() {
                     continue;
                 }
-                let net = f.nets.get(&q.number).map_or("not connected", |n| &n.0);
+                let net = f.nets.get(&q.number).map_or("not connected", net_label);
                 forms::info_row(ui, &q.number, net);
             }
             if f.footprint.pads.len() > 64 {
@@ -320,7 +320,7 @@ fn track_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
     let net = same(all.iter().map(|t| t.net.clone()));
     let (mut width, mut net_now) = (same(all.iter().map(|t| t.width)), net.clone().flatten());
     let mut layer = same(all.iter().map(|t| t.layer)).unwrap_or(LayerId(u16::MAX));
-    dock::section(ui, "Track", |ui| {
+    dock::rows(ui, |ui| {
         let mut change = false;
         ui.add_enabled_ui(locked == Some(false) && !arcs, |ui| {
             change |= length_row(ui, "Width", &mut width) && width.is_some_and(|w| w.0 > 0);
@@ -355,9 +355,9 @@ fn track_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
             ui.label("Arcs keep their width, layer and net.");
         }
         let len: f64 = all.iter().map(|t| seg_length(&t.seg)).sum();
-        forms::info_row(ui, "Length", &mm(Nm(len.round() as i64)));
+        forms::info_row(ui, "Length", &length(Nm(len.round() as i64)));
         if let Some(n) = net.flatten() {
-            forms::info_row(ui, "Net length", &mm(net_length(b, &n)));
+            forms::info_row(ui, "Net length", &length(net_length(b, &n)));
         }
         lock_row(ui, s, locked);
         if s.board.selected.len() == sel.len() && forms::push_button(ui, "Select net", false) {
@@ -369,12 +369,12 @@ fn track_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
 fn via_panel(ui: &mut Ui, b: &Board, id: ViaId, s: &mut AppState) {
     let Some(v) = b.vias.get(&id) else { return };
     dock::title(ui, "Via", None);
-    dock::section(ui, "Via", |ui| {
+    dock::rows(ui, |ui| {
         let layer = |id| {
             let l = b.layers.iter().find(|l| l.id == id);
             l.map_or("?", |l| l.name.as_str())
         };
-        forms::info_row(ui, "Net", v.net.as_ref().map_or("—", |n| &n.0));
+        forms::info_row(ui, "Net", v.net.as_ref().map_or("—", net_label));
         forms::info_row(ui, "Diameter", &mm(v.size));
         forms::info_row(ui, "Drill", &mm(v.drill));
         forms::info_row(
@@ -394,7 +394,7 @@ fn zone_panel(ui: &mut Ui, s: &mut AppState, b: &Board, id: ZoneId) {
     let (mut net, mut layers) = (z.net.clone(), z.layers.clone());
     let mut priority = Some(f64::from(z.priority));
     let mut hit = false;
-    dock::section(ui, "Zone", |ui| {
+    dock::rows(ui, |ui| {
         if !z.keepout {
             hit |= net_row(ui, "Net", &mut net);
             hit |= forms::number_row(ui, "Priority", &mut priority, "");
@@ -443,7 +443,7 @@ fn shape_panel(ui: &mut Ui, s: &mut AppState, b: &Board, id: ShapeId) {
         }
         hit
     };
-    dock::section(ui, name, |ui| {
+    dock::rows(ui, |ui| {
         match &mut d.kind {
             DrawingKind::Text {
                 at,
@@ -471,7 +471,7 @@ fn shape_panel(ui: &mut Ui, s: &mut AppState, b: &Board, id: ShapeId) {
                 hit |= point(ui, "End X", "End Y", b);
             }
             DrawingKind::Circle { c, r } => {
-                hit |= point(ui, "Centre X", "Centre Y", c);
+                hit |= point(ui, "Center X", "Center Y", c);
                 let mut v = Some(*r);
                 if length_row(ui, "Radius", &mut v) {
                     *r = v.unwrap_or(*r);
@@ -499,8 +499,8 @@ fn shape_panel(ui: &mut Ui, s: &mut AppState, b: &Board, id: ShapeId) {
 }
 
 fn net_panel(ui: &mut Ui, s: &mut AppState, b: &Board, n: &NetName) {
-    dock::title(ui, &n.0, None);
-    dock::section(ui, "Net", |ui| {
+    dock::title(ui, net_label(n), None);
+    dock::rows(ui, |ui| {
         let p = s.session.project();
         let class = p.classes.values().find(|c| c.nets.contains(n));
         forms::info_row(ui, "Class", class.map_or("none", |c| &c.name));
@@ -508,7 +508,7 @@ fn net_panel(ui: &mut Ui, s: &mut AppState, b: &Board, n: &NetName) {
         forms::info_row(ui, "Pads", &pads.filter(|x| *x == n).count().to_string());
         let vias = b.vias.values().filter(|v| v.net.as_ref() == Some(n));
         forms::info_row(ui, "Vias", &vias.count().to_string());
-        forms::info_row(ui, "Track length", &mm(net_length(b, n)));
+        forms::info_row(ui, "Track length", &length(net_length(b, n)));
         let open = local(|l| {
             let known = l.check.is_current(s.session.project());
             known.then(|| l.open.get(n).copied().unwrap_or(0))
@@ -538,7 +538,7 @@ fn net_panel(ui: &mut Ui, s: &mut AppState, b: &Board, n: &NetName) {
 
 fn mixed_panel(ui: &mut Ui, s: &mut AppState, b: &Board, sel: &[Item]) {
     dock::title(ui, "Selection", Some(sel.len()));
-    dock::section(ui, "Contents", |ui| {
+    dock::rows(ui, |ui| {
         for (label, is) in [
             (
                 "Parts",

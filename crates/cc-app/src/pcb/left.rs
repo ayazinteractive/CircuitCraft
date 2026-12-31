@@ -5,7 +5,7 @@ use cc_canvas::board;
 use cc_look::{Tokens, fonts, icons};
 use cc_model::*;
 use cc_ui::{dock, forms, shell::Tone};
-use egui::{Align2, Color32, Rect, Response, ScrollArea, Sense, Ui, WidgetInfo, pos2, vec2};
+use egui::{Color32, Rect, Response, ScrollArea, Sense, Ui, WidgetInfo, pos2, vec2};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -86,9 +86,14 @@ fn row(ui: &mut Ui, r: &Row) -> (Response, bool) {
         right -= 24.0;
     }
     if !r.end.is_empty() {
-        let at = pos2(right, y);
-        let used = p.text(at, Align2::RIGHT_CENTER, r.end, fonts::body(), t.text_dim);
-        right = used.left() - Tokens::GAP;
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(r.end.into(), fonts::body(), t.text_dim);
+        // The name comes first.
+        job.wrap = egui::text::TextWrapping::truncate_at_width((right - x).max(0.0) * 0.7);
+        let text = p.layout_job(job);
+        right -= text.size().x;
+        p.galley(pos2(right, y - text.size().y / 2.0), text, t.text_dim);
+        right -= Tokens::GAP;
     }
     let ink = if r.dim { t.text_dim } else { t.text };
     let mut job = egui::text::LayoutJob::simple_singleline(r.label.into(), fonts::body(), ink);
@@ -165,15 +170,13 @@ fn layers(ui: &mut Ui, s: &mut AppState, b: &Board) {
         .id_salt("pcb_layers")
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            dock::section(ui, "Copper", |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
+            dock::list_section(ui, "Copper", |ui| {
                 b.layers
                     .iter()
                     .filter(copper)
                     .for_each(|l| one(ui, s, l, true));
             });
-            dock::section(ui, "Other layers", |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
+            dock::list_section(ui, "Other layers", |ui| {
                 // KiCad boards bring dozens of user layers; an empty one has nothing to show or hide.
                 let drawn: std::collections::BTreeSet<LayerId> = b
                     .outline
@@ -195,7 +198,10 @@ fn layers(ui: &mut Ui, s: &mut AppState, b: &Board) {
             dock::section(ui, "View", |ui| {
                 forms::check_row(
                     ui,
-                    "Active copper layer only  (Shift+S)",
+                    &format!(
+                        "Active copper layer only   {}",
+                        cc_ui::shell::keycap("Shift+S")
+                    ),
                     &mut s.board.single,
                 );
                 forms::check_row(ui, "Grid", &mut s.prefs.board_grid);
@@ -209,15 +215,17 @@ fn unplaced(ui: &mut Ui, s: &mut AppState, b: &Board) {
     if all.is_empty() {
         return;
     }
-    dock::section(ui, &format!("Not on the board: {}", all.len()), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if forms::push_button(ui, "Place one by one", true) {
-                super::action(s, "tool.place");
-            }
-            if forms::push_button(ui, "Arrange", false) {
-                s.board.selected.clear();
-                super::action(s, "board.arrange");
-            }
+    dock::list_section(ui, &format!("Not on the board ({})", all.len()), |ui| {
+        dock::rows(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if forms::push_button(ui, "Place one by one", true) {
+                    super::action(s, "tool.place");
+                }
+                if forms::push_button(ui, "Arrange", false) {
+                    s.board.selected.clear();
+                    super::action(s, "board.arrange");
+                }
+            });
         });
         let room = (all.len() as f32 * Tokens::ROW).min(168.0);
         ui.allocate_ui(vec2(ui.available_width(), room), |ui| {
@@ -226,12 +234,11 @@ fn unplaced(ui: &mut Ui, s: &mut AppState, b: &Board) {
                     return;
                 };
                 let t = Tokens::get(ui.ctx());
-                // Without the library, and only as much as fits next to the name.
+                // Without the library.
                 let kind = f.footprint.name.rsplit(':').next().unwrap_or("");
-                let kind: String = kind.chars().take(18).collect();
                 let r = Row {
                     label: &f.designator,
-                    end: &kind,
+                    end: kind,
                     icon: Some(("component", t.text_dim)),
                     selected: s.board.selected.contains(&Item::Footprint(all[i])),
                     ..Default::default()

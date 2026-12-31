@@ -396,10 +396,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
         title: title.into(),
         buttons,
     };
-    let d = l.drafts.last();
     let tool = |id, label, icon, t| button(id, label, icon, true, l.tool == t);
-    let undo = d.is_some_and(|d| !d.undo.is_empty());
-    let redo = d.is_some_and(|d| !d.redo.is_empty());
     let form = |id, label, icon, on| button(id, label, icon, true, on);
     let array = |pads| matches!(&l.panel, Panel::Array(a) if a.pads == pads);
     let import = matches!(l.panel, Panel::Import(_));
@@ -412,17 +409,23 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                 "Part",
                 vec![
                     button("part.new", "New part", "new", true, false),
-                    button("part.duplicate", "Duplicate", "layer", true, false),
-                    form("part.import", "Import KiCad", "folder", import),
+                    button("part.duplicate", "Duplicate", "duplicate", true, false),
+                    form("part.import", "Import KiCad file", "import", import),
                     button("part.save", "Save", "save", true, false),
-                    button("part.place", "Place in the schematic", "part", true, false),
+                    button(
+                        "part.place",
+                        "Place in the schematic",
+                        "schematic",
+                        true,
+                        false,
+                    ),
                 ],
             ),
             section(
                 "Pins and pads",
                 vec![
                     button("part.pin", "Add pin", "pin", true, false),
-                    form("part.pins", "Add several pins", "port", array(false)),
+                    form("part.pins", "Add several pins", "ic", array(false)),
                     button("part.pad", "Add pad", "pad", true, false),
                     form("part.pads", "Add several pads", "grid", array(true)),
                     form("part.wizard", "Footprint wizard", "footprint", wizard),
@@ -449,8 +452,6 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
             section(
                 "Edit",
                 vec![
-                    button("edit.undo", "Undo", "undo", undo, false),
-                    button("edit.redo", "Redo", "redo", redo, false),
                     button("part.rotate", "Rotate", "rotate", turns, false),
                     button("part.delete", "Delete", "delete", l.sel.is_some(), false),
                 ],

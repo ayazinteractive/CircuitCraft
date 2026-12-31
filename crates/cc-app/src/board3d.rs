@@ -27,9 +27,9 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
         sec(
             "Camera",
             vec![
-                b("view.front", "Front", "pcb", false),
-                b("view.back", "Back", "flip", false),
-                b("view.isometric", "Isometric", "layer", false),
+                b("view.front", "Front", "front", false),
+                b("view.back", "Back", "back", false),
+                b("view.isometric", "Isometric", "view3d", false),
                 b("view.fit", "Fit", "fit", false),
             ],
         ),
@@ -98,13 +98,24 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let mask = MaskColor::ALL.get(s.prefs.mask);
     s.board3d.mask = mask.unwrap_or(&MaskColor::ALL[0]).0;
     s.board3d.transparent = s.prefs.transparent;
+    let missing = match &p.board {
+        None => Some("No board yet. Create one in the PCB workspace, then it is shown here."),
+        Some(b) if !has_outline(b) => {
+            Some("The board has no outline yet. Set its size in the PCB workspace.")
+        }
+        _ => None,
+    };
+    if missing.is_some() {
+        // The canvas does not run, so what it said about the board before would stay.
+        s.board3d.size = [0.0; 3];
+        s.board3d.notes.clear();
+    }
     status(ui, s, p.board.as_ref());
     dock::right(ui, "view3d_right", |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| settings(ui, s, p.board.as_ref()));
     });
-    if p.board.is_none() {
+    if let Some(text) = missing {
         let t = Tokens::get(ui.ctx());
-        let text = "No board yet. Create one in the PCB workspace, then it is shown here.";
         let font = egui::FontId::proportional(Tokens::BODY);
         let at = ui.available_rect_before_wrap().center();
         ui.painter()
@@ -113,6 +124,9 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     }
     s.board3d.locate = Some(cc_library::model_file);
     cc_canvas::board3d::show(ui, &p, &mut s.board3d);
+}
+fn has_outline(b: &Board) -> bool {
+    cc_canvas::board::outline_size(b).is_some()
 }
 fn copper(b: &Board) -> usize {
     let copper = b.layers.iter().filter(|l| l.kind == LayerKind::Copper);
@@ -162,19 +176,12 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
 fn settings(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
     dock::title(ui, "3D view", None);
     let mut open = false;
-    let pad = egui::Margin {
-        left: Tokens::PAD as i8,
-        right: Tokens::PAD as i8,
-        top: 0,
-        bottom: 12,
-    };
-    egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
+    dock::rows(ui, |ui| {
         let names = MaskColor::ALL.map(|m| m.1);
         forms::choice_row(ui, "Solder mask", &names, &mut s.prefs.mask);
         forms::check_row(ui, "Show parts", &mut s.board3d.show_parts);
         forms::check_row(ui, "Transparent board", &mut s.prefs.transparent);
-        if cfg!(target_os = "macos") && b.is_some() {
+        if cfg!(target_os = "macos") && b.is_some_and(has_outline) {
             ui.add_space(8.0);
             open = forms::push_button(ui, "Open in SolidCraft", true);
         }

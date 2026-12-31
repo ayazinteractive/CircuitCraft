@@ -9,7 +9,7 @@ use cc_look::Tokens;
 use cc_model::*;
 use cc_ui::dock;
 use cc_ui::forms::{
-    check_row, choice_row, info_row, number_row, push_button, segmented_row, text_row,
+    check_row, choice_row, figure_row, info_row, number_row, push_button, segmented_row, text_row,
 };
 use cc_ui::shell::Tone;
 use egui::{Key, TextEdit, Ui};
@@ -110,7 +110,7 @@ fn code(ui: &mut Ui, label: &str, value: &mut String) -> bool {
     if focus && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter)) {
         ui.memory_mut(|m| m.surrender_focus(id));
     }
-    let edge = if focus { tk.accent } else { tk.control_border };
+    let edge = if focus { tk.accent } else { tk.field_border };
     let r = egui::Frame::NONE
         .fill(tk.control_fill)
         .stroke(egui::Stroke::new(1.0, edge))
@@ -670,7 +670,7 @@ fn array_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut a: Array) {
 }
 fn span_row(ui: &mut Ui, label: &str, v: &mut wizard::Span, notice: &mut Option<String>) {
     let mut text = wizard::span_text(*v);
-    if text_row(ui, label, &mut text) {
+    if figure_row(ui, label, &mut text) {
         match wizard::parse_span(&text) {
             Some(x) => *v = x,
             None => {
@@ -749,7 +749,7 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
         match &built {
             Ok(f) => {
                 if let Some(pad) = f.pads.first() {
-                    let size = format!("{} x {} mm", pad.size.x.to_mm(), pad.size.y.to_mm());
+                    let size = format!("{} × {} mm", pad.size.x.to_mm(), pad.size.y.to_mm());
                     info_row(ui, "Pad size", &size);
                 }
                 ui.weak("Pad sizes follow IPC-7351B, nominal density. Compare with the datasheet.");

@@ -11,7 +11,7 @@ fn palette() -> [Color32; 8] {
     [a, b, c, d, f, g, t.success, t.warning]
 }
 const NAMES: [&str; 8] = [
-    "Colour 1", "Colour 2", "Colour 3", "Colour 4", "Colour 5", "Colour 6", "Colour 7", "Colour 8",
+    "Color 1", "Color 2", "Color 3", "Color 4", "Color 5", "Color 6", "Color 7", "Color 8",
 ];
 fn class_of<'a>(p: &'a Project, n: &NetName) -> Option<&'a NetClass> {
     p.classes.values().find(|c| c.nets.contains(n))
@@ -61,7 +61,7 @@ fn swatches(ui: &mut Ui, now: &mut Option<usize>) {
         for i in 0..=NAMES.len() {
             let pick = i.checked_sub(1);
             let (rect, r) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-            let name = pick.map_or("Layer colours", |i| NAMES[i]);
+            let name = pick.map_or("Layer colors", |i| NAMES[i]);
             let on = *now == pick;
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             let c = pick.map_or(t.panel, |i| palette()[i]);
@@ -91,7 +91,7 @@ pub fn sections(ui: &mut Ui, s: &mut AppState, b: &Board, n: &NetName) {
     dock::section(ui, "On the board", |ui| {
         let mut look = s.prefs.nets.get(&n.0).copied().unwrap_or_default();
         let was = look;
-        ui.label("Colour of this net");
+        ui.label("Color of this net");
         swatches(ui, &mut look.color);
         let mut lines = !look.hide;
         forms::check_row(ui, "Show missing connections", &mut lines);
@@ -103,7 +103,7 @@ pub fn sections(ui: &mut Ui, s: &mut AppState, b: &Board, n: &NetName) {
             let key = class_key(c);
             let mut look = s.prefs.nets.get(&key).copied().unwrap_or_default();
             let was = look;
-            ui.label(format!("Colour of class {}", c.name));
+            ui.label(format!("Color of class {}", c.name));
             swatches(ui, &mut look.color);
             if look != was {
                 change(s, &key, look);
@@ -141,7 +141,7 @@ fn lengths(
         let target = limit.map_or(most, |l| l.0.max(most.min(l.1)));
         forms::info_row(ui, "Together", &name);
         let why = if limit.is_some() { "" } else { " (longest)" };
-        forms::info_row(ui, "Target", &format!("{}{why}", mm(target)));
+        forms::info_row(ui, "Target", &format!("{}{why}", length(target)));
         let rows: Vec<Vec<String>> = long
             .iter()
             .map(|(n, l)| {
@@ -151,7 +151,7 @@ fn lengths(
                 } else {
                     format!("{:+.2}", d as f64 / 1e6)
                 };
-                vec![n.0.clone(), format!("{:.2}", l.to_mm()), d]
+                vec![net_label(n).into(), format!("{:.2}", l.to_mm()), d]
             })
             .collect();
         let col = |title, share, number| table::Column {
@@ -188,7 +188,7 @@ pub fn list(ui: &mut Ui, s: &mut AppState, b: &Board, filter: &str) {
             }
         }
         let class = |n: &NetName| class_of(&p, n).map_or("", |c| c.name.as_str());
-        let hit = |n: &&NetName| left::matches(filter, &format!("{} {}", n.0, class(n)));
+        let hit = |n: &&NetName| left::matches(filter, &format!("{} {}", net_label(n), class(n)));
         let mut found: Vec<NetName> = nets.iter().filter(hit).cloned().collect();
         // What is left to do comes first.
         found.sort_by_key(|n| std::cmp::Reverse(open.get(n).copied().unwrap_or(0)));
@@ -198,10 +198,10 @@ pub fn list(ui: &mut Ui, s: &mut AppState, b: &Board, filter: &str) {
             let open = open.get(n).copied().unwrap_or(0).to_string();
             // The class takes the room of the decimals.
             if p.classes.is_empty() {
-                vec![n.0.clone(), pads, format!("{mm:.1}"), open]
+                vec![net_label(n).into(), pads, format!("{mm:.1}"), open]
             } else {
                 let class = class(n).to_string();
-                vec![n.0.clone(), class, pads, format!("{mm:.0}"), open]
+                vec![net_label(n).into(), class, pads, format!("{mm:.0}"), open]
             }
         };
         let rows = found.iter().map(row).collect();

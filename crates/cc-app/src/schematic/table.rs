@@ -674,6 +674,7 @@ fn bar(ui: &mut Ui, t: &mut Table, s: &mut AppState) {
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_width(200.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 for c in t.columns.iter().filter(|c| c.kind != Kind::Designator) {
                     let mut on = !t.view.hidden.contains(&c.title);
@@ -764,8 +765,16 @@ fn notes(ui: &mut Ui, t: &Table, s: &mut AppState) {
     };
     let (footprint, number) = (gaps("Footprint"), gaps("Part number"));
     if footprint + number > 0 {
+        let count = |n: usize, what: &str| match n {
+            0 => None,
+            1 => Some(format!("1 part has no {what}")),
+            n => Some(format!("{n} parts have no {what}")),
+        };
+        let open = [count(footprint, "footprint"), count(number, "part number")];
+        let open: Vec<_> = open.into_iter().flatten().collect();
         let text = format!(
-            "Without a footprint: {footprint}. Fitted without a part number: {number}. Filter for \"missing\" to see them."
+            "{}. Type \"missing\" in the filter to see them.",
+            open.join(", ")
         );
         dock::note(ui, Tone::Warning, &text);
     }
@@ -779,7 +788,7 @@ fn footer(ui: &mut Ui, t: &Table, area: Rect) {
     let (rows, columns) = t.selection();
     let parts: usize = t.down.iter().map(|r| t.rows[*r].parts).sum();
     let left = format!(
-        "{} rows, {parts} parts. Selected: {} x {}",
+        "{} rows, {parts} parts. Selected: {} × {}",
         t.down.len(),
         rows.len(),
         columns.len()
@@ -1003,7 +1012,7 @@ fn cells(ui: &mut Ui, t: &mut Table, s: &mut AppState, grid: Id) {
                 }
                 let differs = variant
                     .is_some_and(|v| row.symbols.iter().any(|y| changed(v, y, &t.columns[*c])));
-                paint(ui, rect, &t.columns[*c], row, &row.cells[*c], differs, on);
+                paint(ui, rect, &t.columns[*c], row, &row.cells[*c], differs);
             }
             let y = origin.y + (i + 1) as f32 * Tokens::ROW;
             ui.painter()
@@ -1080,7 +1089,7 @@ fn line(ui: &Ui, rect: Rect, left: f32, text: &str, font: FontId, ink: egui::Col
     ui.painter().galley(at, galley, ink);
     size.x
 }
-fn paint(ui: &Ui, rect: Rect, c: &Column, row: &Row, text: &str, differs: bool, on: bool) {
+fn paint(ui: &Ui, rect: Rect, c: &Column, row: &Row, text: &str, differs: bool) {
     let tk = Tokens::get(ui.ctx());
     if differs {
         let at = pos2(rect.right() - 7.0, rect.center().y);
@@ -1100,12 +1109,7 @@ fn paint(ui: &Ui, rect: Rect, c: &Column, row: &Row, text: &str, differs: bool, 
         if row.fitted {
             cc_look::icons::paint(ui, mark.shrink(1.5), "check", tk.on_accent);
         }
-        line(ui, rect, 30.0, text, fonts::body(), ink);
     } else if text.is_empty() && missing(c, row) {
-        if !on {
-            ui.painter()
-                .rect_filled(rect.shrink(1.0), 0.0, tk.warning.gamma_multiply(0.12));
-        }
         line(ui, rect, 8.0, MISSING, fonts::body(), tk.warning);
     } else {
         let mono = matches!(c.kind, Kind::Quantity) || c.title == "Value";

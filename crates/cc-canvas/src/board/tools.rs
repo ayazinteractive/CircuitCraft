@@ -3,6 +3,7 @@ use super::edge::arc_on;
 use super::geometry::*;
 use super::slide::{slide_track, slide_via};
 use super::{Drag, Event, State};
+use crate::net_label;
 use cc_geom::dist;
 use cc_model::*;
 use egui::{Key, PointerButton};
@@ -100,12 +101,12 @@ pub(super) fn run(
             }
             hint.push(match s.nets.len() {
                 0 => "Click a pad of the first net".into(),
-                1 => format!("{}: click a pad of the second net", s.nets[0].0),
+                1 => format!("{}: click a pad of the second net", net_label(&s.nets[0])),
                 _ if s.draft.is_empty() => "Click where the pair starts".into(),
                 _ => format!(
                     "{} / {}   {}",
-                    s.nets[0].0,
-                    s.nets[1].0,
+                    net_label(&s.nets[0]),
+                    net_label(&s.nets[1]),
                     mm(s.track_path().map_or(0.0, |v| path_length(&v)))
                 ),
             });
@@ -124,7 +125,7 @@ pub(super) fn run(
                 out.push(Event::Via(to));
             }
             hint.push("Click to place a via".into());
-            hint.extend(s.hover_net.iter().map(|n| n.0.clone()));
+            hint.extend(s.hover_net.iter().map(|n| net_label(n).to_owned()));
         }
         "text" | "hole" => {
             if let Some((_, to)) = click {
@@ -339,7 +340,11 @@ fn track(b: &Board, s: &mut State, raw: Pt, to: Pt, double: bool, tol: f64, out:
         if let (Some(n), Some((_, Some(other)))) = (&net, copper_at(b, raw, s.active, tol))
             && *n != other
         {
-            let text = format!("That copper is on net {}, this track on {}", other.0, n.0);
+            let text = format!(
+                "That copper is on net {}, this track on {}",
+                net_label(&other),
+                net_label(n)
+            );
             out.push(Event::Refused(text));
             return;
         }
@@ -375,7 +380,7 @@ fn track_hint(b: &Board, s: &State) -> Vec<String> {
         return vec!["Click a pad or track to start".into()];
     };
     let net = s.track_net(b);
-    let name = net.as_ref().map_or("No net", |n| n.0.as_str());
+    let name = net.as_ref().map_or("No net", net_label);
     let width = if s.width.0 > 0 {
         format!("   {} mm", s.width.to_mm())
     } else {
@@ -592,7 +597,7 @@ fn shape(s: &mut State, to: Pt, double: bool, out: &mut Vec<Event>) {
 fn shape_hint(s: &State) -> Vec<String> {
     let Some((a, to)) = s.draft.first().zip(s.cursor.as_ref()) else {
         return vec![match s.tool.as_str() {
-            "circle" => "Click the centre".into(),
+            "circle" => "Click the center".into(),
             _ => "Click the first point".into(),
         }];
     };

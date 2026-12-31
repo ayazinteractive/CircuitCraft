@@ -47,6 +47,8 @@ impl Tokens {
     pub const HEADER: f32 = 40.0;
     /// Height of a row in a list.
     pub const ROW: f32 = 24.0;
+    /// Height of a row in a menu.
+    pub const MENU_ROW: f32 = 26.0;
     /// Width of the label column in a property row.
     pub const LABEL: f32 = 88.0;
     pub const RADIUS: u8 = 5;
@@ -118,6 +120,13 @@ impl Tokens {
             grid: h(0xe6e8ec),
             grid_major: h(0xd2d6dc),
         }
+    }
+    /// Rows of a menu lie close together, like those of a dropdown. Call it first in every menu.
+    pub fn menu(ui: &mut egui::Ui) {
+        let s = ui.spacing_mut();
+        s.item_spacing.y = 0.0;
+        s.interact_size.y = Self::MENU_ROW;
+        s.button_padding.x = Self::GAP;
     }
     /// The active theme, set by `apply`; dark if it was never set.
     pub fn get(ctx: &egui::Context) -> Self {

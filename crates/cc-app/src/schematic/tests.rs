@@ -409,7 +409,7 @@ fn fitted_and_new_fields_are_set() {
     let texts = click(&ctx, &mut s, find(&texts, "Fitted"));
     assert!(!fitted(symbol(&s, 2)), "{:?}", s.notice);
     // Labels are in the left third of the row, the field is to the right of it.
-    for (label, text) in [("New field", "mpn"), ("Its value", "RC0603")] {
+    for (label, text) in [("Field name", "mpn"), ("Field value", "RC0603")] {
         click(&ctx, &mut s, find(&texts, label) + vec2(130.0, 0.0));
         frame(&ctx, &mut s, vec![Input::Text(text.into())]);
         key(&ctx, &mut s, Key::Enter, Modifiers::NONE);

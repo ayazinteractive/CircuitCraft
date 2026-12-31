@@ -27,11 +27,13 @@ pub fn table(
         .flatten();
     let total: f32 = columns.iter().map(|c| c.share).sum::<f32>().max(0.01);
     let width = ui.available_width();
+    // The text of the first and the last column stands on the margins of a dock.
+    let side = (crate::dock::edge(ui) - 8.0).max(0.0);
     ui.spacing_mut().item_spacing.y = 0.0;
     let cells = |rect: egui::Rect| {
-        let mut x = rect.left();
+        let mut x = rect.left() + side;
         columns.iter().enumerate().map(move |(i, c)| {
-            let w = width * c.share / total;
+            let w = (width - 2.0 * side) * c.share / total;
             x += w;
             let min = pos2(x - w, rect.top());
             (i, c, egui::Rect::from_min_size(min, vec2(w, rect.height())))

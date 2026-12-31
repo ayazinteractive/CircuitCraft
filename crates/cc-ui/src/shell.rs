@@ -391,9 +391,10 @@ pub fn toolbar(
     };
     let main = main.and_then(|id| buttons().find(|b| b.id == id));
     if let Some(b) = main.filter(|_| inner.width() > 300.0) {
+        let primary = !crate::forms::has_primary(ui);
         row(ui, inner, Layout::right_to_left(Align::Center), |ui| {
             let r = ui.add_enabled_ui(b.enabled, |ui| {
-                crate::forms::button(ui, &tk, &b.label, true)
+                crate::forms::button(ui, &tk, &b.label, primary)
             });
             if tip(r.inner, &b.label, &key(&b.id)).clicked() {
                 clicked = Some(b.id.clone());
@@ -560,6 +561,22 @@ mod tests {
         // 1000 pt hold 32 tools and the menu button.
         assert!(!press(20, true, None, 952.0).1);
         assert!(press(60, true, None, 952.0).1);
+    }
+    #[test]
+    fn the_toolbar_steps_back_for_the_main_action_of_a_form() {
+        let ctx = egui::Context::default();
+        for form in [false, true, false] {
+            let mut quiet = false;
+            for _ in 0..2 {
+                frame(&ctx, vec![], |ui| {
+                    quiet = crate::forms::has_primary(ui);
+                    if form {
+                        crate::forms::push_button(ui, "Annotate", true);
+                    }
+                });
+            }
+            assert_eq!(quiet, form);
+        }
     }
     #[test]
     fn workspace_switch_and_search_work() {

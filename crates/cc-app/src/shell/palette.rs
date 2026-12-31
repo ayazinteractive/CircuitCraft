@@ -144,7 +144,13 @@ impl Palette {
                 item: Some(Item::Net(net.name.clone())),
             };
             let detail = format!("Net, {} pins", net.pins.len());
-            place(Kind::Net, "net", net.name.0.clone(), detail, to);
+            place(
+                Kind::Net,
+                "net",
+                cc_canvas::net_label(&net.name).into(),
+                detail,
+                to,
+            );
         }
     }
 }

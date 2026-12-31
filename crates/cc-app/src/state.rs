@@ -302,7 +302,11 @@ impl AppState {
                     Ok(v) => {
                         let failed = v.first().and_then(|v| v["failed"].as_array());
                         let n = failed.map_or(0, Vec::len);
-                        format!("Routing finished; unrouted nets: {n}")
+                        match n {
+                            0 => "Routing finished".into(),
+                            1 => "Routing finished, 1 net is still open".into(),
+                            n => format!("Routing finished, {n} nets are still open"),
+                        }
                     }
                     Err(e) => e.message,
                 });

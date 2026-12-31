@@ -1,6 +1,7 @@
 //! The window for design rules and net classes: a table, and the selected entry as a form next to it.
 use super::{Window, local, tools};
 use crate::state::AppState;
+use cc_canvas::net_label;
 use cc_look::Tokens;
 use cc_model::*;
 use cc_ui::{dock, forms, shell, table};
@@ -248,7 +249,7 @@ fn cells(name: &str, scope: String, l: &Limits) -> Vec<String> {
 fn rows(p: &Project, classes: bool) -> Vec<(Target, Vec<String>)> {
     if classes {
         let row = |(id, c): (&ClassId, &NetClass)| {
-            let nets = c.nets.iter().map(|n| n.0.as_str()).collect::<Vec<_>>();
+            let nets = c.nets.iter().map(net_label).collect::<Vec<_>>();
             let nets = if nets.is_empty() {
                 "no nets".into()
             } else {
@@ -262,8 +263,8 @@ fn rows(p: &Project, classes: bool) -> Vec<(Target, Vec<String>)> {
         let scope = match &r.scope {
             Scope::All => "Whole board".into(),
             Scope::Area(_) => "Area".into(),
-            Scope::Net(n) => n.0.clone(),
-            Scope::Pair(a, b) => format!("{} / {}", a.0, b.0),
+            Scope::Net(n) => net_label(n).into(),
+            Scope::Pair(a, b) => format!("{} / {}", net_label(a), net_label(b)),
         };
         (Target::Rule(Some(*id)), cells(&r.name, scope, &r.limits))
     };
@@ -320,12 +321,13 @@ fn form(ui: &mut Ui, d: &mut Draft) -> Option<&'static str> {
                 d.nets.extend(add.filter(|n| !d.nets.contains(n)));
             }
             // Clearing the check mark takes the net out of the class.
-            d.nets.retain(|n| !forms::check_row(ui, &n.0, &mut true));
+            d.nets
+                .retain(|n| !forms::check_row(ui, net_label(n), &mut true));
         }
     }
     dock::section(ui, "Limits in mm", |ui| {
         for (label, text) in FIELDS.iter().zip(&mut d.fields) {
-            forms::text_row(ui, label, text);
+            forms::figure_row(ui, label, text);
         }
     });
     let base = built_in();

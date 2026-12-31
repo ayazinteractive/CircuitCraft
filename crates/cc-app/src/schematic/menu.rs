@@ -1,18 +1,19 @@
 //! The menu of the canvas and the quick menus of the toolbar.
 use super::{Derived, action, copy, go_to, movable, pick, symbols, with_wires};
 use crate::state::AppState;
+use cc_look::Tokens;
 use cc_model::*;
 use egui::{Key, KeyboardShortcut, Modifiers, Popup, PopupCloseBehavior, Ui};
 
 const ALIGN: [(&str, &str); 8] = [
     ("left", "Align left"),
-    ("center_x", "Align centers across"),
+    ("center_x", "Align horizontal centers"),
     ("right", "Align right"),
     ("top", "Align top"),
-    ("center_y", "Align middles"),
+    ("center_y", "Align vertical centers"),
     ("bottom", "Align bottom"),
-    ("distribute_x", "Distribute across"),
-    ("distribute_y", "Distribute down"),
+    ("distribute_x", "Distribute horizontally"),
+    ("distribute_y", "Distribute vertically"),
 ];
 /// Power symbols of an installed library that most sheets need.
 const POWER: [&str; 9] = [
@@ -87,7 +88,8 @@ pub(super) fn quick(ui: &Ui, s: &mut AppState) {
         .close_behavior(PopupCloseBehavior::CloseOnClick)
         .open_bool(&mut open)
         .show(|ui| {
-            ui.set_min_width(170.0);
+            Tokens::menu(ui);
+            ui.set_min_width(200.0);
             match menu.as_str() {
                 "menu.power" => power(ui, s),
                 _ => align(ui, s),
@@ -111,6 +113,7 @@ pub(super) fn context(ui: &Ui, s: &mut AppState, d: &Derived) {
         return;
     }
     canvas.context_menu(|ui| {
+        Tokens::menu(ui);
         ui.set_min_width(200.0);
         body(ui, s, d);
     });
@@ -146,13 +149,21 @@ fn body(ui: &mut Ui, s: &mut AppState, d: &Derived) {
     if let [Item::Wire(sheet, id)] = items[..] {
         let net = d.nets.iter().find(|n| n.wires.contains(&(sheet, id)));
         if let Some(net) = net
-            && entry(ui, &format!("Select net {}", net.name.0), None, true)
+            && entry(
+                ui,
+                &format!("Select net {}", cc_canvas::net_label(&net.name)),
+                None,
+                true,
+            )
         {
             s.schematic.selected = with_wires(d, vec![Item::Net(net.name.clone())]);
         }
     }
     if items.len() > 1 {
-        ui.menu_button("Align and distribute", |ui| align(ui, s));
+        ui.menu_button("Align and distribute", |ui| {
+            Tokens::menu(ui);
+            align(ui, s);
+        });
     }
     let some = !items.is_empty();
     if some {

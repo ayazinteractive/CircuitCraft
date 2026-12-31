@@ -229,9 +229,15 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
     let at = pointer.map(|q| s.view.to_world(r, q));
     let (by, hint) = tools::run(ui, &resp, b, s, at, tol, &mut out);
     s.offset = by;
+    if s.dragging() && s.offset.is_some() {
+        ui.set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if s.tool != "select" && resp.hovered() {
+        ui.set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
 
     resp.context_menu(|ui| {
-        ui.set_min_width(190.0);
+        Tokens::menu(ui);
+        ui.set_min_width(200.0);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         for m in &s.menu {
             if m.id.is_empty() {

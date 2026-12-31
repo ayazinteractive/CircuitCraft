@@ -316,11 +316,33 @@ fn item(e: &Entry) -> Item {
         Entry::User(t) => Item::User(t.clone()),
         Entry::Agent(t) => Item::Agent(t.clone()),
         Entry::Tool { title, status } => Item::Tool {
-            title: title.clone(),
+            title: cc_engine::commands()
+                .iter()
+                .find(|c| c.id == title)
+                .map_or(title.as_str(), |c| c.label)
+                .into(),
             status: status.clone(),
         },
         Entry::Notice(t) => Item::Notice(t.clone()),
     }
+}
+/// A request that waits for an answer, for the pictures.
+#[cfg(test)]
+pub fn wants(chat: &mut Chat, title: &str) {
+    let option = |id: &str, name: &str| PermissionOption {
+        id: id.into(),
+        name: name.into(),
+        kind: id.into(),
+    };
+    chat.permissions.push(Permission {
+        id: "1".into(),
+        title: title.into(),
+        options: vec![
+            option("allow_once", "Allow once"),
+            option("allow_always", "Always allow"),
+            option("reject_once", "Reject"),
+        ],
+    });
 }
 #[cfg(test)]
 mod tests {

@@ -218,6 +218,9 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, l: &mut Library, p: &Project, pads: b
     }
     caption(ui, rect, l, &shown, pads);
     if l.tool != Tool::Select && editing {
+        if resp.hovered() {
+            ui.set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
         hint(ui, &resp, l, pads);
     }
 }
