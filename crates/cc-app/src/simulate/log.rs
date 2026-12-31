@@ -80,11 +80,31 @@ const ADVICE: [(&str, bool, &str); 14] = [
     ),
 ];
 
+const SOLVER: [&str; 6] = [
+    "singular matrix",
+    "timestep too small",
+    "stepping failed",
+    "no convergence",
+    "iteration limit",
+    "no dc path to ground",
+];
+
 /// Known messages with advice, each once. The caller keeps the raw text for everything else.
 pub fn explain(log: &str) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
+    // The simulator's own explanation names the parts; the general advice would only repeat it.
+    let hint = log.lines().find_map(|l| l.trim().strip_prefix("hint: "));
+    if let Some(text) = hint {
+        out.push(Entry {
+            error: true,
+            text: text.into(),
+        });
+    }
     for line in log.lines().map(str::trim) {
         let low = line.to_lowercase();
+        if hint.is_some() && SOLVER.iter().any(|k| low.contains(k)) {
+            continue;
+        }
         let Some((key, error, advice)) = ADVICE.iter().find(|a| low.contains(a.0)) else {
             continue;
         };
@@ -128,6 +148,8 @@ mod tests {
         );
         assert!(e[0].text.contains("check node out") && e[0].text.contains("DC path"));
         assert!(e[3].text.starts_with("J2 has no"));
+        let hinted = explain(&format!("ngspice failed\nhint: Look at Q1.\n{log}"));
+        assert_eq!((hinted.len(), hinted[0].text.as_str()), (3, "Look at Q1."));
         assert!(explain("Doing analysis at TEMP = 27").is_empty());
         assert!(
             explain("Cannot start ngspice: No such file")[0]

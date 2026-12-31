@@ -16,6 +16,8 @@ const REACH: f32 = 8.0;
 pub struct Strip {
     view: cc_canvas::schematic::State,
     flow: Option<(Arc<Project>, SheetId, flow::Flow)>,
+    /// The project, and the same with a sheet for every channel.
+    flat: Option<(Arc<Project>, Arc<Project>)>,
     /// The size and the view of the last automatic fit.
     fitted: Option<(Vec2, cc_canvas::View)>,
     pub playing: bool,
@@ -26,6 +28,20 @@ pub struct Strip {
     pub sheet: usize,
     #[cfg(test)]
     rect: Option<Rect>,
+}
+impl Strip {
+    /// What is simulated: every channel has a page of its own here.
+    pub fn flat(&mut self, p: &Arc<Project>) -> Arc<Project> {
+        if let Some((_, flat)) = self.flat.as_ref().filter(|x| Arc::ptr_eq(&x.0, p)) {
+            return flat.clone();
+        }
+        let flat = match p.expanded() {
+            std::borrow::Cow::Borrowed(_) => p.clone(),
+            std::borrow::Cow::Owned(x) => Arc::new(x),
+        };
+        self.flat = Some((p.clone(), flat.clone()));
+        flat
+    }
 }
 #[cfg(test)]
 impl Strip {
@@ -48,6 +64,7 @@ fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// `live`: the results belong to the schematic as it is now, so they may be drawn on it.
 pub fn show(ui: &mut Ui, p: &Arc<Project>, sim: &mut Sim, live: bool) -> Option<Probe> {
     let (t, eda) = (Tokens::get(ui.ctx()), EdaTokens::get(ui.ctx()));
+    let p = &sim.strip.flat(p);
     let sheets: Vec<SheetId> = p.sheets.keys().copied().collect();
     let s = &mut sim.strip;
     s.sheet = s.sheet.min(sheets.len().saturating_sub(1));

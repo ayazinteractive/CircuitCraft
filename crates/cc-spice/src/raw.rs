@@ -26,7 +26,12 @@ pub(crate) fn parse(bytes: &[u8], shown: &Names, plot: &str) -> Result<RunData, 
         return Err(format!("expected a result of {plot}, ngspice gave {found}"));
     }
     let complex = field("Flags:").contains("complex");
-    let op = found.contains("Operating Point");
+    // Results without an axis.
+    let op = ["Operating Point", "Integrated Noise", "Transfer Function"]
+        .iter()
+        .any(|p| found.contains(p));
+    let spectrum = found.contains("Spectrum");
+    let noise = found.contains("Noise");
     let count = |k| {
         field(k)
             .parse::<usize>()
@@ -54,7 +59,13 @@ pub(crate) fn parse(bytes: &[u8], shown: &Names, plot: &str) -> Result<RunData, 
         f64::from_le_bytes(b)
     };
     let mut out = RunData {
-        axis: if op { "op".into() } else { names[0].clone() },
+        axis: match () {
+            _ if found.contains("Transfer") => "transfer".into(),
+            _ if op => "op".into(),
+            _ if spectrum => "spectrum".into(),
+            _ if noise => "noise".into(),
+            _ => names[0].clone(),
+        },
         ..Default::default()
     };
     if op {
@@ -63,6 +74,18 @@ pub(crate) fn parse(bytes: &[u8], shown: &Names, plot: &str) -> Result<RunData, 
         out.x = (0..np).map(|p| f(p * nv * width)).collect();
     }
     for (v, name) in names.iter().enumerate().skip(usize::from(!op)) {
+        let own = match name.strip_suffix("#branch") {
+            // These call everything a voltage.
+            _ if !spectrum && (op || noise) && !found.contains("Operating") => {
+                let inner = name.strip_prefix("v(").and_then(|n| n.strip_suffix(')'));
+                inner.unwrap_or(name).to_string()
+            }
+            _ if !spectrum || name.contains('(') => name.clone(),
+            // A spectrum has lost the kinds of its vectors, and with them "v()" and "i()".
+            Some(n) => format!("i({n})"),
+            None => format!("v({name})"),
+        };
+        let name = &own;
         let same = vec![(name.clone(), 1.0)];
         for (key, sign) in shown.get(name).unwrap_or(&same).clone() {
             let at = |p: usize| (p * nv + v) * width;
@@ -73,7 +96,9 @@ pub(crate) fn parse(bytes: &[u8], shown: &Names, plot: &str) -> Result<RunData, 
                     .map(|(re, im): (f64, f64)| (re.hypot(im), im.atan2(re).to_degrees()))
                     .unzip();
                 out.vectors.insert(key.clone(), mag);
-                out.phase.insert(key, ph);
+                if !spectrum {
+                    out.phase.insert(key, ph);
+                }
             } else {
                 out.vectors
                     .insert(key, (0..np).map(|p| sign * f(at(p))).collect());

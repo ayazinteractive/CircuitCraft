@@ -1,7 +1,9 @@
 //! The signals of one run: results, their phase and calculated traces.
-use super::expr;
 use cc_canvas::plot::sample;
-use cc_spice::RunData;
+use cc_spice::{
+    RunData,
+    expr::{calculate, finite},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
@@ -24,12 +26,19 @@ pub enum Kind {
     Time,
     Ac,
     Dc,
+    Noise,
+    Spectrum,
+    /// A number of the results over the value that a sweep changed.
+    Sweep,
 }
 impl Kind {
     pub fn of(d: &RunData) -> Self {
         let axis = d.axis.to_lowercase();
         match () {
             _ if d.x.len() < 2 => Kind::Op,
+            _ if axis == "noise" => Kind::Noise,
+            _ if axis == "spectrum" => Kind::Spectrum,
+            _ if axis == "sweep of" => Kind::Sweep,
             _ if !d.phase.is_empty() || axis.contains("freq") => Kind::Ac,
             _ if axis.contains("time") => Kind::Time,
             _ => Kind::Dc,
@@ -38,17 +47,17 @@ impl Kind {
     pub fn unit(self) -> &'static str {
         match self {
             Kind::Time => "s",
-            Kind::Ac => "Hz",
+            Kind::Ac | Kind::Noise | Kind::Spectrum => "Hz",
             Kind::Dc => "V",
-            Kind::Op => "",
+            Kind::Op | Kind::Sweep => "",
         }
     }
     /// The heading of the x column in an export.
     pub fn axis(self) -> &'static str {
         match self {
             Kind::Time => "time (s)",
-            Kind::Ac => "frequency (Hz)",
-            Kind::Dc => "sweep",
+            Kind::Ac | Kind::Noise | Kind::Spectrum => "frequency (Hz)",
+            Kind::Dc | Kind::Sweep => "sweep",
             Kind::Op => "point",
         }
     }
@@ -84,10 +93,6 @@ impl Signal {
 pub fn phase_name(base: &str) -> String {
     format!("ph({base})")
 }
-/// A gap instead of an infinity, so one zero in a logarithm does not flatten the whole plot.
-fn finite(v: f64) -> f64 {
-    if v.is_finite() { v } else { f64::NAN }
-}
 fn db(v: &f64) -> f64 {
     finite(20.0 * v.abs().log10())
 }
@@ -98,7 +103,9 @@ pub fn signals(
     exprs: &[String],
     decibel: bool,
 ) -> (Vec<Signal>, Vec<(String, String)>) {
-    let ac = Kind::of(d) == Kind::Ac;
+    let kind = Kind::of(d);
+    let ac = kind == Kind::Ac;
+    let levels = matches!(kind, Kind::Ac | Kind::Spectrum);
     let level = |unit: &str, y: Vec<f64>| {
         if ac && decibel {
             ("dB".to_string(), y.iter().map(db).collect())
@@ -108,12 +115,16 @@ pub fn signals(
     };
     let mut out = Vec::new();
     for (name, y) in &d.vectors {
-        let (group, unit) = if name.starts_with('i') {
+        let (group, unit) = if let Some(f) = d.figures.get(name) {
+            (Group::Calculated, f.unit.as_str())
+        } else if kind == Kind::Noise {
+            (Group::Voltage, "V/√Hz")
+        } else if name.starts_with('i') {
             (Group::Current, "A")
         } else {
             (Group::Voltage, "V")
         };
-        let own = ac && decibel;
+        let own = levels && decibel;
         out.push(Signal {
             name: name.clone(),
             base: name.clone(),
@@ -159,42 +170,6 @@ pub fn signals(
     }
     (out, failed)
 }
-type Calculated = (String, Vec<f64>, Option<Vec<f64>>);
-fn calculate(d: &RunData, text: &str) -> Result<Calculated, String> {
-    let e = expr::parse(text)?;
-    let missing = |n: &String| format!("There is no result {n} in this run");
-    let find = |n: &String| {
-        let y = d.vectors.get(n).ok_or_else(|| missing(n))?;
-        Ok((y.as_slice(), d.phase.get(n).map(Vec::as_slice)))
-    };
-    let from = e.names.iter().map(find);
-    let from = from.collect::<Result<Vec<_>, String>>()?;
-    let at = |i: usize| {
-        e.at(&|k| {
-            let (y, phase) = from[k];
-            let m = y.get(i).copied().unwrap_or(f64::NAN);
-            let Some(p) = phase.and_then(|p| p.get(i)) else {
-                return (m, 0.0);
-            };
-            let (sin, cos) = p.to_radians().sin_cos();
-            (m * cos, m * sin)
-        })
-    };
-    let points = (0..d.x.len()).map(at);
-    let (y, phase) = if d.phase.is_empty() || e.real() {
-        (points.map(|v| finite(v.0)).collect::<Vec<_>>(), None)
-    } else {
-        let (m, p) = points
-            .map(|v| (finite(v.0.hypot(v.1)), finite(v.1.atan2(v.0).to_degrees())))
-            .unzip();
-        (m, Some(p))
-    };
-    if y.iter().all(|v| v.is_nan()) {
-        return Err("It has no value anywhere: check for a division by zero or a logarithm".into());
-    }
-    Ok((e.unit(), y, phase))
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pane {
     pub names: Vec<String>,
@@ -278,7 +253,7 @@ mod tests {
             x: x.to_vec(),
             vectors: of(|q| q.1.to_vec()),
             phase: of(|q| q.2.to_vec()),
-            log: vec![],
+            ..Default::default()
         }
     }
     #[test]

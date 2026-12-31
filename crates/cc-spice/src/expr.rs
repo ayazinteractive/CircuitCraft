@@ -1,6 +1,8 @@
 //! Calculated traces such as `v(out)-v(in)` or `db(v(out)/v(in))`.
 //! Values are complex, because AC results are: |a - b| is not |a| - |b|.
 
+use crate::RunData;
+
 type C = (f64, f64);
 const LENGTH: usize = 400;
 const DEPTH: usize = 40;
@@ -184,7 +186,7 @@ impl Parser<'_> {
             end += c.len_utf8();
         }
         let text = &self.rest[..end];
-        let v = super::number(text).ok_or_else(|| format!("\"{text}\" is not a number"))?;
+        let v = number(text).ok_or_else(|| format!("\"{text}\" is not a number"))?;
         self.rest = &self.rest[end..];
         Ok(Node::Num(v))
     }
@@ -307,6 +309,75 @@ fn unit(n: &Node, current: &dyn Fn(&usize) -> bool) -> Unit {
         Node::Call(Func::Abs | Func::Re | Func::Im, a) => unit(a, current),
         Node::Call(..) => NONE,
     }
+}
+
+/// A SPICE number: m = milli, meg = mega.
+pub fn number(s: &str) -> Option<f64> {
+    let s = s.trim().to_lowercase().replace('µ', "u");
+    let units = [
+        ("meg", 1e6),
+        ("t", 1e12),
+        ("g", 1e9),
+        ("k", 1e3),
+        ("m", 1e-3),
+        ("u", 1e-6),
+        ("n", 1e-9),
+        ("p", 1e-12),
+        ("f", 1e-15),
+    ];
+    let (digits, k) = units
+        .iter()
+        .find_map(|(u, k)| s.strip_suffix(u).map(|d| (d, *k)))
+        .unwrap_or((&s, 1.0));
+    let v = digits.trim().parse::<f64>().ok()? * k;
+    v.is_finite().then_some(v)
+}
+
+/// A gap instead of an infinity, so one zero in a logarithm does not flatten the whole plot.
+pub fn finite(v: f64) -> f64 {
+    if v.is_finite() { v } else { f64::NAN }
+}
+/// Unit, values and, for a complex result, the phase in degrees.
+pub type Calculated = (String, Vec<f64>, Option<Vec<f64>>);
+/// A result of the run by its name, or an expression of them.
+pub fn calculate(d: &RunData, text: &str) -> Result<Calculated, String> {
+    let own = text.trim().to_lowercase();
+    // These are no expressions: densities of noise.
+    if let Some(y) = d.vectors.get(&own).filter(|_| !own.contains('(')) {
+        return Ok(("V/√Hz".into(), y.clone(), None));
+    }
+    let e = parse(text)?;
+    let missing = |n: &String| format!("There is no result {n} in this run");
+    let find = |n: &String| {
+        let y = d.vectors.get(n).ok_or_else(|| missing(n))?;
+        Ok((y.as_slice(), d.phase.get(n).map(Vec::as_slice)))
+    };
+    let from = e.names.iter().map(find);
+    let from = from.collect::<Result<Vec<_>, String>>()?;
+    let at = |i: usize| {
+        e.at(&|k| {
+            let (y, phase) = from[k];
+            let m = y.get(i).copied().unwrap_or(f64::NAN);
+            let Some(p) = phase.and_then(|p| p.get(i)) else {
+                return (m, 0.0);
+            };
+            let (sin, cos) = p.to_radians().sin_cos();
+            (m * cos, m * sin)
+        })
+    };
+    let points = (0..d.x.len()).map(at);
+    let (y, phase) = if d.phase.is_empty() || e.real() {
+        (points.map(|v| finite(v.0)).collect::<Vec<_>>(), None)
+    } else {
+        let (m, p) = points
+            .map(|v| (finite(v.0.hypot(v.1)), finite(v.1.atan2(v.0).to_degrees())))
+            .unzip();
+        (m, Some(p))
+    };
+    if y.iter().all(|v| v.is_nan()) {
+        return Err("It has no value anywhere: check for a division by zero or a logarithm".into());
+    }
+    Ok((e.unit(), y, phase))
 }
 
 #[cfg(test)]

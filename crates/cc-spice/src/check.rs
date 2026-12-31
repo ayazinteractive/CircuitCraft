@@ -9,7 +9,7 @@ const DEFINITIONS: [&str; 12] = [
     ".subckt", ".ends", ".global", ".param", ".params", ".func", ".model", ".ic", ".nodeset",
     ".temp", ".options", ".option",
 ];
-const ANALYSES: [&str; 4] = [".op", ".tran", ".ac", ".dc"];
+const ANALYSES: [&str; 6] = [".op", ".tran", ".ac", ".dc", ".noise", ".tf"];
 /// Tolerances and solver settings. Others are variables of the simulator, such as its search path.
 const OPTIONS: [&str; 38] = [
     "abstol",

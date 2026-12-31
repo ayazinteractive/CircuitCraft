@@ -1,5 +1,6 @@
 use super::*;
 use cc_model::samples;
+use cc_spice::expr::number;
 use egui::{Event, PointerButton, Pos2};
 use serde_json::json;
 
@@ -58,7 +59,8 @@ fn numbers_and_form() {
         kind,
         ..Default::default()
     };
-    assert!((0..4).all(|kind| form(kind).analysis().is_ok()));
+    assert!([0, 1, 2, 3, 6].iter().all(|k| form(*k).analysis().is_ok()));
+    assert!(form(4).analysis().unwrap_err().contains("output"));
     let bad = Form {
         tran: ["0", "1", "0"].map(Into::into),
         ..Default::default()
@@ -265,6 +267,7 @@ fn session_zoom_cursors_and_probe() {
     h.wheel(200.0);
     let (a, b) = h.s.sim.axis.view.expect("zoomed in");
     assert!(b - a < 6e-3, "{a} {b}");
+    h.s.sim.side = 1;
     h.click_at(pos2(450.0, 520.0));
     h.hold(egui::Modifiers::SHIFT);
     h.click_at(pos2(650.0, 520.0));
@@ -310,4 +313,105 @@ fn an_ac_run_without_a_source_says_so_in_the_middle() {
         "{text}"
     );
     assert_eq!(si(1e-19, "A"), "0 A");
+}
+
+/// Runs what the form says and waits for the result.
+fn run_now(s: &mut AppState) {
+    assert!(action(s, "sim.run"));
+    while s.work.is_some() {
+        s.poll_work();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+/// Every analysis and every kind of repetition, as a user sees it. With `PCB_PICTURES=<folder>` it writes pictures.
+#[test]
+fn every_analysis_and_repetition_from_the_form() {
+    if cc_spice::version().is_none() {
+        return;
+    }
+    let mut s = state();
+    let source = form::parts(s.session.project(), "V")[0].clone();
+    let ids: Vec<_> = {
+        let all = s.session.project().sheets.values();
+        let all = all.flat_map(|q| &q.symbols);
+        all.filter(|y| y.1.designator == source)
+            .map(|y| *y.0)
+            .collect()
+    };
+    let value = json!({"value": "DC 5 AC 1 SIN(5 1 1k)"});
+    s.run("schematic.set_fields", json!({"ids": ids, "fields": value}));
+    s.run(
+        "measure.set",
+        json!({"name": "Top", "kind": "max", "signal": "v(out)"}),
+    );
+    s.run(
+        "measure.set",
+        json!({"name": "THD", "kind": "thd", "signal": "v(out)"}),
+    );
+    s.run(
+        "measure.set",
+        json!({"name": "Gain", "kind": "gain", "signal": "v(out)"}),
+    );
+    let part = form::parts(s.session.project(), "R")[0].clone();
+    let mut h = crate::pcb::tests::hand::Hand::new(s, tabs, action, show, "sim.run");
+    for (kind, (_, name)) in KINDS.iter().enumerate() {
+        for repeat in 0..3 {
+            let s = &mut h.s;
+            s.sim.form.kind = kind;
+            s.sim.form.repeat = repeat;
+            s.sim.form.output = "out".into();
+            s.sim.form.vary.clone_from(&part);
+            s.sim.form.tran = ["2u", "3m", "0"].map(Into::into);
+            s.sim.form.random[0] = "15".into();
+            s.sim.form.fft = ["5u", "5m", "0"].map(Into::into);
+            s.sim.side = usize::from(repeat == 0);
+            run_now(s);
+            h.wait(3);
+            let sim = &h.s.sim;
+            let at = format!("{name}, {repeat}: {:?} {:?}", h.s.notice, sim.log);
+            assert!(!sim.failure && sim.data.is_some(), "{at}");
+            assert_eq!(sim.family.is_some(), repeat > 0, "{at}");
+            if let Some(f) = &sim.family {
+                assert_eq!(f.runs.len(), [0, 10, 16][repeat], "{at}");
+                assert!(!f.measures.is_empty() && f.measures.iter().all(|m| m.count > 0));
+                assert!(h.sees("Statistics"), "{at}");
+            }
+            h.shot(&format!("study-{kind}-{repeat}"));
+            if (kind, repeat) == (2, 2) {
+                Tokens::light().apply(&h.ctx);
+                h.wait(3);
+                h.shot("study-light");
+                Tokens::dark().apply(&h.ctx);
+            }
+        }
+    }
+}
+#[test]
+fn the_form_of_a_source_changes_its_value() {
+    let mut s = state();
+    s.sim.source = form::parts(s.session.project(), "V")[0].clone();
+    let name = s.sim.source.clone();
+    let ids: Vec<_> = {
+        let all = s.session.project().sheets.values();
+        let all = all.flat_map(|q| &q.symbols);
+        all.filter(|y| y.1.designator == name)
+            .map(|y| *y.0)
+            .collect()
+    };
+    let mut h = crate::pcb::tests::hand::Hand::new(s, tabs, action, show, "sim.run");
+    for (i, text) in ["PULSE(0 5 0 1u 1u 500u 1m)", "PWL(0 0 1m 5)", "{x}", "5"]
+        .iter()
+        .enumerate()
+    {
+        let fields = json!({"value": text});
+        h.s.run(
+            "schematic.set_fields",
+            json!({"ids": ids, "fields": fields}),
+        );
+        h.wait(3);
+        assert!(h.sees("Source value"));
+        assert_eq!(h.sees("edited as text"), i == 2, "{}", h.all());
+        assert_eq!(h.sees("Rise time"), i == 0);
+        h.shot(&format!("source-{i}"));
+    }
 }

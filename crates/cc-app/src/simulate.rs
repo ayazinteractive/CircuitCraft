@@ -1,23 +1,29 @@
 //! The Simulate workspace: runs an analysis and reads its plots.
 mod data;
-mod expr;
+mod family;
 mod flow;
+mod form;
 mod log;
-mod measure;
+mod saved;
+mod source;
 mod strip;
 use crate::state::{AppState, Done};
 use cc_canvas::plot::{self, si};
 use cc_look::tokens::{EdaTokens, Tokens};
-use cc_model::{Analysis, Project};
+use cc_model::Project;
+use cc_spice::{expr, measure};
 use cc_ui::{
     dock, forms,
     shell::{self, Button, Section, Status, Tab, Tone},
 };
 use data::{Group, Kind, Pane, Signal};
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use form::{Form, KINDS};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// The space between two plots, which is also the handle that resizes them.
 const SPLIT: f32 = 7.0;
@@ -85,6 +91,18 @@ pub struct Sim {
     csv: Option<String>,
     /// This file exists and a second click overwrites it.
     confirm: Option<PathBuf>,
+    /// The runs of a sweep or Monte Carlo; `data` is the one drawn in full.
+    family: Option<family::Family>,
+    /// Runs done and to do of the job that is running.
+    progress: Arc<[AtomicUsize; 2]>,
+    /// The nets of the schematic at this revision.
+    nets: (Option<u64>, Vec<String>),
+    /// The source in the form for its value.
+    source: String,
+    saved: saved::Rows,
+    new_measure: saved::Draft,
+    /// The view of the right dock: what to run, or what came out.
+    side: usize,
 }
 impl Default for Sim {
     fn default() -> Self {
@@ -116,10 +134,23 @@ impl Default for Sim {
             waiting: false,
             csv: None,
             confirm: None,
+            family: None,
+            progress: Default::default(),
+            nets: (None, Vec::new()),
+            source: String::new(),
+            saved: Default::default(),
+            new_measure: Default::default(),
+            side: 0,
         }
     }
 }
 impl Sim {
+    fn know(&mut self, p: &Project, revision: u64) {
+        if self.nets.0 != Some(revision) {
+            let nets = cc_net::extract(p).0.into_iter().filter(|n| !n.is_ground);
+            self.nets = (Some(revision), nets.map(|n| n.name.0).collect());
+        }
+    }
     fn kind(&self) -> Option<Kind> {
         self.data.as_ref().map(Kind::of)
     }
@@ -190,6 +221,9 @@ impl Sim {
         if let Some((d, signals)) = &mut self.reference {
             *signals = data::signals(d, &self.exprs, !self.linear).0;
         }
+        if let Some(f) = &mut self.family {
+            f.rebuild(&self.exprs, !self.linear);
+        }
         if keep {
             let known = |n: &String| self.signals.iter().any(|s| s.name == *n);
             for p in &mut self.panes {
@@ -200,7 +234,12 @@ impl Sim {
             self.panes = data::arrange(&self.signals, &bases);
         }
         if self.panes.is_empty() {
-            let volts = self.signals.iter().filter(|s| s.group == Group::Voltage);
+            // Over a swept value everything is a calculated number.
+            let want = match self.kind() {
+                Some(Kind::Sweep) => Group::Calculated,
+                _ => Group::Voltage,
+            };
+            let volts = self.signals.iter().filter(|s| s.group == want);
             let volts: Vec<_> = volts.take(SHOWN).map(|s| s.base.clone()).collect();
             self.panes = data::arrange(&self.signals, &volts);
         }
@@ -236,107 +275,6 @@ impl Sim {
 }
 
 const NO_AC: &str = "Every AC result is zero, because no source has an AC value. Set the value of one source to DC 0 AC 1.";
-const KINDS: [(&str, &str); 4] = [
-    ("sim.op", "Operating point"),
-    ("sim.transient", "Transient"),
-    ("sim.ac", "AC sweep"),
-    ("sim.dc", "DC sweep"),
-];
-
-/// The analysis settings being typed; numbers may be written like "10u" or "1meg".
-struct Form {
-    kind: usize,
-    tran: [String; 3],
-    ac: [String; 3],
-    dc: [String; 4],
-}
-impl Default for Form {
-    fn default() -> Self {
-        Form {
-            kind: 1,
-            tran: ["10u", "10m", "0"].map(Into::into),
-            ac: ["20", "1", "1meg"].map(Into::into),
-            dc: ["V1", "0", "5", "0.1"].map(Into::into),
-        }
-    }
-}
-impl Form {
-    fn analysis(&self) -> Result<Analysis, String> {
-        let n = |label: &str, s: &str| {
-            number(s).ok_or(format!(
-                "{label}: \"{s}\" is not a number. Use a form like 10u or 1meg."
-            ))
-        };
-        let positive = |label: &str, s: &str| match n(label, s)? {
-            v if v > 0.0 => Ok(v),
-            _ => Err(format!("{label} must be greater than zero")),
-        };
-        Ok(match self.kind {
-            0 => Analysis::Op,
-            1 => {
-                let step = positive("Step", &self.tran[0])?;
-                let stop = positive("Stop", &self.tran[1])?;
-                let start = n("Start", &self.tran[2])?;
-                if start < 0.0 || start >= stop {
-                    return Err("Start must be at least 0 and less than Stop".into());
-                }
-                Analysis::Transient { step, stop, start }
-            }
-            2 => {
-                let points = positive("Points per decade", &self.ac[0])?;
-                let from_hz = positive("From", &self.ac[1])?;
-                let to_hz = positive("To", &self.ac[2])?;
-                if to_hz <= from_hz || points < 1.0 {
-                    return Err(
-                        "To must be greater than From, and Points per decade at least 1".into(),
-                    );
-                }
-                Analysis::Ac {
-                    points_per_decade: points as u32,
-                    from_hz,
-                    to_hz,
-                }
-            }
-            _ => {
-                let source = self.dc[0].trim().to_string();
-                let step = n("Step", &self.dc[3])?;
-                if source.is_empty() || step == 0.0 {
-                    return Err("Enter a Source and a Step other than zero".into());
-                }
-                let (from, to) = (n("From", &self.dc[1])?, n("To", &self.dc[2])?);
-                Analysis::DcSweep {
-                    source,
-                    from,
-                    to,
-                    step,
-                }
-            }
-        })
-    }
-}
-
-/// A SPICE number: m = milli, meg = mega.
-fn number(s: &str) -> Option<f64> {
-    let s = s.trim().to_lowercase().replace('µ', "u");
-    let units = [
-        ("meg", 1e6),
-        ("t", 1e12),
-        ("g", 1e9),
-        ("k", 1e3),
-        ("m", 1e-3),
-        ("u", 1e-6),
-        ("n", 1e-9),
-        ("p", 1e-12),
-        ("f", 1e-15),
-    ];
-    let (digits, k) = units
-        .iter()
-        .find_map(|(u, k)| s.strip_suffix(u).map(|d| (d, *k)))
-        .unwrap_or((&s, 1.0));
-    let v = digits.trim().parse::<f64>().ok()? * k;
-    v.is_finite().then_some(v)
-}
-
 fn floats(v: &Value) -> Vec<f64> {
     let item = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
     v.as_array()
@@ -356,6 +294,7 @@ fn parse(v: &Value) -> cc_spice::RunData {
         x: floats(&v["x"]),
         vectors: map(&v["vectors"]),
         phase: map(&v["phase"]),
+        figures: serde_json::from_value(v["figures"].clone()).unwrap_or_default(),
         log: lines.filter_map(|l| l.as_str().map(String::from)).collect(),
     };
     // Plots and measurements expect a rising axis; a sweep may run down.
@@ -366,26 +305,60 @@ fn parse(v: &Value) -> cc_spice::RunData {
     d
 }
 
+/// The curves a family of runs keeps: the plotted ones, or the first nets.
+fn kept(sim: &Sim) -> Vec<String> {
+    // The densities of noise have names of their own.
+    if sim.form.kind == 4 {
+        return ["onoise", "inoise"].map(Into::into).into();
+    }
+    let known = sim
+        .kind()
+        .is_some_and(|k| !matches!(k, Kind::Noise | Kind::Sweep));
+    let mut out: Vec<String> = Vec::new();
+    for q in sim.panes.iter().flat_map(|p| &p.names).filter(|_| known) {
+        if let Some(q) = sim.signal(q).filter(|q| !out.contains(&q.base)) {
+            out.push(q.base.clone());
+        }
+    }
+    if out.is_empty() {
+        out = sim.nets.1.iter().map(|n| format!("v({n})")).collect();
+    }
+    out.truncate(SHOWN);
+    out
+}
 fn run(s: &mut AppState) {
-    let analysis = match s.sim.form.analysis() {
+    s.sim.know(s.session.project(), s.session.revision());
+    let (id, ask) = match s.sim.form.request(&kept(&s.sim)) {
         Ok(a) => a,
         Err(e) => {
-            s.notice = Some(e);
+            s.warn(e);
             return;
         }
     };
-    let cmds = vec![(
-        "sim.run".into(),
-        serde_json::json!({ "analysis": analysis }),
-    )];
     let busy = s.work.is_some();
-    s.start("Simulating…", cmds, false, Default::default(), Done::Sim);
-    s.sim.waiting |= !busy;
+    let access = cc_engine::Access::default();
+    let progress = access.progress.clone();
+    let cmds = vec![(id.into(), ask)];
+    s.start("Simulating…", cmds, false, access, Done::Sim);
+    if !busy {
+        (s.sim.waiting, s.sim.progress) = (true, progress);
+    }
 }
 /// `revision` is the one the job started from; if the project changed later, the result shows as out of date.
 pub fn finish(s: &mut AppState, v: &Value, revision: u64) {
-    let d = parse(v);
     let sim = &mut s.sim;
+    // Only one kind of result is shown, so an old family never stands beside a new run.
+    let first = sim.family.is_none();
+    let log = sim.form.repeat == 1 && sim.form.log;
+    sim.family = family::Family::read(v, log);
+    let d = match &sim.family {
+        Some(f) => f.data(Some(v)),
+        None => parse(v),
+    };
+    if sim.family.is_some() && first {
+        // The curves and the table need the room.
+        sim.strip_open = false;
+    }
     let same = sim.kind() == Some(Kind::of(&d));
     let ends = |d: &cc_spice::RunData| (d.x.first().copied(), d.x.last().copied());
     if !same || sim.data.as_ref().map(ends) != Some(ends(&d)) {
@@ -397,11 +370,18 @@ pub fn finish(s: &mut AppState, v: &Value, revision: u64) {
     // The engine leaves the log out of a good result, so what can be known is said here.
     let mut lines = d.log.join("\n");
     if d.log.is_empty() {
-        let leads = s.session.project().leads();
-        let all = s.session.project().sheets.values();
+        lines.extend(
+            sim.family
+                .iter()
+                .flat_map(|f| &f.notes)
+                .map(|n| format!("{n}\n")),
+        );
+        let project = s.session.project().expanded();
+        let leads = project.leads();
+        let all = project.sheets.values();
         let all = all.flat_map(|q| &q.symbols);
         for y in all.filter(|y| leads.get(y.0) == Some(y.0)) {
-            let part = s.session.project().parts.get(&y.1.part);
+            let part = project.parts.get(&y.1.part);
             if part.is_some_and(|q| q.spice.is_none() && q.prefix != "#PWR") {
                 lines += &format!("{} has no simulation model, skipped\n", y.1.designator);
             }
@@ -454,7 +434,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
     };
     let sim = &s.sim;
     let curves = sim.kind().is_some_and(|k| k != Kind::Op);
-    let ac = sim.kind() == Some(Kind::Ac);
+    let ac = matches!(sim.kind(), Some(Kind::Ac | Kind::Spectrum));
     let section = |title: &str, buttons| Section {
         title: title.into(),
         buttons,
@@ -558,6 +538,14 @@ pub fn show(ui: &mut Ui, s: &mut AppState) {
     if key(egui::Key::Space) && s.sim.strip_open && ui.memory(|m| m.focused().is_none()) {
         s.sim.strip.playing = !s.sim.strip.playing;
     }
+    if s.sim.waiting
+        && let Some(w) = &mut s.work
+    {
+        let [done, all] = [0, 1].map(|i| s.sim.progress[i].load(Relaxed));
+        if all > 0 {
+            w.label = format!("Simulating, {done} of {all} runs…");
+        }
+    }
     if key(egui::Key::Escape) {
         s.sim.axis.cursors = [None; 2];
     }
@@ -565,11 +553,26 @@ pub fn show(ui: &mut Ui, s: &mut AppState) {
     let project = s.session.project().clone();
     status(ui, s, &project, stale);
     dock::left(ui, "sim_left", |ui| signals(ui, &mut s.sim));
+    s.sim.know(&project, s.session.revision());
     dock::right(ui, "sim_right", |ui| {
+        dock::tabs(ui, &["Setup", "Results"], &mut s.sim.side);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            settings(ui, &mut s.sim.form, &project);
+            if s.sim.side == 0 {
+                form::show(ui, &mut s.sim, &project);
+                source::show(ui, s, &project);
+                return;
+            }
+            if s.sim.kind().is_none_or(|k| k == Kind::Op) {
+                dock::empty(
+                    ui,
+                    "Cursors and measurements of the curves appear here.",
+                    None,
+                );
+            }
+            saved::noise(ui, &s.sim);
             cursors(ui, &mut s.sim);
             measurements(ui, &mut s.sim);
+            saved::show(ui, s, &project);
             export(ui, s, &project.name);
         });
     });
@@ -585,6 +588,15 @@ pub fn show(ui: &mut Ui, s: &mut AppState) {
     }
     if stale {
         banner(ui, s.work.is_some());
+    }
+    if s.sim.family.is_some() {
+        let t = Tokens::get(ui.ctx());
+        egui::Panel::bottom("sim_family")
+            .resizable(true)
+            .default_size(216.0)
+            .size_range(110.0..=(full.height() * 0.6).max(111.0))
+            .frame(egui::Frame::NONE.fill(t.panel))
+            .show(ui, |ui| family::show(ui, &mut s.sim));
     }
     centre(ui, s, stale);
     s.sim.cursor = s.sim.axis.cursors[0];
@@ -647,7 +659,7 @@ fn banner(ui: &mut Ui, busy: bool) {
         });
 }
 
-fn status(ui: &mut Ui, s: &mut AppState, p: &Project, stale: bool) {
+fn status(ui: &mut Ui, s: &mut AppState, p: &Arc<Project>, stale: bool) {
     let sim = &mut s.sim;
     let mut items = Vec::new();
     let mut item = |id: &str, text: String, tone| {
@@ -673,6 +685,7 @@ fn status(ui: &mut Ui, s: &mut AppState, p: &Project, stale: bool) {
         item("", format!("{} points", d.x.len()), Tone::Plain);
     }
     let sheets: Vec<_> = if sim.strip_open {
+        let p = sim.strip.flat(p);
         p.sheets.values().map(|q| (q.name.clone(), None)).collect()
     } else {
         Vec::new()
@@ -719,6 +732,11 @@ fn centre(ui: &mut Ui, s: &mut AppState, stale: bool) {
         message(ui, rect, &text, color);
         return;
     };
+    if let Some(f) = sim.family.as_ref().filter(|f| f.random && !f.has_curves()) {
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink(12.0)));
+        family::histogram(&mut child, f);
+        return;
+    }
     let silent = sim.log.iter().find(|e| e.text == NO_AC);
     if kind == Kind::Op {
         operating_point(ui, sim, stale);
@@ -771,6 +789,25 @@ fn plots(ui: &mut Ui, sim: &mut Sim, kind: Kind, rect: Rect) {
                     traces.clear();
                 }
             }
+            if let Some(f) = &sim.family {
+                // Many lines over each other stay a cloud that the chosen one stands out of.
+                let fade = (30.0 / f.runs.len() as f32).clamp(0.35, 1.0);
+                for (k, r) in f.runs.iter().enumerate() {
+                    let Some(d) = r.data.as_ref().filter(|_| k != f.run) else {
+                        continue;
+                    };
+                    for q in r.signals.iter().filter(|q| pane.names.contains(&q.name)) {
+                        traces.push(plot::Trace {
+                            name: &q.name,
+                            x: &d.x,
+                            y: q.y(d),
+                            unit: &q.unit,
+                            color: sim.colors.get(&q.base, &eda).gamma_multiply(fade),
+                            faded: true,
+                        });
+                    }
+                }
+            }
             let names = pane.names.iter().filter_map(|n| sim.signal(n));
             traces.extend(names.map(|q| plot::Trace {
                 name: &q.name,
@@ -783,7 +820,7 @@ fn plots(ui: &mut Ui, sim: &mut Sim, kind: Kind, rect: Rect) {
             let look = plot::Plot {
                 traces: &traces,
                 x_unit: kind.unit(),
-                log_x: kind == Kind::Ac,
+                log_x: form::log_x(sim, kind),
                 x_labels: i + 1 == n,
                 marker: sim.strip.at.filter(|_| sim.strip_open),
                 selected: sim.selected.as_deref(),
@@ -876,6 +913,18 @@ fn operating_point(ui: &mut Ui, sim: &Sim, stale: bool) {
                 line(ui, &q.name, &si(v, &q.unit), ink, mono);
             }
             ui.add_space(12.0);
+        }
+        if !d.figures.is_empty() {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(20, 4))
+                .show(ui, |ui| {
+                    ui.set_max_width(500.0);
+                    ui.add_space(8.0);
+                    for (name, f) in &d.figures {
+                        let label = name.replace('_', " ");
+                        value_row(ui, &label, &si(f.value, &f.unit), "");
+                    }
+                });
         }
     });
 }
@@ -1110,49 +1159,6 @@ fn messages(ui: &mut Ui, sim: &Sim) {
     });
 }
 
-/// `true` when Run was clicked. Every value applies as soon as it is entered.
-fn settings(ui: &mut Ui, f: &mut Form, p: &Project) {
-    dock::title(ui, "Analysis", None);
-    dock::rows(ui, |ui| {
-        forms::choice_row(ui, "Type", &KINDS.map(|k| k.1), &mut f.kind);
-        let (labels, values): (&[&str], &mut [String]) = match f.kind {
-            0 => (&[], &mut []),
-            1 => (&["Step (s)", "Stop (s)", "Start (s)"], &mut f.tran),
-            2 => (&["Points/decade", "From (Hz)", "To (Hz)"], &mut f.ac),
-            _ => {
-                let mut sources: Vec<&str> = p
-                    .sheets
-                    .values()
-                    .flat_map(|s| s.symbols.values())
-                    .filter(|y| {
-                        let model = p.parts.get(&y.part).and_then(|q| q.spice.as_ref());
-                        model.is_some_and(|m| matches!(m.element, 'V' | 'I' | 'v' | 'i'))
-                    })
-                    .map(|y| y.designator.as_str())
-                    .collect();
-                sources.sort_unstable();
-                sources.dedup();
-                if sources.is_empty() {
-                    dock::note(ui, Tone::Warning, "The schematic has no source to sweep.");
-                } else {
-                    let at = sources.iter().position(|s| *s == f.dc[0].as_str());
-                    let mut i = at.unwrap_or_default();
-                    forms::choice_row(ui, "Source", &sources, &mut i);
-                    f.dc[0] = sources[i].into();
-                }
-                (&["From", "To", "Step"], &mut f.dc[1..])
-            }
-        };
-        for (label, value) in labels.iter().zip(values) {
-            forms::figure_row(ui, label, value);
-        }
-        let problem = f.analysis().err();
-        if let Some(e) = &problem {
-            dock::note(ui, Tone::Error, e);
-        }
-    });
-}
-
 /// A label and a number in the monospace face, with a tooltip that explains the label.
 fn value_row(ui: &mut Ui, label: &str, value: &str, tip: &str) {
     let t = Tokens::get(ui.ctx());
@@ -1254,15 +1260,24 @@ fn measure(sim: &Sim, name: &str, range: (f64, f64)) -> Measured {
                 let tip = "3 dB below the highest gain in the visible range";
                 row("-3 dB, lower", r.low, "Hz", tip);
                 row("-3 dB, upper", r.high, "Hz", tip);
+                let tip = "How far the gain is below 0 dB where the phase passes -180°. It has a meaning only for a loop gain.";
+                row("Gain margin", r.gain_margin.map(|m| m.0), "dB", tip);
                 let tip = "180° plus the phase where the gain falls to 0 dB. It has a meaning only if this trace is a loop gain.";
                 row("Phase margin", r.margin.map(|m| m.0), "°", tip);
                 row("Unity gain at", r.margin.map(|m| m.1), "Hz", tip);
             }
         } else if let Some(m) = measure::time(&d.x, y, range) {
+            if let Some(raw) = d.vectors.get(&q.base).filter(|_| kind == Kind::Spectrum)
+                && let Some((thd, base)) = measure::distortion(&d.x, raw, None)
+            {
+                row("Fundamental", Some(base), "Hz", "The strongest frequency");
+                let tip = "Harmonics 2 to 10 against the fundamental (THD)";
+                row("Distortion", Some(thd), "%", tip);
+            }
             row("Minimum", Some(m.min), unit, "");
             row("Maximum", Some(m.max), unit, "");
             row("Peak to peak", Some(m.max - m.min), unit, "");
-            if kind != Kind::Ac {
+            if matches!(kind, Kind::Time | Kind::Dc) {
                 row("Mean", Some(m.mean), unit, "Weighted by time");
                 row("RMS", Some(m.rms), unit, "Weighted by time");
             }

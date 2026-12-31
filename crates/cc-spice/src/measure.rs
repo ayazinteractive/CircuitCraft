@@ -1,5 +1,173 @@
 //! Numbers read off a trace. `x` never falls; a value that is not finite is a gap.
-use cc_canvas::plot::sample;
+use crate::{Figure, RunData, expr::calculate};
+use cc_model::{Analysis, Measure, Measurement};
+
+/// Straight between the two samples around `c`; `None` outside the trace.
+pub fn sample(x: &[f64], y: &[f64], c: f64) -> Option<f64> {
+    let i = x.partition_point(|v| *v < c);
+    let (x1, y1) = (*x.get(i)?, *y.get(i)?);
+    if x1 == c {
+        return Some(y1);
+    }
+    let (x0, y0) = (*x.get(i.checked_sub(1)?)?, *y.get(i - 1)?);
+    Some(y0 + (y1 - y0) * (c - x0) / (x1 - x0))
+}
+
+/// The axis of the results of an analysis; a DC sweep is named after its source.
+pub fn axis_of(a: &Analysis) -> &'static str {
+    match a {
+        Analysis::Op => "op",
+        Analysis::Transient { .. } => "time",
+        Analysis::Ac { .. } => "frequency",
+        Analysis::DcSweep { .. } => "sweep",
+        Analysis::Noise { .. } => "noise",
+        Analysis::TransferFunction { .. } => "transfer",
+        Analysis::Fft { .. } => "spectrum",
+    }
+}
+/// Can the results on this axis have the number at all? If not, the analysis it needs.
+pub fn fits(m: &Measurement, axis: &str) -> Result<(), &'static str> {
+    use Measure::*;
+    let signal = m.signal.trim().to_lowercase();
+    let figure = !signal.contains('(');
+    let (ok, what) = match m.kind {
+        _ if signal.starts_with("onoise")
+            || signal.starts_with("inoise")
+            || signal.starts_with("noise(") =>
+        {
+            (axis == "noise", "a noise analysis")
+        }
+        _ if figure => (axis == "transfer", "a transfer function analysis"),
+        Period | Frequency | RiseTime | FallTime | Overshoot => {
+            (axis == "time", "a transient analysis")
+        }
+        Thd => (axis == "spectrum", "a spectrum (FFT) analysis"),
+        k if k >= Gain && k <= PhaseMargin => (axis.contains("freq"), "an AC analysis"),
+        _ => (
+            !matches!(axis, "noise" | "transfer"),
+            "a voltage or a current as its result",
+        ),
+    };
+    if ok { Ok(()) } else { Err(what) }
+}
+
+/// The number a measurement stands for in this run, or why there is none.
+pub fn evaluate(d: &RunData, m: &Measurement) -> Result<Figure, String> {
+    use Measure::*;
+    let name = m.signal.trim().to_lowercase();
+    fits(m, &d.axis).map_err(|what| format!("{}: this needs {what}", m.name))?;
+    if let Some(f) = d.figures.get(&name) {
+        return Ok(f.clone());
+    }
+    let need = |what: &str| {
+        let kind = serde_json::to_value(m.kind).unwrap_or_default();
+        let kind = kind.as_str().unwrap_or_default().replace('_', " ");
+        format!("{}: {kind} needs {what}", m.name)
+    };
+    let (unit, y, phase) = calculate(d, &m.signal).map_err(|e| format!("{}: {e}", m.name))?;
+    let (Some(&first), Some(&last)) = (d.x.first(), d.x.last()) else {
+        return Err(need("a run with results"));
+    };
+    // A sweep may run down.
+    let turned = first > last;
+    let (x, y): (Vec<f64>, Vec<f64>) = if turned {
+        d.x.iter().copied().zip(y).rev().unzip()
+    } else {
+        (d.x.clone(), y)
+    };
+    let ends = (first.min(last), first.max(last));
+    let range = (
+        m.from.unwrap_or(ends.0).max(ends.0),
+        m.to.unwrap_or(ends.1).min(ends.1),
+    );
+    if range.0 > range.1 {
+        return Err(need("a range that is inside the run"));
+    }
+    if m.kind == Thd {
+        let (v, _) = distortion(&x, &y, m.at).ok_or_else(|| need("a fundamental wave"))?;
+        return Ok(crate::figure(v, "%"));
+    }
+    if m.kind >= Gain && m.kind <= PhaseMargin {
+        let db: Vec<f64> = if unit == "dB" {
+            y
+        } else {
+            y.iter().map(|v| 20.0 * v.log10()).collect()
+        };
+        let r = response(&x, &db, phase.as_deref().unwrap_or_default(), range)
+            .ok_or_else(|| need("a signal that is not zero"))?;
+        let falls = "a gain that falls by 3 dB inside the range";
+        let loops = "the gain of a loop: above 1 at the start, then below it";
+        let (v, unit, what) = match m.kind {
+            Gain => (Some(r.peak), "dB", ""),
+            Bandwidth => (r.high.map(|h| h - r.low.unwrap_or(0.0)), "Hz", falls),
+            LowerCorner => (r.low, "Hz", falls),
+            UpperCorner => (r.high, "Hz", falls),
+            UnityGain => (r.unity, "Hz", loops),
+            GainMargin => (
+                r.gain_margin.map(|m| m.0),
+                "dB",
+                "a loop gain whose phase passes -180°",
+            ),
+            _ => (r.margin.map(|m| m.0), "°", loops),
+        };
+        return v.map(|v| crate::figure(v, unit)).ok_or_else(|| need(what));
+    }
+    if m.kind == Value {
+        let at = m.at.unwrap_or(if turned { first } else { last });
+        let v = sample(&x, &y, at).filter(|v| v.is_finite());
+        return v
+            .map(|v| crate::figure(v, &unit))
+            .ok_or_else(|| need("a position inside the run"));
+    }
+    let t = time(&x, &y, range).ok_or_else(|| need("a signal with values"))?;
+    let (v, unit, what) = match m.kind {
+        Min => (Some(t.min), &*unit, ""),
+        Max => (Some(t.max), &*unit, ""),
+        PeakToPeak => (Some(t.max - t.min), &*unit, ""),
+        Average => (Some(t.mean), &*unit, ""),
+        Rms => (Some(t.rms), &*unit, ""),
+        Period => (t.period, "s", "at least two periods"),
+        Frequency => (t.period.map(|p| 1.0 / p), "Hz", "at least two periods"),
+        RiseTime => (t.rise, "s", "a complete rising edge"),
+        FallTime => (t.fall, "s", "a complete falling edge"),
+        _ => (t.overshoot, "%", "a step that settles at its top"),
+    };
+    v.map(|v| crate::figure(v, unit)).ok_or_else(|| need(what))
+}
+
+/// Total harmonic distortion in percent and the fundamental, from a spectrum. `known`: the fundamental, if it is
+/// not the strongest line.
+pub fn distortion(f: &[f64], y: &[f64], known: Option<f64>) -> Option<(f64, f64)> {
+    let df = f.get(1)? - f.first()?;
+    // Down from the constant part. A window puts this much of it into the next line: Hanning, Hamming, Blackman and
+    // flat top; anything else there is a wave of its own.
+    let next = y.get(1)? / y.first()?;
+    let leaks = [1.0, 0.852, 1.19, 1.933].map(|r| (next / r - 1.0).abs() < 0.05);
+    let from = usize::from(leaks.contains(&true));
+    let foot = from + y.get(from..)?.windows(2).position(|w| w[1] >= w[0])?;
+    let at = match known {
+        Some(k) => (k / df).round() as usize,
+        None => (foot..y.len()).max_by(|a, b| y[*a].total_cmp(&y[*b]))?,
+    };
+    // A window spreads a line over at most five neighbours on each side.
+    let half = (at / 2).min(5);
+    let lobe = |middle: usize| {
+        let from = middle.saturating_sub(half);
+        let part = y.get(from..(middle + half + 1).min(y.len()));
+        let part = part.unwrap_or_default().iter().enumerate();
+        part.fold((0.0, 0.0), |(p, c), (i, v)| {
+            (p + v * v, c + v * v * (from + i) as f64)
+        })
+    };
+    let (power, center) = lobe(at);
+    if at == 0 || power <= 0.0 {
+        return None;
+    }
+    let base = center / power;
+    let harmonics = (2..=10).map(|k| (base * f64::from(k)).round() as usize);
+    let rest: f64 = harmonics.filter(|k| *k < y.len()).map(|k| lobe(k).0).sum();
+    Some(((rest / power).sqrt() * 100.0, base * df))
+}
 
 pub type Range = (f64, f64);
 
@@ -157,6 +325,10 @@ pub struct Response {
     pub high: Option<f64>,
     /// Phase margin in degrees and the frequency where the gain falls to 1.
     pub margin: Option<(f64, f64)>,
+    /// Where the gain falls to 1.
+    pub unity: Option<f64>,
+    /// Gain margin in dB and the frequency where the phase passes -180°.
+    pub gain_margin: Option<(f64, f64)>,
 }
 
 /// `db` and `phase` over frequency. The margin has a meaning only for a loop gain, so it is given only
@@ -179,22 +351,26 @@ pub fn response(f: &[f64], db: &[f64], phase: &[f64], range: Range) -> Option<Re
     let unity = unity
         .filter(|_| p.first().is_some_and(|q| q.1 > 1.0))
         .map(|w| at(w[0], w[1], 0.0));
-    let margin = unity.and_then(|u| {
-        // Without jumps of 360°, starting from the value nearest to 0.
-        let mut turn = 0.0;
-        let mut last: Option<f64> = None;
-        let whole: Vec<f64> = phase
-            .iter()
-            .map(|v| {
-                if let Some(l) = last.filter(|_| v.is_finite()) {
-                    turn -= ((v + turn - l) / 360.0).round() * 360.0;
-                }
-                let v = v + turn;
-                last = Some(v).filter(|v| v.is_finite()).or(last);
-                v
-            })
-            .collect();
-        Some((180.0 + sample(f, &whole, u)?, u))
+    // Without jumps of 360°, starting from the value nearest to 0.
+    let mut turn = 0.0;
+    let mut last: Option<f64> = None;
+    let whole: Vec<f64> = phase
+        .iter()
+        .map(|v| {
+            if let Some(l) = last.filter(|_| v.is_finite()) {
+                turn -= ((v + turn - l) / 360.0).round() * 360.0;
+            }
+            let v = v + turn;
+            last = Some(v).filter(|v| v.is_finite()).or(last);
+            v
+        })
+        .collect();
+    let margin = unity.and_then(|u| Some((180.0 + sample(f, &whole, u)?, u)));
+    let turned = window(f, &whole, range);
+    let turned = turned.windows(2).find(|w| falls(w, -180.0));
+    let gain_margin = turned.filter(|_| unity.is_some()).and_then(|w| {
+        let at = at(w[0], w[1], -180.0);
+        Some((-sample(f, db, at)?, at))
     });
     Some(Response {
         peak,
@@ -202,6 +378,8 @@ pub fn response(f: &[f64], db: &[f64], phase: &[f64], range: Range) -> Option<Re
         low: low.map(|w| at(w[0], w[1], level)),
         high: high.map(|w| at(w[0], w[1], level)),
         margin,
+        unity,
+        gain_margin,
     })
 }
 
@@ -326,5 +504,28 @@ mod tests {
         let (m, at) = response(&f, &db, &ph, (1.0, 1e6)).unwrap().margin.unwrap();
         near(at, unity, 5.0);
         near(m, want, 0.05);
+        assert_eq!(
+            response(&f, &db, &ph, (1.0, 1e6)).unwrap().gain_margin,
+            None
+        );
+    }
+    #[test]
+    fn gain_margin_of_a_three_pole_loop() {
+        // 4 / (1 + jf/1k)³ turns by 180° at 1k sqrt(3), where it is 4 / 8.
+        let [f, db, mut ph] = sweep(|f| {
+            let r: f64 = f / 1e3;
+            (4.0 / r.hypot(1.0).powi(3), -3.0 * r.atan().to_degrees())
+        });
+        ph.iter_mut()
+            .for_each(|p| *p -= 360.0 * (*p / 360.0).round());
+        let r = response(&f, &db, &ph, (1.0, 1e6)).unwrap();
+        let (m, at) = r.gain_margin.unwrap();
+        near(at, 1e3 * 3_f64.sqrt(), 2.0);
+        near(m, 20.0 * 2_f64.log10(), 0.01);
+        near(
+            r.unity.unwrap(),
+            1e3 * (4_f64.powf(2.0 / 3.0) - 1.0).sqrt(),
+            2.0,
+        );
     }
 }

@@ -1,17 +1,23 @@
 //! ngspice deck, process and results.
 use cc_geom::units;
 use cc_model::*;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 mod check;
+pub mod expr;
+pub mod measure;
 pub mod models;
 mod names;
 mod raw;
 mod source;
+pub mod study;
+mod trouble;
+pub mod wave;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunData {
@@ -21,13 +27,63 @@ pub struct RunData {
     pub vectors: BTreeMap<String, Vec<f64>>,
     /// AC only, in degrees.
     pub phase: BTreeMap<String, Vec<f64>>,
+    /// Results that are one number, such as "gain", "onoise_total" and "noise(r1)".
+    pub figures: BTreeMap<String, Figure>,
     pub log: Vec<String>,
 }
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Figure {
+    pub value: f64,
+    pub unit: String,
+}
+
+/// What is changed about the solver; everything left out is ngspice's own choice.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// In °C.
+    pub temperature: Option<f64>,
+    pub reltol: Option<f64>,
+    pub gmin: Option<f64>,
+    pub method: Option<Method>,
+}
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    Trapezoidal,
+    Gear,
+}
+impl Settings {
+    fn cards(&self) -> Result<Vec<String>, &'static str> {
+        let within = |v: Option<f64>, a: f64, b: f64| v.is_none_or(|v| v >= a && v <= b);
+        if !within(self.temperature, -273.0, 1000.0) {
+            return Err("The temperature must be between -273 and 1000 °C");
+        }
+        if !within(self.reltol, 1e-9, 0.1) || !within(self.gmin, 1e-30, 1e-3) {
+            return Err("reltol must be between 1e-9 and 0.1, and gmin between 1e-30 and 1e-3");
+        }
+        let method = self.method.map(|m| match m {
+            Method::Trapezoidal => "trap",
+            Method::Gear => "gear",
+        });
+        let all = [
+            self.temperature.map(|v| format!(".temp {v:e}")),
+            self.reltol.map(|v| format!(".options reltol={v:e}")),
+            self.gmin.map(|v| format!(".options gmin={v:e}")),
+            method.map(|m| format!(".options method={m}")),
+        ];
+        Ok(all.into_iter().flatten().collect())
+    }
+}
+/// Windows for a spectrum; "none" is right when the span holds whole periods.
+pub const WINDOWS: [&str; 5] = ["none", "hanning", "hamming", "blackman", "flattop"];
 
 /// Comment lines in the deck: "<result name> <sign> <our name>" (no name: hide the result) skipped parts, and warnings.
 const VECTOR: &str = "* cc:vector ";
 const SKIPPED: &str = "* cc:no-model ";
 const WARNING: &str = "* cc:warning ";
+/// "<window> <start> <last sample> <step>": the spectrum of the transient is the result.
+const SPECTRUM: &str = "* cc:spectrum ";
 
 fn program() -> OsString {
     std::env::var_os("NGSPICE_PATH").unwrap_or_else(|| "ngspice".into())
@@ -141,6 +197,11 @@ fn read_value(element: char, v: &str) -> Result<source::Read, &'static str> {
     got.ok_or(help)
 }
 
+/// Samples of a spectrum: a power of two, so that no version of ngspice adds zeros to them.
+fn samples_of(step: f64, span: f64) -> f64 {
+    (span / step).log2().ceil().clamp(4.0, 22.0).exp2()
+}
+
 /// More points than this fill the disk, not a chart.
 const MAX_POINTS: f64 = 1e7;
 
@@ -177,17 +238,80 @@ fn analysis_error(a: &Analysis) -> Option<(&'static str, &'static str)> {
             "spice.sweep",
             "DC sweep needs a start, an end, a step other than 0 and at most 10 million points",
         ),
+        Analysis::Noise {
+            points_per_decade: n,
+            from_hz,
+            to_hz,
+            ..
+        } => (
+            finite(&[from_hz, to_hz])
+                && n > 0
+                && from_hz > 0.0
+                && to_hz > from_hz
+                && f64::from(n) * (to_hz / from_hz).log10() <= MAX_POINTS,
+            "spice.noise",
+            "Noise analysis needs at least 1 point per decade, a start frequency above 0 Hz, an end frequency above \
+             it and at most 10 million points",
+        ),
+        Analysis::TransferFunction { .. } => return None,
+        Analysis::Fft {
+            step,
+            stop,
+            start,
+            ref window,
+        } => (
+            finite(&[step, stop, start])
+                && step > 0.0
+                && start >= 0.0
+                && stop > start
+                && (stop - start) / step <= 4e6
+                && WINDOWS.contains(&window.as_str()),
+            "spice.fft",
+            "A spectrum needs a step above 0, a start of 0 or later, a stop after the start, at most 4 million steps \
+             and one of the windows none, hanning, hamming, blackman and flattop",
+        ),
     };
     (!ok).then_some((code, message))
 }
 
+/// "SUP1" with a V model is called "VSUP1" in the deck.
+fn deck_names(source: &str) -> [String; 3] {
+    let s = source.trim().to_lowercase();
+    [s.clone(), format!("v{s}"), format!("i{s}")].map(|n| n.replace(char::is_whitespace, "_"))
+}
+/// The node of the net "out" or "v(out)".
+fn output_node(nodes: &HashMap<String, String>, name: &str, errors: &mut Vec<Finding>) -> String {
+    let n = name.trim().to_lowercase();
+    let inner = n.strip_prefix("v(").and_then(|n| n.strip_suffix(')'));
+    let found = nodes.get(&n).or_else(|| nodes.get(inner?.trim()));
+    match found {
+        Some(n) if n != "0" => n.clone(),
+        _ => {
+            let m = format!(
+                "Output \"{}\" is not a net of the schematic, or it is ground",
+                name.trim()
+            );
+            errors.push(finding("spice.output", m, None, vec![]));
+            String::new()
+        }
+    }
+}
 pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
+    deck_with(p, a, &Settings::default())
+}
+pub fn deck_with(p: &Project, a: &Analysis, set: &Settings) -> Result<String, Vec<Finding>> {
+    let p = &*p.expanded();
     let (nets, _) = cc_net::extract(p);
     let mut errors = Vec::new();
     let leads = p.leads();
     let lead = |id: &SymbolId| leads.get(id).copied().unwrap_or(*id);
     let mut node_of: BTreeMap<(SymbolId, String), String> = BTreeMap::new();
     let mut lines = Vec::new();
+    let mut nodes: HashMap<String, String> = HashMap::new();
+    let noisy = match a {
+        Analysis::Noise { source, .. } => deck_names(source),
+        _ => Default::default(),
+    };
     // ngspice ignores case and treats "gnd" as ground: this would be a silent short.
     let mut seen: HashSet<String> = HashSet::new();
     let mut taken: HashSet<String> = ["0".to_string(), "gnd".to_string()].into();
@@ -216,6 +340,7 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
             }
             node
         };
+        nodes.insert(net.name.0.to_lowercase(), node.clone());
         // Of a component in several units, the device stands under the first one.
         for (_, pin) in &net.pins {
             let key = (lead(&pin.symbol), pin.pin.clone());
@@ -367,6 +492,15 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                     continue;
                 }
             };
+            // The input of a noise analysis needs an AC value; how large does not matter.
+            let mut value = value;
+            if noisy.contains(&lower)
+                && !value
+                    .split_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case("ac"))
+            {
+                value += " ac 1";
+            }
             if let Some(c) = card {
                 cards.entry(c.clone()).or_default().push(d.clone());
                 users.push((lines.len(), c));
@@ -416,6 +550,18 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
     if let Some((code, message)) = analysis_error(a) {
         errors.push(finding(code, message.into(), None, vec![]));
     }
+    let settings = set.cards().unwrap_or_else(|m| {
+        errors.push(finding("spice.settings", m.into(), None, vec![]));
+        Vec::new()
+    });
+    let mut source = |name: &str| {
+        let found = deck_names(name).into_iter().find(|n| names.contains(n));
+        found.unwrap_or_else(|| {
+            let m = format!("Source \"{}\" is not in the schematic", name.trim());
+            errors.push(finding("spice.source", m, None, vec![]));
+            String::new()
+        })
+    };
     let analysis = match a {
         Analysis::Op => ".op".into(),
         Analysis::Transient { step, stop, start } => format!(".tran {step:e} {stop:e} {start:e}"),
@@ -425,27 +571,48 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
             to_hz,
         } => format!(".ac dec {points_per_decade} {from_hz:e} {to_hz:e}"),
         Analysis::DcSweep {
-            source,
+            source: name,
             from,
             to,
             step,
         } => {
-            // "SUP1" with a V model is called "VSUP1" in the deck.
-            let source = source.trim().to_lowercase();
-            let found = [source.clone(), format!("v{source}"), format!("i{source}")]
-                .into_iter()
-                .find(|n| names.contains(n));
-            if found.is_none() {
-                errors.push(finding(
-                    "spice.source",
-                    format!("Source \"{source}\" is not in the schematic"),
-                    None,
-                    vec![],
-                ));
-            }
             // A step with the wrong sign gives no points at all.
             let step = step.abs().copysign(to - from);
-            format!(".dc {} {from:e} {to:e} {step:e}", found.unwrap_or(source))
+            format!(".dc {} {from:e} {to:e} {step:e}", source(name))
+        }
+        Analysis::Noise {
+            output,
+            source: name,
+            points_per_decade: n,
+            from_hz,
+            to_hz,
+        } => {
+            let source = source(name);
+            let out = output_node(&nodes, output, &mut errors);
+            // The last number asks for the share of every part.
+            format!(".noise v({out}) {source} dec {n} {from_hz:e} {to_hz:e} 1")
+        }
+        Analysis::TransferFunction {
+            output,
+            source: name,
+        } => {
+            let source = source(name);
+            format!(
+                ".tf v({}) {source}",
+                output_node(&nodes, output, &mut errors)
+            )
+        }
+        Analysis::Fft {
+            step,
+            stop,
+            start,
+            window,
+        } => {
+            let step = (stop - start) / samples_of(*step, stop - start);
+            // Without the last point, which is the first one of the next period.
+            let last = stop - step;
+            lines.push(format!("{SPECTRUM}{window} {start:e} {last:e} {step:e}"));
+            format!(".tran {step:e} {stop:e} {start:e} {step:e}")
         }
     };
     if !errors.is_empty() {
@@ -460,6 +627,7 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
     out.extend(lines);
     out.extend(separated.notes.iter().map(|n| format!("{WARNING}{n}")));
     out.extend(separated.names.iter().map(|(c, n)| names::rename(c, n)));
+    out.extend(settings);
     out.extend([analysis, ".end".into()]);
     let out = out.join("\n") + "\n";
     match checked(&out) {
@@ -502,6 +670,8 @@ fn plot(line: &str) -> Option<&'static str> {
         ".tran" => "Transient Analysis",
         ".ac" => "AC Analysis",
         ".dc" => "DC transfer characteristic",
+        ".noise" => "Noise Spectral Density Curves",
+        ".tf" => "Transfer Function",
         _ => return None,
     })
 }
@@ -537,6 +707,77 @@ fn failure(log: &str) -> Option<String> {
     Some(reason.join(" "))
 }
 
+/// Commands from a request of ours: a known word and three numbers, nothing else gets in.
+fn spectrum_script(request: &str) -> Option<String> {
+    let mut words = request.split(' ');
+    let word = words.next()?;
+    let window = WINDOWS.iter().find(|w| **w == word)?;
+    let numbers: Vec<f64> = words.map_while(|w| w.parse().ok()).collect();
+    let [start, stop, step] = numbers[..] else {
+        return None;
+    };
+    numbers.iter().all(|n| n.is_finite()).then(|| {
+        format!(
+            "let lin-tstart = {start:e}\nlet lin-tstop = {stop:e}\nlet lin-tstep = {step:e}\nlinearize\n\
+             set specwindow={window}\nfft all\n"
+        )
+    })
+}
+/// Is the input of a noise or a transfer analysis a current source?
+fn from_current(cards: &[String]) -> bool {
+    let card = cards.iter().find(|c| plot(c).is_some());
+    card.and_then(|c| c.split_whitespace().nth(2))
+        .is_some_and(|n| n.starts_with(['i', 'I']))
+}
+fn figure(value: f64, unit: &str) -> Figure {
+    Figure {
+        value,
+        unit: unit.into(),
+    }
+}
+fn noise_figures(all: BTreeMap<String, Vec<f64>>, cards: &[String]) -> BTreeMap<String, Figure> {
+    let input = if from_current(cards) { "A" } else { "V" };
+    let parts: HashSet<String> = cards
+        .iter()
+        .filter_map(|c| Some(c.split_whitespace().next()?.to_lowercase()))
+        .collect();
+    let mut out = BTreeMap::new();
+    for (k, v) in &all {
+        let Some(v) = v.first().copied() else {
+            continue;
+        };
+        if k == "onoise_total" || k == "inoise_total" {
+            let unit = if k.starts_with('o') { "V" } else { input };
+            out.insert(k.clone(), figure(v, unit));
+        } else if let Some(d) = k.strip_prefix("onoise_total_") {
+            // A device in a subcircuit is "d.xu1.d1"; "d.xu1.d1_id" is one of its sources of noise.
+            let part = d.split('.').nth(1).unwrap_or(d);
+            let source = k.rsplit_once('_').is_some_and(|w| all.contains_key(w.0));
+            if parts.contains(part) && (part == d || !source) {
+                let f = out
+                    .entry(format!("noise({part})"))
+                    .or_insert(figure(0.0, "V"));
+                // Independent sources of noise add as powers.
+                f.value = f.value.hypot(v);
+            }
+        }
+    }
+    out
+}
+fn transfer_figures(all: BTreeMap<String, Vec<f64>>, cards: &[String]) -> BTreeMap<String, Figure> {
+    let gain = if from_current(cards) { "Ω" } else { "" };
+    let named = all.into_iter().filter_map(|(k, v)| {
+        let (name, unit) = match () {
+            _ if k == "transfer_function" => ("gain", gain),
+            _ if k.starts_with("output_impedance") => ("output_impedance", "Ω"),
+            _ if k.ends_with("input_impedance") => ("input_impedance", "Ω"),
+            _ => return None,
+        };
+        Some((name.into(), figure(*v.first()?, unit)))
+    });
+    named.collect()
+}
+
 fn run_in(
     dir: &Path,
     deck: &str,
@@ -547,6 +788,7 @@ fn run_in(
     let io = |e: std::io::Error| format!("Simulation file: {e}");
     let mut names: raw::Names = BTreeMap::new();
     let mut log = Vec::new();
+    let mut spectrum = None;
     for line in deck.lines() {
         if let Some(rest) = line.strip_prefix(VECTOR) {
             let mut w = rest.splitn(3, ' ');
@@ -555,6 +797,8 @@ fn run_in(
                 let sign = if sign == "-" { -1.0 } else { 1.0 };
                 shown.extend(w.next().map(|n| (n.to_lowercase(), sign)));
             }
+        } else if let Some(rest) = line.strip_prefix(SPECTRUM) {
+            spectrum = Some(spectrum_script(rest).ok_or("The deck has a bad spectrum request")?);
         } else if let Some(d) = line.strip_prefix(SKIPPED) {
             log.push(format!("warning: {d} has no simulation model, skipped"));
         } else if let Some(w) = line.strip_prefix(WARNING) {
@@ -563,7 +807,16 @@ fn run_in(
     }
     let mut text = format!("* CircuitCraft\n{}\n", cards.join("\n"));
     // Without quit, -b mode runs the analysis a second time.
-    text += ".control\nset filetype=binary\nrun\nwrite out.raw\nquit\n.endc\n.end\n";
+    text += ".control\nset filetype=binary\nrun\n";
+    let noise = plot.starts_with("Noise");
+    let plot = if spectrum.is_some() { "Spectrum" } else { plot };
+    if noise {
+        text += "setplot noise2\nwrite total.raw\nsetplot noise1\nwrite out.raw onoise_spectrum inoise_spectrum\n";
+    } else {
+        text += &spectrum.unwrap_or_default();
+        text += "write out.raw\n";
+    }
+    text += "quit\n.endc\n.end\n";
     fs::write(dir.join("deck.cir"), text).map_err(io)?;
     // Output goes to a file: a full pipe cannot block the process.
     let out = fs::File::create(dir.join("log")).map_err(io)?;
@@ -594,7 +847,11 @@ fn run_in(
     let text = String::from_utf8_lossy(&fs::read(dir.join("log")).map_err(io)?).into_owned();
     let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     log.extend(lines.take(200).map(String::from));
-    let failed = |why: String| format!("{why}\n{}", log.join("\n"));
+    let failed = |why: String| {
+        let hint = trouble::explain(&text, deck).map(|h| format!("hint: {h}"));
+        let log = hint.into_iter().chain(log.iter().cloned());
+        format!("{why}\n{}", log.collect::<Vec<_>>().join("\n"))
+    };
     if let Some(why) = failure(&text) {
         return Err(failed(format!("Simulation failed: {why}")));
     }
@@ -604,12 +861,24 @@ fn run_in(
     let bytes =
         fs::read(dir.join("out.raw")).map_err(|_| failed("ngspice produced no result".into()))?;
     let mut data = raw::parse(&bytes, &names, plot).map_err(failed)?;
+    if noise {
+        let bytes = fs::read(dir.join("total.raw")).map_err(io)?;
+        let total = raw::parse(&bytes, &names, "Integrated Noise").map_err(failed)?;
+        data.figures = noise_figures(total.vectors, cards);
+        data.vectors = std::mem::take(&mut data.vectors)
+            .into_iter()
+            .map(|(k, v)| (k.replace("_spectrum", ""), v))
+            .collect();
+    } else if plot == "Transfer Function" {
+        data.figures = transfer_figures(std::mem::take(&mut data.vectors), cards);
+    }
     data.log = log;
     Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
+    mod analyses;
     use super::*;
     fn near(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() < tol, "{a} != {b}");

@@ -37,6 +37,7 @@ struct Node {
 }
 /// The nets come from `cc_net`; this only follows the wires of one net to split its current.
 pub fn flow(p: &Project, id: SheetId) -> Flow {
+    let p = &*p.expanded();
     let mut out = Flow::default();
     let Some(sheet) = p.sheets.get(&id) else {
         return out;
