@@ -601,7 +601,7 @@ mod tests {
             let text = answer(&r)["text"].as_str().unwrap().to_owned();
             assert!(text.starts_with(&format!("---\nname: circuitcraft-{skill}\n")));
             let mut ids: Vec<(String, String)> = Vec::new();
-            let mut ran = 0;
+            let mut seen = 0;
             let mut skipped: Vec<String> = Vec::new();
             for line in text.split("```").skip(1).step_by(2).flat_map(str::lines) {
                 if line.is_empty() {
@@ -617,6 +617,7 @@ mod tests {
                 if !kicad.exists() && (library || line.contains("Device:") || lost) {
                     println!("skipped, no KiCad: {line}");
                     skipped.extend(name.map(String::from));
+                    seen += 1;
                     continue;
                 }
                 let (tool, args) = rest.split_once(' ').unwrap();
@@ -644,9 +645,9 @@ mod tests {
                     assert!(!kept.is_null(), "{line}\n{out}");
                     ids.push((n.into(), kept.to_string()));
                 }
-                ran += 1;
+                seen += 1;
             }
-            assert!(ran >= 10, "{skill}: {ran} examples");
+            assert!(seen >= 10, "{skill}: {seen} examples");
             if skill == "start" && kicad.exists() {
                 let v = answer(&call(&mut s, "check", json!({})));
                 assert_eq!(v["clean"], true, "{v}");
