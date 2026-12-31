@@ -474,3 +474,35 @@ pub fn paper_size(name: &str) -> Option<Pt> {
     };
     Some(Pt::mm(w, h))
 }
+
+/// Everything that is milled: the outline, cut-outs drawn on the board, and the edge lines of placed footprints such as
+/// the slot of a jack.
+pub fn board_edge(b: &Board) -> Vec<Cow<'_, Drawing>> {
+    let own = b.outline.iter().chain(b.drawings.values());
+    let own = own.filter(|d| d.layer == EDGE).map(Cow::Borrowed);
+    let placed = b.footprints.values().flat_map(|f| {
+        let lines = f.footprint.drawings.iter().filter(|d| d.layer == EDGE);
+        lines.map(|d| {
+            let mut d = d.clone();
+            for q in points(&mut d.kind) {
+                *q = cc_geom::place(*q, f.at, f.rot, f.back);
+            }
+            Cow::Owned(d)
+        })
+    });
+    own.chain(placed).collect()
+}
+/// The points that move with a drawing.
+fn points(k: &mut DrawingKind) -> Vec<&mut Pt> {
+    match k {
+        DrawingKind::Seg(Seg::Line { a, b }) => vec![a, b],
+        DrawingKind::Seg(Seg::Arc { a, mid, b }) => vec![a, mid, b],
+        DrawingKind::Circle { c, .. } => vec![c],
+        DrawingKind::Poly(p) => p
+            .outer
+            .iter_mut()
+            .chain(p.holes.iter_mut().flatten())
+            .collect(),
+        DrawingKind::Text { at, .. } => vec![at],
+    }
+}

@@ -3,6 +3,7 @@ mod units;
 use super::*;
 use cc_model::*;
 use serde_json::json;
+use std::collections::BTreeSet;
 
 fn session() -> Session {
     let pin = |n: &str, x| Pin {
@@ -1136,5 +1137,45 @@ fn names_are_one_line() {
     assert_eq!(
         s.execute("net.rename", &q).unwrap_err().code,
         "invalid_params"
+    );
+}
+
+#[test]
+fn copper_keeps_away_from_a_slot_milled_by_a_footprint() {
+    let mut s = Session::new(samples::divider());
+    run(&mut s, "pour.create", json!({"net": "0", "layer": 0}));
+    run(&mut s, "route.auto", json!({}));
+    let mut p = (**s.project()).clone();
+    let b = p.board.as_mut().unwrap();
+    let mut jack = b.footprints.values().next().unwrap().clone();
+    (jack.at, jack.rot, jack.back) = (Pt::mm(30.0, 24.0), Angle(90_000), false);
+    (jack.designator, jack.symbol) = ("X1".into(), None);
+    jack.nets.clear();
+    jack.footprint.pads.clear();
+    let corners = [(-2.0, -1.0), (2.0, -1.0), (2.0, 1.0), (-2.0, 1.0)];
+    let slot = corners.map(|c| Pt::mm(c.0, c.1));
+    jack.footprint.drawings = vec![Drawing {
+        layer: EDGE,
+        width: Nm(100_000),
+        kind: DrawingKind::Poly(Poly {
+            outer: slot.to_vec(),
+            holes: vec![],
+        }),
+    }];
+    b.footprints.insert(FootprintId(77), jack);
+    // Copper that was poured before the slot was there runs across it.
+    let codes = |p: &Project| -> BTreeSet<String> {
+        let all = cc_drc::Drc::new(p).check(&Cancel::default());
+        all.into_iter().map(|f| f.code).collect()
+    };
+    assert!(codes(&p).contains("edge-clearance"), "{:?}", codes(&p));
+    let mut s = Session::new(p);
+    run(&mut s, "pour.fill", json!({}));
+    assert_eq!(codes(s.project()), BTreeSet::new());
+    let b = s.project().board.as_ref().unwrap();
+    assert!(
+        b.zones
+            .values()
+            .all(|z| z.fill.values().any(|f| !f.is_empty()))
     );
 }

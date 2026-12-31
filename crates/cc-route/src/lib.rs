@@ -161,8 +161,7 @@ fn outline_edges(b: &Board) -> Vec<(Pt, Pt)> {
     let ring = |r: &[Pt], out: &mut Vec<(Pt, Pt)>| {
         out.extend((0..r.len()).map(|i| (r[i], r[(i + 1) % r.len()])));
     };
-    let drawings = b.outline.iter().chain(b.drawings.values());
-    for d in drawings.filter(|d| d.layer == EDGE) {
+    for d in board_edge(b) {
         match &d.kind {
             DrawingKind::Seg(s) => out.extend(flatten(s).windows(2).map(|w| (w[0], w[1]))),
             DrawingKind::Circle { c, r } => {

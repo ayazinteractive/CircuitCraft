@@ -459,10 +459,7 @@ impl Drc {
                 }
             }
             shapes.extend(art(b).into_iter().map(|a| (a.item.clone(), a.shape())));
-            for d in b.outline.iter().chain(b.drawings.values()) {
-                if d.layer != EDGE {
-                    continue;
-                }
+            for d in board_edge(b) {
                 match &d.kind {
                     DrawingKind::Seg(s) => {
                         let (Seg::Line { a, b } | Seg::Arc { a, b, .. }) = s;

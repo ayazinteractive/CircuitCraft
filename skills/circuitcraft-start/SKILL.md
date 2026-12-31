@@ -56,7 +56,7 @@ courtyard: keep boxes apart and inside the outline. Put decoupling capacitors at
 call_command {"id": "board.update_from_schematic"}
 call_command {"id": "board.outline", "params": {"width": 20000000, "height": 12000000}}
 call_command {"id": "board.place"}
-batch {"commands": [{"id": "board.move", "params": {"id": "J1", "to": {"x": 3000000, "y": 5000000}}}, {"id": "board.move", "params": {"id": "R1", "to": {"x": 9000000, "y": 6000000}}}, {"id": "board.move", "params": {"id": "D1", "to": {"x": 15000000, "y": 6000000}}}]}
+batch {"commands": [{"id": "board.move", "params": {"id": "J1", "to": {"x": 5000000, "y": 6000000}}}, {"id": "board.move", "params": {"id": "R1", "to": {"x": 11500000, "y": 6000000}}}, {"id": "board.move", "params": {"id": "D1", "to": {"x": 16000000, "y": 6000000}}}]}
 autoroute {}
 call_command {"id": "pour.create", "params": {"net": "GND", "layer": 31}}
 call_command {"id": "pour.fill"}

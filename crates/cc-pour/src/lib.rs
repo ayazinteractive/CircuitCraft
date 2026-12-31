@@ -163,21 +163,24 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
             cut.extend(clear(net, Nm(0), &|gap| vec![capsule(from, to, r + gap)]));
         }
     }
-    let edges: Vec<(Pt, Pt)> = board
-        .outline
+    let edges: Vec<(Pt, Pt)> = board_edge(board)
         .iter()
-        .chain(board.drawings.values())
-        .filter(|d| d.layer == EDGE)
         .flat_map(|d| edges_of(&d.kind))
         .collect();
     for &(a, b) in &edges {
         cut.extend(clear(None, EDGE_GAP, &|gap| vec![capsule(a, b, gap)]));
     }
 
+    // Edge lines of a footprint may be open, so they cut but do not say what is inside.
+    let drawn = board.outline.iter().chain(board.drawings.values());
+    let own: Vec<(Pt, Pt)> = drawn
+        .filter(|d| d.layer == EDGE)
+        .flat_map(|d| edges_of(&d.kind))
+        .collect();
     let mut out = ops::difference(&[poly(z.outline.clone())], &cut);
     // The edge strip is cut out, so each piece is either fully inside or fully outside the board.
     out.retain(|q| {
-        (edges.is_empty() || q.outer.first().is_some_and(|&v| inside(v, &edges)))
+        (own.is_empty() || q.outer.first().is_some_and(|&v| inside(v, &own)))
             && anchors.iter().any(|&(a, b)| touches(q, a, b))
     });
     out
