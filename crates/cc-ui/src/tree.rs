@@ -1,8 +1,9 @@
-use cc_look::{Tokens, icons, text::t};
-use egui::{Align2, FontId, Frame, Rect, ScrollArea, Sense, Shape, Stroke, Ui, pos2, vec2};
-const ROW: f32 = 26.0;
+use crate::base::{focus_ring, line};
+use cc_look::{Tokens, fonts, icons, text::t};
+use egui::{Align2, Rect, Response, ScrollArea, Sense, Shape, Stroke, Ui, pos2, vec2};
+const ROW: f32 = Tokens::ROW;
 const INDENT: f32 = 14.0;
-const ICON: f32 = 16.0;
+const ICON: f32 = Tokens::ICON;
 #[derive(Clone, Debug)]
 pub struct Row {
     pub id: String,
@@ -19,56 +20,7 @@ pub enum Event {
     Toggle(String),
     Eye(String),
 }
-/// The panel frame: SolidCraft's card with rounded corners and a thin border.
-pub(crate) fn card(tk: &Tokens) -> Frame {
-    Frame::NONE
-        .fill(tk.panel)
-        .stroke(Stroke::new(1.0, tk.border))
-        .corner_radius(Tokens::RADIUS_LG)
-}
-/// A 40 pt card header.
-pub(crate) fn header(ui: &mut Ui, tk: &Tokens, icon: Option<&str>, title: &str) {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), Tokens::HEADER), Sense::hover());
-    let r = Tokens::RADIUS_LG;
-    ui.painter().rect_filled(
-        rect,
-        egui::CornerRadius {
-            nw: r,
-            ne: r,
-            sw: 0,
-            se: 0,
-        },
-        tk.panel_header,
-    );
-    ui.painter()
-        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, tk.border));
-    let mut x = rect.left() + 12.0;
-    if let Some(icon) = icon {
-        let at = Rect::from_center_size(pos2(x + 9.0, rect.center().y), vec2(18.0, 18.0));
-        icons::paint(ui, at, icon, tk.accent);
-        x += 26.0;
-    }
-    ui.painter().with_clip_rect(rect).text(
-        pos2(x, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(Tokens::HEADING),
-        tk.text,
-    );
-}
-/// The Browser card floating over the canvas.
-pub fn browser(ui: &mut Ui, title: &str, rows: &[Row]) -> Option<Event> {
-    let tk = Tokens::get(ui.ctx());
-    let mut event = None;
-    card(&tk).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        header(ui, &tk, None, title);
-        event = list(ui, rows);
-    });
-    event
-}
-/// Scrolling rows without a card, for use inside a window.
+/// Scrolling rows.
 pub fn list(ui: &mut Ui, rows: &[Row]) -> Option<Event> {
     let tk = Tokens::get(ui.ctx());
     let mut event = None;
@@ -90,25 +42,16 @@ fn show_row(ui: &mut Ui, tk: &Tokens, row: &Row) -> Option<Event> {
         egui::WidgetInfo::selected(egui::Role::ListItem, true, row.selected, &row.label)
     });
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    if row.selected {
-        p.rect_filled(rect, 0.0, tk.accent_soft);
-        p.rect_filled(
-            Rect::from_min_size(rect.min, vec2(3.0, ROW)),
-            0.0,
-            tk.accent,
-        );
-    } else if hit.hovered() || hit.has_focus() {
-        p.rect_filled(rect, 0.0, tk.panel_header);
-    }
+    mark(ui, rect, &hit, row.selected);
     let mut event = hit.clicked().then(|| Event::Select(row.id.clone()));
     let cell = |x: f32| Rect::from_center_size(pos2(x, rect.center().y), vec2(ICON, ICON));
     let mut x = rect.left() + 14.0 + row.depth as f32 * INDENT;
     if let Some(open) = row.open {
         let c = cell(x).center();
         let pts = if open {
-            [vec2(-3.5, -2.0), vec2(0.0, 2.0), vec2(3.5, -2.0)]
+            [vec2(-3.5, -1.75), vec2(0.0, 1.75), vec2(3.5, -1.75)]
         } else {
-            [vec2(-2.0, -3.5), vec2(2.0, 0.0), vec2(-2.0, 3.5)]
+            [vec2(-1.75, -3.5), vec2(1.75, 0.0), vec2(-1.75, 3.5)]
         };
         p.add(Shape::line(
             pts.map(|v| c + v).to_vec(),
@@ -145,15 +88,117 @@ fn show_row(ui: &mut Ui, tk: &Tokens, row: &Row) -> Option<Event> {
         }
     }
     let left = x + 14.0;
-    let clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right.max(left), rect.bottom()));
-    p.with_clip_rect(clip.intersect(p.clip_rect())).text(
-        pos2(left, rect.center().y),
+    let ink = if hidden { tk.disabled } else { tk.text };
+    let at = pos2(left, rect.center().y);
+    let room = right - left;
+    let used = line(
+        ui,
+        at,
         Align2::LEFT_CENTER,
         &row.label,
-        FontId::proportional(Tokens::BODY),
-        if hidden { tk.text_dim } else { tk.text },
+        fonts::body(),
+        ink,
+        room,
     );
+    if used + 6.0 > room {
+        hit.on_hover_text(&row.label);
+    }
     event
+}
+/// The background of a row: selected, hovered or focused. It keeps a small distance to the edges of a dock.
+fn mark(ui: &Ui, rect: Rect, r: &Response, selected: bool) {
+    let tk = Tokens::get(ui.ctx());
+    let rect = rect.shrink2(vec2(4.0, 0.0));
+    if selected {
+        ui.painter()
+            .rect_filled(rect, Tokens::RADIUS, tk.accent_soft);
+    } else if r.hovered() {
+        ui.painter().rect_filled(rect, Tokens::RADIUS, tk.hover);
+    }
+    focus_ring(ui, rect, r);
+}
+/// One entry of a list with more than a name.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Entry<'a> {
+    pub icon: &'a str,
+    pub title: &'a str,
+    /// Dim text: next to the title, or below it with `tall`.
+    pub detail: &'a str,
+    /// Dim text at the right, such as a shortcut.
+    pub end: &'a str,
+    pub selected: bool,
+    pub tall: bool,
+}
+/// Draws an entry over the full width: 28 pt, or 44 pt with the detail on a second line.
+pub fn entry(ui: &mut Ui, e: &Entry) -> Response {
+    let tk = Tokens::get(ui.ctx());
+    let height = if e.tall { 44.0 } else { Tokens::CONTROL };
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let enabled = ui.is_enabled();
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::ListItem, enabled, e.selected, e.title)
+    });
+    mark(ui, rect, &r, e.selected);
+    let y = rect.center().y;
+    let quiet = tk.text_dim;
+    let ink = if enabled { tk.text } else { tk.text_dim };
+    let icon = if e.selected { tk.accent } else { quiet };
+    crate::base::icon_at(ui, pos2(rect.left() + 20.0, y), e.icon, icon);
+    let (body, right) = (fonts::body(), pos2(rect.right() - 12.0, y));
+    let end = line(
+        ui,
+        right,
+        Align2::RIGHT_CENTER,
+        e.end,
+        body.clone(),
+        quiet,
+        200.0,
+    );
+    let left = rect.left() + 38.0;
+    let room = right.x - end - 12.0 - left;
+    if e.tall {
+        let font = fonts::medium(ui.ctx(), Tokens::BODY);
+        line(
+            ui,
+            pos2(left, y - 1.0),
+            Align2::LEFT_BOTTOM,
+            e.title,
+            font,
+            ink,
+            room,
+        );
+        let small = egui::FontId::proportional(Tokens::SMALL);
+        line(
+            ui,
+            pos2(left, y + 2.0),
+            Align2::LEFT_TOP,
+            e.detail,
+            small,
+            quiet,
+            room,
+        );
+    } else {
+        let used = line(
+            ui,
+            pos2(left, y),
+            Align2::LEFT_CENTER,
+            e.title,
+            body.clone(),
+            ink,
+            room,
+        );
+        let at = pos2(left + used + 10.0, y);
+        line(
+            ui,
+            at,
+            Align2::LEFT_CENTER,
+            e.detail,
+            body,
+            quiet,
+            room - used - 10.0,
+        );
+    }
+    r
 }
 #[cfg(test)]
 pub(crate) mod test {
@@ -198,12 +243,12 @@ pub(crate) mod test {
         }];
         let at = |x| {
             let (ctx, mut got) = (Context::default(), None);
-            click(&ctx, pos2(x, 55.0), |ui| {
+            click(&ctx, pos2(x, 12.0), |ui| {
                 got = ui
                     .scope_builder(
                         egui::UiBuilder::new()
                             .max_rect(Rect::from_min_size(Pos2::ZERO, vec2(240.0, 300.0))),
-                        |ui| browser(ui, "Browser", &rows),
+                        |ui| list(ui, &rows),
                     )
                     .inner
                     .or(got.take());

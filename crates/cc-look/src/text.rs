@@ -10,11 +10,12 @@ const CATALOG: &[(&str, &str)] = &[
     ("cancel", "Cancel"),
     ("apply", "Apply"),
     ("done", "Done"),
-    ("search_commands", "Search commands"),
-    ("assistant", "Assistant"),
-    ("project.save", "Save"),
-    ("edit.undo", "Undo"),
-    ("edit.redo", "Redo"),
+    ("search", "Search"),
+    ("search_hint", "Search commands, sheets, parts and nets"),
+    (
+        "chat_empty",
+        "Connect an agent, then ask it to draw, check, simulate or route this project.",
+    ),
 ];
 
 #[cfg(test)]

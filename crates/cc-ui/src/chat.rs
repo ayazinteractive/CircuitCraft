@@ -1,5 +1,4 @@
 use crate::forms::button;
-use crate::tree::{card, header};
 use cc_look::{Tokens, text::t};
 use egui::{
     Align, Color32, Frame, Key, KeyboardShortcut, Label, Layout, Margin, Modifiers, RichText,
@@ -28,45 +27,49 @@ pub fn chat(
 ) -> Option<Event> {
     let tk = Tokens::get(ui.ctx());
     let mut event = None;
-    card(&tk).show(ui, |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        header(ui, &tk, Some("assistant"), t("assistant"));
-        Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(Tokens::GAP, Tokens::GAP);
-            ui.horizontal(|ui| {
-                ui.menu_button(t("Connect"), |ui| {
-                    for (i, agent) in agents.iter().enumerate() {
-                        if ui.button(*agent).clicked() {
-                            event = Some(Event::Connect(i));
-                            ui.close();
-                        }
+    Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = vec2(Tokens::GAP, Tokens::GAP);
+        ui.horizontal(|ui| {
+            let r = button(ui, &tk, t("Connect"), false);
+            egui::Popup::menu(&r).show(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if agents.is_empty() {
+                    ui.label(body(t("No agent is installed"), tk.text_dim));
+                }
+                for (i, agent) in agents.iter().enumerate() {
+                    if crate::forms::menu_row(ui, agent, "", false).clicked() {
+                        event = Some(Event::Connect(i));
+                        ui.close();
                     }
-                });
-                ui.add(Label::new(body(status, tk.text_dim)).truncate());
+                }
             });
-            // As the text box grows, the history shrinks by the height measured in the previous frame.
-            let key = ui.scope_id().with("composer_height");
-            let composer = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(80.0);
-            let room = (ui.available_height() - composer - Tokens::GAP).max(40.0);
-            ScrollArea::vertical()
-                .id_salt("chat_items")
-                .max_height(room)
-                .min_scrolled_height(40.0)
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for item in items {
-                        show_item(ui, &tk, item);
-                    }
-                });
-            let r = ui.scope(|ui| compose(ui, &tk, draft, busy));
-            event = r.inner.or(event.take());
-            let height = r.response.rect.height();
-            if (height - composer).abs() > 0.5 {
-                ui.data_mut(|d| d.insert_temp(key, height));
-                ui.ctx().request_repaint();
-            }
+            ui.add(Label::new(body(status, tk.text_dim)).truncate());
         });
+        // As the text box grows, the history shrinks by the height measured in the previous frame.
+        let key = ui.scope_id().with("composer_height");
+        let composer = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(80.0);
+        let room = (ui.available_height() - composer - Tokens::GAP).max(40.0);
+        ScrollArea::vertical()
+            .id_salt("chat_items")
+            .max_height(room)
+            .min_scrolled_height(40.0)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                if items.is_empty() {
+                    ui.label(body(t("chat_empty"), tk.text_dim));
+                }
+                for item in items {
+                    show_item(ui, &tk, item);
+                }
+            });
+        let r = ui.scope(|ui| compose(ui, &tk, draft, busy));
+        event = r.inner.or(event.take());
+        let height = r.response.rect.height();
+        if (height - composer).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(key, height));
+            ui.ctx().request_repaint();
+        }
     });
     event
 }
@@ -115,7 +118,7 @@ fn compose(ui: &mut Ui, tk: &Tokens, draft: &mut String, busy: bool) -> Option<E
     let mut send = false;
     Frame::NONE
         .fill(tk.control_fill)
-        .stroke(Stroke::new(1.0, tk.border))
+        .stroke(Stroke::new(1.0, tk.control_border))
         .corner_radius(Tokens::RADIUS)
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
@@ -126,7 +129,7 @@ fn compose(ui: &mut Ui, tk: &Tokens, draft: &mut String, busy: bool) -> Option<E
                     let r = ui.add(
                         TextEdit::multiline(draft)
                             .id_salt("chat_draft")
-                            .hint_text(t("Message"))
+                            .hint_text(RichText::new(t("Message")).color(tk.text_dim))
                             .text_color(tk.text)
                             .frame(Frame::NONE)
                             .desired_rows(1)

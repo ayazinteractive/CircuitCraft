@@ -1,4 +1,5 @@
-//! Colors, sizes, icons and text. No other crate hard-codes a color or a size.
+//! Colors, sizes, fonts, icons and text. No other crate hard-codes a color or a size.
+pub mod fonts;
 pub mod icons;
 pub mod text;
 pub mod tokens;
