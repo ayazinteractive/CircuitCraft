@@ -27,8 +27,10 @@
 - **Simulation:** operating point, transient, AC and DC sweep on a real [ngspice](https://ngspice.sourceforge.io/) engine,
   with cursors and measurements.
 - **PCB:** push routing, differential pairs, length tuning, zones, via stitching, teardrops, stackup with impedance, net
-  classes and area rules, checked in the background as you work.
-- **Autorouter:** runs in the background and can be cancelled. Nets it cannot route are reported with the reason.
+  classes and area rules, checked in the background as you work. Move a part and its tracks follow.
+- **Placement:** new parts arrive in groups that follow the schematic, and automatic placement gives you a starting point.
+- **Autorouter:** routes boards with fine-pitch parts such as an LQFP-64 completely. It can be cancelled, and nets it
+  cannot route are reported with the reason.
 - **3D view:** the finished board with the real bodies of its parts.
 - **Output:** one button writes a folder with Gerber X2, drill, paste, IPC-2581, ODB++, IPC-D-356, STEP, pick and place,
   BOM, PDF drawings and `.kicad_pcb`.
@@ -45,7 +47,7 @@
 
 You need [Rust](https://rustup.rs). [ngspice](https://ngspice.sourceforge.io/) is needed for simulation, and the libraries
 of an installed [KiCad](https://www.kicad.org) give you thousands of parts; both are optional. CircuitCraft is developed on
-macOS with Apple silicon. Its tests also pass on Linux.
+macOS with Apple silicon; the tests also run on Linux.
 
 ```bash
 brew install ngspice
@@ -56,14 +58,14 @@ git clone https://github.com/ayazinteractive/CircuitCraft.git && cd CircuitCraft
 ```
 
 ```bash
-cargo run -p circuitcraft
+cargo run --release -p circuitcraft
 ```
 
 The start page opens a sample circuit, your projects and KiCad projects. To take the sample all the way to a board:
 
-1. In **Simulate**, press **Run** to see the waveforms.
+1. In **Simulate**, press **Run** to see the voltages and currents.
 2. In **PCB**, press **Autoroute**.
-3. Under **Output**, write the folder with everything a manufacturer needs.
+3. Open the **Output** tab and press **Export for manufacturing**. You get one folder with everything a manufacturer needs.
 
 | Key | Schematic | PCB |
 |---|---|---|
@@ -78,14 +80,14 @@ The start page opens a sample circuit, your projects and KiCad projects. To take
 | `B` | | Fill zones |
 | `Esc` | Back to the select tool | Back to the select tool |
 
-Every shortcut can be changed under **Preferences**.
+These are the defaults; you can change them under **Preferences**.
 
 ## Use it from an AI agent
 
 Build the command-line tool:
 
 ```bash
-cargo build -p circuitcraft-cli
+cargo build --release -p circuitcraft-cli
 ```
 
 Then add it to any MCP client:
@@ -94,15 +96,18 @@ Then add it to any MCP client:
 {
   "mcpServers": {
     "circuitcraft": {
-      "command": "/path/to/CircuitCraft/target/debug/circuitcraft-cli",
+      "command": "/path/to/CircuitCraft/target/release/circuitcraft-cli",
       "args": ["mcp", "--allow-path", "/path/to/your/projects"]
     }
   }
 }
 ```
 
-The agent finds and runs commands, checks, simulates and routes, and reads short guides on how to do it well. It can only
-read and write files in its working folder and the folders you allow, and it must ask explicitly to overwrite a file.
+The agent searches for parts, runs commands, checks, simulates and routes. It can look at a picture of the schematic or the
+board, and it reads short guides on how to do things well. It can only read and write files in its working folder and the
+folders you allow, and it must say so explicitly to overwrite a file.
+
+`circuitcraft-cli commands` lists every command, and `circuitcraft-cli commands <id>` shows its parameters.
 
 The **Assistant** panel in the app speaks the [Agent Client Protocol](https://agentclientprotocol.com). Its agent works
 on the project you have open, and you choose whether it asks first, makes edits, or does everything. This panel has been
