@@ -74,6 +74,9 @@ IBM Plex Sans and Mono are distributed under SIL OFL 1.1; they are taken from IB
 Criterion: with CircuitCraft and SolidCraft open side by side, they must look like two products of the same family. The
 values below are written once, in `cc-look`; no number or color is repeated anywhere else.
 
+> The window layout changed after this was written: one toolbar of 40 points replaced the ribbon, and panels no longer
+> cover the canvas. [DESIGN.md](DESIGN.md) describes the layout in use; colours, spacing and components below still hold.
+
 ### 4.1 Window layout
 
 ```

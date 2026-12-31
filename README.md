@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/status-early%20draft-orange" alt="Status: early draft">
+  <img src="https://img.shields.io/badge/status-early%20version-orange" alt="Status: early version">
   <img src="https://img.shields.io/badge/Rust-2024-b7410e?logo=rust" alt="Rust 2024">
   <img src="https://img.shields.io/badge/UI-egui-3a88ee" alt="UI: egui">
   <img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-67ac09" alt="Licence: MIT OR Apache-2.0">
@@ -15,21 +15,24 @@
 ![PCB workspace with an autorouted board and a ground pour](docs/images/pcb.png)
 
 > [!WARNING]
-> CircuitCraft is an early draft. Do not send its Gerber files to a manufacturer without checking them in an
-> independent viewer first.
+> CircuitCraft is an early version. Before you order a board, open its output files in an independent viewer and check
+> them.
 
 ## What it does
 
-- **Schematic:** multi-sheet drawings with parts, wires, net names and electrical rule checks. Things that touch are
-  connected; wires that only cross are not.
-- **Simulation:** operating point, transient, AC and DC sweep on a real [ngspice](https://ngspice.sourceforge.io/) engine.
-- **PCB:** live ratsnest, push routing, differential pairs, length tuning, copper pours with thermal reliefs, net classes
-  and design rules, checked in the background as you work.
-- **3D view:** the finished board with mask, silkscreen, holes and part bodies.
-- **Library:** draw your own symbols and footprints, or import KiCad's.
-- **Autorouter:** grid-based A* with rip-up and reroute. It runs in the background and can be cancelled. Nets it cannot
-  route are reported with the reason.
-- **Output:** Gerber X2, Excellon drill files, solder paste, BOM and `.kicad_pcb`.
+- **Libraries:** finds the KiCad libraries installed on your computer. Search for a part, and it is placed with its
+  footprint, its 3D model and, where you attach one, its SPICE model. Draw your own symbols and footprints too.
+- **Schematic:** sheets inside sheets, buses, parts in several units, design variants, electrical rule checks, and a parts
+  table that copies to and from a spreadsheet.
+- **Simulation:** operating point, transient, AC and DC sweep on a real [ngspice](https://ngspice.sourceforge.io/) engine,
+  with cursors and measurements.
+- **PCB:** push routing, differential pairs, length tuning, zones, via stitching, teardrops, stackup with impedance, net
+  classes and area rules, checked in the background as you work.
+- **Autorouter:** runs in the background and can be cancelled. Nets it cannot route are reported with the reason.
+- **3D view:** the finished board with the real bodies of its parts.
+- **Output:** one button writes a folder with Gerber X2, drill, paste, IPC-2581, ODB++, IPC-D-356, pick and place, BOM,
+  PDF drawings and `.kicad_pcb`.
+- **KiCad projects:** open one directly. What cannot be carried over is listed.
 - **AI agents:** a built-in MCP server, and an assistant panel that connects to a coding agent you already use.
 
 | Schematic | Simulation |
@@ -40,8 +43,9 @@
 
 ## Getting started
 
-You need [Rust](https://rustup.rs) and, for simulation, ngspice. CircuitCraft has only been tested on macOS with Apple
-silicon so far.
+You need [Rust](https://rustup.rs). [ngspice](https://ngspice.sourceforge.io/) is needed for simulation, and the libraries
+of an installed [KiCad](https://www.kicad.org) give you thousands of parts; both are optional. CircuitCraft is developed on
+macOS with Apple silicon. Its tests also pass on Linux.
 
 ```bash
 brew install ngspice
@@ -55,24 +59,26 @@ git clone https://github.com/ayazinteractive/CircuitCraft.git && cd CircuitCraft
 cargo run -p circuitcraft
 ```
 
-The app opens with a small sample circuit. To take it all the way to a board:
+The start page opens a sample circuit, your projects and KiCad projects. To take the sample all the way to a board:
 
 1. In **Simulate**, press **Run** to see the waveforms.
-2. In **PCB**, open **Route** and press **Autoroute**.
-3. Press **Pour GND**, then **Fill**, and run the check under **Check**.
-4. Export from **Output**.
+2. In **PCB**, press **Autoroute**.
+3. Under **Output**, write the folder with everything a manufacturer needs.
 
 | Key | Schematic | PCB |
 |---|---|---|
+| `Cmd+K` | Search commands, parts and nets | Search commands, parts and nets |
+| `P` | Place a part | |
 | `W` | Wire | |
 | `T` | | Track |
-| `P` | Part picker | |
 | `V` | | Via |
 | `R` | Rotate | Rotate |
 | `X` | Mirror | |
-| `F` | Fit to view | Flip side |
-| `Esc` | Select tool | Select tool |
-| `S` | Search commands | Search commands |
+| `F` | Fit to view | Flip to the other side |
+| `B` | | Fill zones |
+| `Esc` | Back to the select tool | Back to the select tool |
+
+Every shortcut can be changed under **Preferences**.
 
 ## Use it from an AI agent
 
@@ -95,9 +101,8 @@ Then add it to any MCP client:
 }
 ```
 
-The agent gets ten tools for finding and running commands, inspecting the project, checking, simulating, autorouting and
-reading short guides. It can only read and write files in its working folder and the folders you allow, and it must ask
-explicitly to overwrite a file.
+The agent finds and runs commands, checks, simulates and routes, and reads short guides on how to do it well. It can only
+read and write files in its working folder and the folders you allow, and it must ask explicitly to overwrite a file.
 
 The **Assistant** panel in the app speaks the [Agent Client Protocol](https://agentclientprotocol.com). Its agent works
 on the project you have open, and you choose whether it asks first, makes edits, or does everything. This panel has been
@@ -112,7 +117,7 @@ same ones.
 |---|---|
 | Foundation | `cc-geom` (integer nanometre geometry), `cc-model` (project and file format) |
 | Rules | `cc-net` (connectivity, ERC), `cc-drc` (design rules) |
-| Work | `cc-spice`, `cc-route`, `cc-pour`, `cc-kicad`, `cc-fab` |
+| Work | `cc-spice`, `cc-route`, `cc-pour`, `cc-kicad`, `cc-library`, `cc-step`, `cc-fab` |
 | Commands | `cc-engine` (commands, undo, permissions), `cc-mcp`, `cc-agent` |
 | Interface | `cc-look`, `cc-ui`, `cc-canvas`, `cc-app` |
 
@@ -122,13 +127,14 @@ Projects are saved as plain JSON files, so they work well with git. Run the test
 cargo test --workspace
 ```
 
-Design documents: [specification](docs/SPEC.md), [contracts](docs/CONTRACTS.md) and [plan](docs/PLAN.md).
+Design documents: [specification](docs/SPEC.md), [interface](docs/DESIGN.md), [contracts](docs/CONTRACTS.md) and
+[comparison with Altium Designer](docs/ALTIUM.md).
 
 ## Not there yet
 
-- Keepout, stackup and area rule editing, copy and paste, and PDF output
 - A trial of the assistant panel with a real agent
-- Testing on Windows and Linux
+- Testing by hand on Windows and Linux
+- Altium's own file formats, rigid-flex, multi-channel design
 
 The full list is in [`docs/STATUS.md`](docs/STATUS.md).
 
