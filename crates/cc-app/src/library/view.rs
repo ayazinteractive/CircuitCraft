@@ -428,7 +428,10 @@ mod tests {
         let DrawingKind::Seg(Seg::Arc { a, mid, b }) = f.drawings[old].kind.clone() else {
             panic!("{:?}", f.drawings[old]);
         };
-        assert_eq!([a, mid, b], [Pt::mm(-1.0, 1.0), Pt::mm(0.0, 1.5), Pt::mm(1.0, 1.0)]);
+        assert_eq!(
+            [a, mid, b],
+            [Pt::mm(-1.0, 1.0), Pt::mm(0.0, 1.5), Pt::mm(1.0, 1.0)]
+        );
         apply(&mut s, "tool.text");
         click(&ctx, &mut s, v.to_screen(FOOTPRINT, Pt::mm(0.0, -1.0)));
         assert_eq!(s.library.sel, Some(Sel::Art(old + 1)));
@@ -463,7 +466,10 @@ mod tests {
         frame(&ctx, &mut s, vec![Event::Text("OUT".into())]);
         press(&ctx, &mut s, Key::Enter);
         let pins = s.library.part().pins;
-        assert_eq!((pins[0].name.as_str(), pins[1].name.as_str()), ("IN", "OUT"));
+        assert_eq!(
+            (pins[0].name.as_str(), pins[1].name.as_str()),
+            ("IN", "OUT")
+        );
         assert_eq!(pins.len(), 3, "Enter after the last row adds a pin");
         frame(&ctx, &mut s, vec![Event::Text("7".into())]);
         press(&ctx, &mut s, Key::ArrowUp);
@@ -475,7 +481,10 @@ mod tests {
         }
         frame(&ctx, &mut s, vec![Event::Text("45".into())]);
         press(&ctx, &mut s, Key::ArrowUp);
-        assert_eq!(s.library.part().footprint.unwrap().pads[1].rot, Angle(45_000));
+        assert_eq!(
+            s.library.part().footprint.unwrap().pads[1].rot,
+            Angle(45_000)
+        );
     }
     #[test]
     fn an_installed_row_opens_and_a_change_makes_a_copy() {

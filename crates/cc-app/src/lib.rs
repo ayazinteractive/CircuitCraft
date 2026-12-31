@@ -9,6 +9,6 @@ pub mod schematic;
 pub mod shell;
 pub mod simulate;
 pub mod state;
-pub fn run() -> Result<(), String> {
-    shell::run()
+pub fn run(project: Option<std::path::PathBuf>) -> Result<(), String> {
+    shell::run(project)
 }

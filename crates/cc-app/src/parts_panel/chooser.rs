@@ -33,7 +33,11 @@ pub(crate) fn chooser(
     } else {
         tk.control_border
     };
-    let fill = if r.hovered() { tk.hover } else { tk.control_fill };
+    let fill = if r.hovered() {
+        tk.hover
+    } else {
+        tk.control_fill
+    };
     ui.painter().rect(
         rect,
         CornerRadius::same(Tokens::RADIUS),

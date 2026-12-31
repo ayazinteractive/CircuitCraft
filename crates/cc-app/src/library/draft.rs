@@ -212,7 +212,9 @@ impl Array {
     pub fn add(&self, part: &mut Part) -> Result<Sel, String> {
         let (nx, ny) = (self.columns, self.rows);
         if nx == 0 || ny == 0 || nx.saturating_mul(ny) > MAX_ARRAY {
-            return Err(format!("Columns times rows must be between 1 and {MAX_ARRAY}."));
+            return Err(format!(
+                "Columns times rows must be between 1 and {MAX_ARRAY}."
+            ));
         }
         if (nx > 1 && self.pitch.x.0 <= 0) || (ny > 1 && self.pitch.y.0 <= 0) {
             return Err("The pitch must be larger than zero.".into());
@@ -306,7 +308,11 @@ pub fn forms(form: Form, a: Pt, b: Pt, footprint: bool) -> Vec<DrawingKind> {
     }
 }
 /// Adds drawings to the symbol, or to a layer of the footprint; the last one is selected.
-pub fn add_drawings(part: &mut Part, kinds: Vec<DrawingKind>, layer: Option<LayerId>) -> Option<Sel> {
+pub fn add_drawings(
+    part: &mut Part,
+    kinds: Vec<DrawingKind>,
+    layer: Option<LayerId>,
+) -> Option<Sel> {
     if kinds.is_empty() {
         return None;
     }
@@ -344,7 +350,13 @@ fn bounds(v: &[Pt]) -> Option<(Pt, Pt)> {
         x: x.clone().min()?,
         y: y.clone().min()?,
     };
-    Some((lo, Pt { x: x.max()?, y: y.max()? }))
+    Some((
+        lo,
+        Pt {
+            x: x.max()?,
+            y: y.max()?,
+        },
+    ))
 }
 /// Replaces the courtyard with a rectangle around pads and body. `false`: there is nothing to surround.
 pub fn courtyard(f: &mut Footprint, excess: Nm) -> bool {
@@ -358,16 +370,16 @@ pub fn courtyard(f: &mut Footprint, excess: Nm) -> bool {
     // Outwards to 0.01 mm.
     let down = |v: Nm| (v.0 - excess.0).div_euclid(10_000) * 10_000;
     let up = |v: Nm| -((-v.0 - excess.0).div_euclid(10_000) * 10_000);
-    let (a, b) = (
-        Pt::new(down(lo.x), down(lo.y)),
-        Pt::new(up(hi.x), up(hi.y)),
+    let (a, b) = (Pt::new(down(lo.x), down(lo.y)), Pt::new(up(hi.x), up(hi.y)));
+    f.drawings.extend(
+        forms(Form::Rect, a, b, true)
+            .into_iter()
+            .map(|kind| Drawing {
+                layer: F_COURTYARD,
+                width: Nm(50_000),
+                kind,
+            }),
     );
-    f.drawings
-        .extend(forms(Form::Rect, a, b, true).into_iter().map(|kind| Drawing {
-            layer: F_COURTYARD,
-            width: Nm(50_000),
-            kind,
-        }));
     true
 }
 pub fn delete(part: &mut Part, sel: Sel) {
@@ -429,7 +441,11 @@ pub fn set_drill(pad: &mut Pad, size: Pt) {
     let old = pad.drill.take();
     if size.x.0 <= 0 || size.y.0 <= 0 {
         if old.is_some() {
-            let side = if pad.layers.contains(&F_CU) { F_CU } else { B_CU };
+            let side = if pad.layers.contains(&F_CU) {
+                F_CU
+            } else {
+                B_CU
+            };
             let paste = is_open(pad, false);
             set_copper(pad, &[side], paste);
         }
@@ -802,14 +818,20 @@ mod tests {
         assert_eq!(a.add(&mut p), Ok(Sel::Pin(5)));
         let at = |n: &str| p.pins.iter().find(|x| x.number == n).unwrap();
         assert_eq!(at("1").at, Pt::new(-4 * GRID, -2 * GRID));
-        assert_eq!((at("4").at, at("4").dir), (Pt::new(4 * GRID, 2 * GRID), Angle(0)));
+        assert_eq!(
+            (at("4").at, at("4").dir),
+            (Pt::new(4 * GRID, 2 * GRID), Angle(0))
+        );
         assert_eq!(next_number(&p, false), 7);
         (a.pads, a.rows, a.columns, a.order) = (true, 21, 2, Order::Balls);
         (a.pitch, p) = (Pt::mm(0.8, 0.8), Part::default());
         a.add(&mut p).unwrap();
         let pads = &p.footprint.as_ref().unwrap().pads;
         let names: Vec<_> = pads.iter().map(|x| x.number.as_str()).collect();
-        assert_eq!((names[0], names[3], names[16], names[41]), ("A1", "B2", "J1", "AA2"));
+        assert_eq!(
+            (names[0], names[3], names[16], names[41]),
+            ("A1", "B2", "J1", "AA2")
+        );
         assert_eq!(pads[0].size, Pt::mm(0.48, 0.48));
         a.columns = u32::MAX;
         assert!(a.add(&mut p).is_err());
@@ -822,9 +844,16 @@ mod tests {
         for _ in 0..2 {
             assert!(courtyard(&mut f, Nm::mm(0.25)));
         }
-        let yard: Vec<_> = f.drawings.iter().filter(|d| d.layer == F_COURTYARD).collect();
+        let yard: Vec<_> = f
+            .drawings
+            .iter()
+            .filter(|d| d.layer == F_COURTYARD)
+            .collect();
         assert_eq!(yard.len(), 4);
-        assert_eq!(points(&yard[0].kind), [Pt::mm(-1.7, -0.98), Pt::mm(1.7, -0.98)]);
+        assert_eq!(
+            points(&yard[0].kind),
+            [Pt::mm(-1.7, -0.98), Pt::mm(1.7, -0.98)]
+        );
         assert!(!courtyard(&mut Footprint::default(), Nm::mm(0.25)));
     }
     #[test]
@@ -845,7 +874,10 @@ mod tests {
         set_drill(&mut pads[0], Pt::mm(0.9, 0.9));
         assert!(!is_open(&pads[0], true));
         set_drill(&mut pads[0], Pt::default());
-        assert_eq!((&pads[0].drill, &pads[0].layers), (&None, &vec![F_CU, F_MASK, F_PASTE]));
+        assert_eq!(
+            (&pads[0].drill, &pads[0].layers),
+            (&None, &vec![F_CU, F_MASK, F_PASTE])
+        );
         set_back(&mut pads[0], true);
         assert_eq!(pads[0].layers, [B_CU, B_MASK, B_PASTE]);
         // A covered pad stays covered.

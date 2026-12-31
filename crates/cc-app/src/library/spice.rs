@@ -52,11 +52,21 @@ fn blocks(text: &str) -> Vec<Block> {
         let rest: Vec<&str> = words.collect();
         let subckt = word == ".subckt";
         depth = u32::from(subckt);
-        let kind = rest.first().map_or("", |k| k.split('(').next().unwrap_or(k));
+        let kind = rest
+            .first()
+            .map_or("", |k| k.split('(').next().unwrap_or(k));
         out.push(Block {
             name: name.into(),
-            kind: if subckt { "SUBCKT".into() } else { kind.to_uppercase() },
-            pins: if subckt { pins(&rest.join(" ")) } else { Vec::new() },
+            kind: if subckt {
+                "SUBCKT".into()
+            } else {
+                kind.to_uppercase()
+            },
+            pins: if subckt {
+                pins(&rest.join(" "))
+            } else {
+                Vec::new()
+            },
             text: line.trim_start().into(),
         });
     }
@@ -89,12 +99,17 @@ pub fn model(text: &str, name: &str, part: &Part) -> Result<SpiceModel, String> 
         k => return Err(format!("{name} is of type {k}, which is not supported.")),
     };
     if block.kind == "SUBCKT" && !block.text.to_lowercase().contains("\n.ends") {
-        return Err(format!("{name} has no .ends line, the file is not complete."));
+        return Err(format!(
+            "{name} has no .ends line, the file is not complete."
+        ));
     }
     let mut used = vec![first];
     let mut i = 0;
     while let Some(&at) = used.get(i) {
-        for word in all[at].text.split(|c: char| c.is_whitespace() || "()=,".contains(c)) {
+        for word in all[at]
+            .text
+            .split(|c: char| c.is_whitespace() || "()=,".contains(c))
+        {
             if let Some(k) = find(word).filter(|k| !used.contains(k)) {
                 used.push(k);
             }
@@ -147,7 +162,10 @@ mod tests {
         let m = model(FILE, "amp", &part(&["IN+", "IN-", "OUT", "VCC"])).unwrap();
         assert_eq!((m.element, m.nodes.join(" ")), ('X', "3 1 2 4".into()));
         let card = m.card.unwrap();
-        assert!(card.starts_with(".subckt AMP") && card.contains(".ends AMP"), "{card}");
+        assert!(
+            card.starts_with(".subckt AMP") && card.contains(".ends AMP"),
+            "{card}"
+        );
         assert!(card.ends_with(".model DX D(IS=1n\n+ N=1.2)"), "{card}");
         assert!(!card.contains("Q1"));
         let m = model(FILE, "AMP", &part(&["a", "b", "c", "d"])).unwrap();

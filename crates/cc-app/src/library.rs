@@ -2,8 +2,6 @@
 mod canvas;
 mod draft;
 mod props;
-#[cfg(test)]
-mod shots;
 mod spice;
 mod table;
 mod view;
@@ -655,6 +653,9 @@ mod tests {
         builtin(&mut s, "2N3904");
         let path = std::env::temp_dir().join(format!("cc-model-{}.lib", std::process::id()));
         std::fs::write(&path, ".model BC547 NPN(IS=1f\n+ BF=300)\n").unwrap();
+        read_models(&mut s, &path.to_string_lossy());
+        let found = vec![("BC547".to_string(), "NPN".to_string())];
+        assert!(matches!(&s.library.panel, Panel::Models(_, x) if *x == found));
         attach(&mut s, &path.to_string_lossy(), "BC547");
         std::fs::remove_file(&path).unwrap();
         let m = open(&s).part.spice.clone().unwrap();

@@ -5,9 +5,7 @@ use crate::parts_panel::scene;
 use cc_canvas::{View, board, schematic};
 use cc_look::{EdaTokens, Tokens};
 use cc_model::*;
-use egui::{
-    Align2, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, vec2,
-};
+use egui::{Align2, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, vec2};
 
 /// The drawing the active tool makes from its points so far.
 fn drawing(l: &Library, pads: bool, now: Pt) -> Vec<DrawingKind> {
@@ -28,7 +26,14 @@ fn layer(l: &Library, pads: bool) -> Option<LayerId> {
     pads.then(|| l.layer.unwrap_or(F_SILK))
 }
 /// Press, drag and release draw a line, a rectangle or a circle; an arc needs a click for its third point.
-fn draw(resp: &egui::Response, l: &mut Library, p: &Project, at: Option<Pt>, from: Option<Pt>, pads: bool) {
+fn draw(
+    resp: &egui::Response,
+    l: &mut Library,
+    p: &Project,
+    at: Option<Pt>,
+    from: Option<Pt>,
+    pads: bool,
+) {
     let grid = if pads { draft::ART_GRID } else { draft::FINE };
     if l.tool == Tool::Text {
         let Some(at) = at.filter(|_| resp.clicked()) else {
@@ -74,7 +79,14 @@ fn draw(resp: &egui::Response, l: &mut Library, p: &Project, at: Option<Pt>, fro
     l.corner = None;
 }
 /// Selects and drags in one view; a finished drag is one undo step.
-fn input(ui: &egui::Ui, resp: &egui::Response, l: &mut Library, p: &Project, view: View, pads: bool) {
+fn input(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    l: &mut Library,
+    p: &Project,
+    view: View,
+    pads: bool,
+) {
     // Pressing here commits a text field before the selection changes.
     if resp.is_pointer_button_down_on()
         && let Some(id) = ui.memory(|m| m.focused())

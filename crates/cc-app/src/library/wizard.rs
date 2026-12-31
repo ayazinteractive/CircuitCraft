@@ -86,13 +86,73 @@ impl Wizard {
         let zero = s(0.0, 0.0);
         // pins, pins on the left, pitch, body width and length, height, span, lead length, lead width, exposed pad
         let (pins, side, pitch, body, height, span, lead, lead_width, pad) = match family {
-            Family::Chip => (2, 1, 0.0, (1.6, 0.8), 0.55, s(1.5, 1.7), s(0.15, 0.45), s(0.7, 0.9), 0.0),
-            Family::Soic => (8, 4, 1.27, (3.9, 4.9), 1.75, s(5.8, 6.2), s(0.4, 1.27), s(0.31, 0.51), 0.0),
-            Family::Qfp => (48, 12, 0.5, (7.0, 7.0), 1.6, s(8.8, 9.2), s(0.45, 0.75), s(0.17, 0.27), 0.0),
-            Family::Qfn => (32, 8, 0.5, (5.0, 5.0), 0.9, s(4.9, 5.1), s(0.3, 0.5), s(0.18, 0.3), 3.1),
-            Family::Sot => (3, 2, 0.95, (1.3, 2.9), 1.1, s(2.25, 2.55), s(0.3, 0.6), s(0.3, 0.5), 0.0),
+            Family::Chip => (
+                2,
+                1,
+                0.0,
+                (1.6, 0.8),
+                0.55,
+                s(1.5, 1.7),
+                s(0.15, 0.45),
+                s(0.7, 0.9),
+                0.0,
+            ),
+            Family::Soic => (
+                8,
+                4,
+                1.27,
+                (3.9, 4.9),
+                1.75,
+                s(5.8, 6.2),
+                s(0.4, 1.27),
+                s(0.31, 0.51),
+                0.0,
+            ),
+            Family::Qfp => (
+                48,
+                12,
+                0.5,
+                (7.0, 7.0),
+                1.6,
+                s(8.8, 9.2),
+                s(0.45, 0.75),
+                s(0.17, 0.27),
+                0.0,
+            ),
+            Family::Qfn => (
+                32,
+                8,
+                0.5,
+                (5.0, 5.0),
+                0.9,
+                s(4.9, 5.1),
+                s(0.3, 0.5),
+                s(0.18, 0.3),
+                3.1,
+            ),
+            Family::Sot => (
+                3,
+                2,
+                0.95,
+                (1.3, 2.9),
+                1.1,
+                s(2.25, 2.55),
+                s(0.3, 0.6),
+                s(0.3, 0.5),
+                0.0,
+            ),
             Family::Header => (4, 4, 2.54, (2.54, 0.0), 8.5, zero, zero, s(0.9, 0.9), 0.0),
-            Family::Dip => (8, 4, 2.54, (6.35, 9.27), 4.5, s(7.62, 7.62), zero, s(0.36, 0.56), 0.0),
+            Family::Dip => (
+                8,
+                4,
+                2.54,
+                (6.35, 9.27),
+                4.5,
+                s(7.62, 7.62),
+                zero,
+                s(0.36, 0.56),
+                0.0,
+            ),
         };
         Wizard {
             family,
@@ -127,7 +187,11 @@ impl Wizard {
             Family::Sot if n == 3 => "SOT-23".into(),
             Family::Sot => format!("SOT-23-{n}"),
             Family::Header => {
-                format!("PinHeader_{}x{:02}_{pitch}", self.rows, n / self.rows.max(1))
+                format!(
+                    "PinHeader_{}x{:02}_{pitch}",
+                    self.rows,
+                    n / self.rows.max(1)
+                )
             }
             Family::Dip => format!("DIP-{n}_W{}mm", mm(self.span.1)),
         }
@@ -141,13 +205,26 @@ impl Wizard {
         }
         let limit = Nm::mm(200.0);
         let lengths = [
-            self.pitch, self.width, self.length, self.height, self.span.0, self.span.1, self.lead.0,
-            self.lead.1, self.lead_width.0, self.lead_width.1, self.exposed.x, self.exposed.y,
+            self.pitch,
+            self.width,
+            self.length,
+            self.height,
+            self.span.0,
+            self.span.1,
+            self.lead.0,
+            self.lead.1,
+            self.lead_width.0,
+            self.lead_width.1,
+            self.exposed.x,
+            self.exposed.y,
         ];
         if lengths.iter().any(|v| v.0 < 0 || *v > limit) {
             return fail("Every dimension must be between 0 and 200 mm.");
         }
-        if [self.span, self.lead, self.lead_width].iter().any(|r| r.0 > r.1) {
+        if [self.span, self.lead, self.lead_width]
+            .iter()
+            .any(|r| r.0 > r.1)
+        {
             return fail("A range must start with its smaller value.");
         }
         if f != Chip && self.pitch.0 <= 0 {
@@ -171,7 +248,9 @@ impl Wizard {
             Header if self.rows == 0 || !self.pins.is_multiple_of(self.rows) => {
                 fail("The pins do not divide into full rows.")
             }
-            Qfp | Qfn if !self.pins.is_multiple_of(2) || self.side == 0 || self.side > self.pins / 2 => {
+            Qfp | Qfn
+                if !self.pins.is_multiple_of(2) || self.side == 0 || self.side > self.pins / 2 =>
+            {
                 fail("The left and right sides cannot have more pins than the package.")
             }
             Header | Dip if self.pitch.to_mm() < self.drill() + 0.3 + GAP => {
@@ -211,7 +290,11 @@ impl Wizard {
             width = width.min(self.pitch.to_mm() - GAP);
         }
         if self.exposed.x.0 > 0 {
-            let across = if more == 0.0 { self.exposed.x } else { self.exposed.y };
+            let across = if more == 0.0 {
+                self.exposed.x
+            } else {
+                self.exposed.y
+            };
             inner = inner.max(across.to_mm() + 2.0 * SILK_GAP);
         }
         if width <= 0.05 || outer - inner <= 0.1 {
@@ -249,7 +332,12 @@ impl Wizard {
                 let left = self.pins.div_ceil(2);
                 let right = self.pins - left;
                 for i in 0..left {
-                    smd(-x, along(i, left) * if left == 2 && right == 1 { 2.0 } else { 1.0 }, long, w);
+                    smd(
+                        -x,
+                        along(i, left) * if left == 2 && right == 1 { 2.0 } else { 1.0 },
+                        long,
+                        w,
+                    );
                 }
                 for i in (0..right).rev() {
                     // The two right pins of a five pin SOT-23 stand at the ends.
@@ -265,18 +353,28 @@ impl Wizard {
                 let (outer, inner, w) = self.land((self.length - self.width).to_mm())?;
                 let (y, tall) = ((outer + inner) / 4.0, (outer - inner) / 2.0);
                 (0..top).for_each(|i| smd(along(i, top), y, w, tall));
-                (0..side).rev().for_each(|i| smd(x, along(i, side), long, w));
+                (0..side)
+                    .rev()
+                    .for_each(|i| smd(x, along(i, side), long, w));
                 (0..top).rev().for_each(|i| smd(along(i, top), -y, w, tall));
                 self.exposed_pad(&mut pads);
             }
             Family::Header | Family::Dip => {
                 let drill = self.drill();
                 let size = (drill + 0.7).min(pitch - GAP);
-                let n = if self.family == Family::Dip { 2 } else { self.rows };
+                let n = if self.family == Family::Dip {
+                    2
+                } else {
+                    self.rows
+                };
                 let long = self.pins / n;
                 let at = |i: u32| match self.family {
                     Family::Dip => {
-                        let (x, i) = if i < long { (-0.5, i) } else { (0.5, self.pins - 1 - i) };
+                        let (x, i) = if i < long {
+                            (-0.5, i)
+                        } else {
+                            (0.5, self.pins - 1 - i)
+                        };
                         (x * self.span.1.to_mm(), along(i, long))
                     }
                     _ => (along(i % n, n), along(i / n, long)),
@@ -288,7 +386,11 @@ impl Wizard {
                         at: Pt::mm(round4(x), round4(y)),
                         rot: Angle(0),
                         size: Pt::mm(size, size),
-                        shape: if i == 0 { PadShape::Rect } else { PadShape::Round },
+                        shape: if i == 0 {
+                            PadShape::Rect
+                        } else {
+                            PadShape::Round
+                        },
                         drill: Some(Drill {
                             size: Pt::mm(drill, drill),
                             plated: true,
@@ -350,7 +452,11 @@ impl Wizard {
     }
     /// Body outline on the fabrication layer, the same outline clear of the pads on the silkscreen, and a dot at pin 1.
     fn art(&self, f: &mut Footprint, w: f64, h: f64) {
-        let cut = if self.family == Family::Chip { 0.0 } else { (w.min(h) * 0.5).min(1.0) };
+        let cut = if self.family == Family::Chip {
+            0.0
+        } else {
+            (w.min(h) * 0.5).min(1.0)
+        };
         let ring = [(-w + cut, -h), (w, -h), (w, h), (-w, h), (-w, -h + cut)];
         let mut line = |layer, width, a: (f64, f64), b: (f64, f64)| {
             if a != b {
@@ -389,7 +495,13 @@ impl Wizard {
                 let (at, half) = if flat { (sign * h, w) } else { (sign * w, h) };
                 let mut blocked: Vec<(f64, f64)> = boxes
                     .iter()
-                    .filter(|b| if flat { b[1] < at && at < b[3] } else { b[0] < at && at < b[2] })
+                    .filter(|b| {
+                        if flat {
+                            b[1] < at && at < b[3]
+                        } else {
+                            b[0] < at && at < b[2]
+                        }
+                    })
                     .map(|b| if flat { (b[0], b[2]) } else { (b[1], b[3]) })
                     .collect();
                 blocked.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -398,7 +510,11 @@ impl Wizard {
                 for (a, b) in blocked {
                     if a.min(half) - from >= 0.2 {
                         let to = a.min(half);
-                        silk.push(if flat { ((from, at), (to, at)) } else { ((at, from), (at, to)) });
+                        silk.push(if flat {
+                            ((from, at), (to, at))
+                        } else {
+                            ((at, from), (at, to))
+                        });
                     }
                     from = from.max(b);
                 }
@@ -435,7 +551,10 @@ fn round4(v: f64) -> f64 {
 /// Reads "6", "5.8-6.2" or "6±0.2", each with an optional unit.
 pub fn parse_span(text: &str) -> Option<Span> {
     let length = |t: &str| cc_geom::units::parse_length(t.trim()).filter(|v| v.0 >= 0);
-    let text = text.replace(['–', '—'], "-").replace("to", "-").replace("+/-", "±");
+    let text = text
+        .replace(['–', '—'], "-")
+        .replace("to", "-")
+        .replace("+/-", "±");
     if let Some((mid, tol)) = text.split_once('±') {
         let (mid, tol) = (length(mid)?, length(tol)?);
         return Some((mid - tol, mid + tol)).filter(|s| s.0.0 >= 0);
@@ -456,7 +575,9 @@ pub fn span_text(s: Span) -> String {
 mod tests {
     use super::*;
     fn all() -> impl Iterator<Item = (Family, Footprint)> {
-        Family::ALL.into_iter().map(|f| (f, Wizard::new(f).build().unwrap()))
+        Family::ALL
+            .into_iter()
+            .map(|f| (f, Wizard::new(f).build().unwrap()))
     }
     #[test]
     fn soic_matches_the_worked_example() {
@@ -465,22 +586,39 @@ mod tests {
         assert_eq!(f.pads.len(), 8);
         assert_eq!(f.pads[0].size, Pt::mm(1.97, 0.6));
         assert_eq!(f.pads[0].at.y, Nm::mm(-1.905));
-        assert!((f.pads[0].at.x.to_mm() + 2.473).abs() < 0.002, "{:?}", f.pads[0]);
-        assert_eq!((f.pads[4].at.x, f.pads[4].at.y), (Nm(-f.pads[0].at.x.0), Nm::mm(1.905)));
+        assert!(
+            (f.pads[0].at.x.to_mm() + 2.473).abs() < 0.002,
+            "{:?}",
+            f.pads[0]
+        );
+        assert_eq!(
+            (f.pads[4].at.x, f.pads[4].at.y),
+            (Nm(-f.pads[0].at.x.0), Nm::mm(1.905))
+        );
     }
     #[test]
     fn every_family_keeps_pads_silk_and_courtyard_apart() {
         for (family, f) in all() {
-            let copper: Vec<_> = f.pads.iter().filter(|p| p.layers.contains(&F_CU)).map(pad_box).collect();
+            let copper: Vec<_> = f
+                .pads
+                .iter()
+                .filter(|p| p.layers.contains(&F_CU))
+                .map(pad_box)
+                .collect();
             for (i, a) in copper.iter().enumerate() {
                 for b in &copper[i + 1..] {
                     let dx = (a.0.x.max(b.0.x) - a.1.x.min(b.1.x)).to_mm();
                     let dy = (a.0.y.max(b.0.y) - a.1.y.min(b.1.y)).to_mm();
-                    assert!(dx.max(0.0).hypot(dy.max(0.0)) >= GAP - 0.006, "{family:?}: {dx} {dy}");
+                    assert!(
+                        dx.max(0.0).hypot(dy.max(0.0)) >= GAP - 0.006,
+                        "{family:?}: {dx} {dy}"
+                    );
                 }
             }
             for d in f.drawings.iter().filter(|d| d.layer == F_SILK) {
-                let DrawingKind::Seg(Seg::Line { a, b }) = &d.kind else { continue };
+                let DrawingKind::Seg(Seg::Line { a, b }) = &d.kind else {
+                    continue;
+                };
                 for q in &copper {
                     let gap = Nm::mm(SILK_GAP + SILK / 2.0 - 0.001);
                     let apart = a.x.max(b.x) < q.0.x - gap + Nm(2000)
@@ -525,8 +663,16 @@ mod tests {
         assert!(at(9).y.0 > 0 && at(9).x < at(16).x);
         assert!(at(17).x.0 > 0 && at(17).y > at(24).y);
         assert!(at(25).y.0 < 0 && at(25).x > at(32).x);
-        assert_eq!((f.pads[32].number.as_str(), f.pads[32].at), ("33", Pt::default()));
-        let sot = Wizard { pins: 5, ..Wizard::new(Family::Sot) }.build().unwrap();
+        assert_eq!(
+            (f.pads[32].number.as_str(), f.pads[32].at),
+            ("33", Pt::default())
+        );
+        let sot = Wizard {
+            pins: 5,
+            ..Wizard::new(Family::Sot)
+        }
+        .build()
+        .unwrap();
         let y: Vec<_> = sot.pads.iter().map(|p| p.at.y.to_mm()).collect();
         assert_eq!(y, [-0.95, 0.0, 0.95, 0.95, -0.95]);
     }
@@ -556,7 +702,10 @@ mod tests {
         assert_eq!(parse_span("5.8 – 6.2"), mm(5.8, 6.2));
         assert_eq!(parse_span("6 ± 0.2 mm"), mm(5.8, 6.2));
         assert_eq!(parse_span("5.8 to 6.2"), mm(5.8, 6.2));
-        assert_eq!(parse_span(&span_text((Nm::mm(5.8), Nm::mm(6.2)))), mm(5.8, 6.2));
+        assert_eq!(
+            parse_span(&span_text((Nm::mm(5.8), Nm::mm(6.2)))),
+            mm(5.8, 6.2)
+        );
         for bad in ["", "6.2-5.8", "-1", "1-2-3", "x"] {
             assert_eq!(parse_span(bad), None, "{bad}");
         }
@@ -564,7 +713,8 @@ mod tests {
     /// Compares with installed KiCad footprints of the same package. Run with `--nocapture` for the numbers.
     #[test]
     fn close_to_installed_footprints() {
-        let root = std::path::Path::new("/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints");
+        let root =
+            std::path::Path::new("/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints");
         if !root.is_dir() {
             println!("skipped: no installed KiCad footprints");
             return;
@@ -574,22 +724,53 @@ mod tests {
         let base = Wizard::new;
         let cases = [
             ("Resistor_SMD.pretty/R_0603_1608Metric", base(Family::Chip)),
-            ("Resistor_SMD.pretty/R_1206_3216Metric", Wizard {
-                width: mm(3.2), length: mm(1.6), span: s(3.0, 3.4), lead: s(0.25, 0.75), lead_width: s(1.45, 1.75),
-                ..base(Family::Chip)
-            }),
-            ("Package_SO.pretty/SOIC-8_3.9x4.9mm_P1.27mm", base(Family::Soic)),
-            ("Package_SO.pretty/TSSOP-16_4.4x5mm_P0.65mm", Wizard {
-                pins: 16, pitch: mm(0.65), width: mm(4.4), length: mm(5.0), span: s(6.2, 6.6), lead: s(0.45, 0.75),
-                lead_width: s(0.19, 0.3), ..base(Family::Soic)
-            }),
+            (
+                "Resistor_SMD.pretty/R_1206_3216Metric",
+                Wizard {
+                    width: mm(3.2),
+                    length: mm(1.6),
+                    span: s(3.0, 3.4),
+                    lead: s(0.25, 0.75),
+                    lead_width: s(1.45, 1.75),
+                    ..base(Family::Chip)
+                },
+            ),
+            (
+                "Package_SO.pretty/SOIC-8_3.9x4.9mm_P1.27mm",
+                base(Family::Soic),
+            ),
+            (
+                "Package_SO.pretty/TSSOP-16_4.4x5mm_P0.65mm",
+                Wizard {
+                    pins: 16,
+                    pitch: mm(0.65),
+                    width: mm(4.4),
+                    length: mm(5.0),
+                    span: s(6.2, 6.6),
+                    lead: s(0.45, 0.75),
+                    lead_width: s(0.19, 0.3),
+                    ..base(Family::Soic)
+                },
+            ),
             ("Package_QFP.pretty/LQFP-48_7x7mm_P0.5mm", base(Family::Qfp)),
-            ("Package_DFN_QFN.pretty/QFN-32-1EP_5x5mm_P0.5mm_EP3.1x3.1mm", base(Family::Qfn)),
+            (
+                "Package_DFN_QFN.pretty/QFN-32-1EP_5x5mm_P0.5mm_EP3.1x3.1mm",
+                base(Family::Qfn),
+            ),
             ("Package_TO_SOT_SMD.pretty/SOT-23", base(Family::Sot)),
-            ("Package_TO_SOT_SMD.pretty/SOT-23-5", Wizard {
-                pins: 5, span: s(2.6, 3.0), width: mm(1.6), ..base(Family::Sot)
-            }),
-            ("Connector_PinHeader_2.54mm.pretty/PinHeader_1x04_P2.54mm_Vertical", base(Family::Header)),
+            (
+                "Package_TO_SOT_SMD.pretty/SOT-23-5",
+                Wizard {
+                    pins: 5,
+                    span: s(2.6, 3.0),
+                    width: mm(1.6),
+                    ..base(Family::Sot)
+                },
+            ),
+            (
+                "Connector_PinHeader_2.54mm.pretty/PinHeader_1x04_P2.54mm_Vertical",
+                base(Family::Header),
+            ),
             ("Package_DIP.pretty/DIP-8_W7.62mm", base(Family::Dip)),
         ];
         let mut compared = 0;
@@ -602,12 +783,16 @@ mod tests {
             let theirs = import(&text);
             let ours = wizard.build().unwrap();
             // Headers and DIPs have pin 1 at the origin there, here the middle is.
-            let first = |f: &Footprint, n: &str| f.pads.iter().find(|p| p.number == n).unwrap().clone();
+            let first =
+                |f: &Footprint, n: &str| f.pads.iter().find(|p| p.number == n).unwrap().clone();
             let last = wizard.pins.to_string();
             let mut worst = 0.0_f64;
             let (a, b) = (first(&theirs, "1"), first(&ours, "1"));
             for n in 2..=wizard.pins {
-                let (x, y) = (first(&theirs, &n.to_string()).at - a.at, first(&ours, &n.to_string()).at - b.at);
+                let (x, y) = (
+                    first(&theirs, &n.to_string()).at - a.at,
+                    first(&ours, &n.to_string()).at - b.at,
+                );
                 worst = worst.max(cc_geom::dist(x, y) / 1e6);
             }
             println!(
@@ -631,6 +816,14 @@ mod tests {
         let done = session.execute("library.import_kicad", &serde_json::json!({"path": file}));
         std::fs::remove_file(&file).unwrap();
         done.unwrap();
-        session.project().parts.values().next().unwrap().footprint.clone().unwrap()
+        session
+            .project()
+            .parts
+            .values()
+            .next()
+            .unwrap()
+            .footprint
+            .clone()
+            .unwrap()
     }
 }

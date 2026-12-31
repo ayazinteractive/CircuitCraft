@@ -28,8 +28,8 @@ fn index(name: &str) -> Option<cc_library::Index> {
         symbols: vec![dir.clone()],
         footprints: vec![dir.clone()],
     };
-    let index =
-        cc_library::Index::open(&folders, &dir.join("cache"), &Cancel::default()).unwrap();
+    let index = cc_library::Index::open(&folders, &dir.join("cache"), &Cancel::default()).unwrap();
+    // Single parts are read later, so the caller removes the folder.
     (!index.entries.is_empty()).then_some(index)
 }
 fn request(query: &str, family: Option<Family>) -> find::Request {
@@ -53,15 +53,47 @@ fn installed_parts_are_found_loaded_and_get_another_footprint() {
     assert_eq!(names(&find("", Some(Family::OpAmp))), ["OPAMP", "OP1"]);
     assert_eq!(names(&find("", Some(Family::Connector))), ["Conn"]);
     let row = find("dual", None).remove(0);
-    assert_eq!((row.id.as_str(), row.library.as_str(), row.pins), ("Demo:OP1", "Demo", 2));
+    assert_eq!(
+        (row.id.as_str(), row.library.as_str(), row.pins),
+        ("Demo:OP1", "Demo", 2)
+    );
     let x = find::load_from(Some(&index), &row, &p, None).unwrap();
     assert_eq!(x.footprint, "Pack:SO-2");
     assert_eq!(x.part.footprint.as_ref().unwrap().pads.len(), 2);
     assert_eq!(x.fits, ["Pack:SO-2", "Pack:SO-3"]);
     assert!(web(&x.datasheet));
     let x = find::load_from(Some(&index), &row, &p, Some("Pack:TO-9")).unwrap();
-    assert_eq!((x.part.footprint.unwrap().name, x.footprint), ("Pack:TO-9".into(), "Pack:TO-9".into()));
+    assert_eq!(
+        (x.part.footprint.unwrap().name, x.footprint),
+        ("Pack:TO-9".into(), "Pack:TO-9".into())
+    );
     assert!(find::load_from(Some(&index), &row, &p, Some("Pack:none")).is_err());
+    let dir = std::env::temp_dir().join(format!("cc-parts-load-{}", std::process::id()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn a_real_op_amp_is_loaded_with_a_chosen_footprint() {
+    let folders = cc_library::Folders::detect();
+    if folders.symbols.is_empty() {
+        println!("skipped: no installed libraries");
+        return;
+    }
+    let cache = std::env::temp_dir().join(format!("cc-parts-real-{}", std::process::id()));
+    let index = cc_library::Index::open(&folders, &cache, &Cancel::default()).unwrap();
+    let _ = std::fs::remove_file(&cache);
+    let _ = std::fs::remove_dir_all(&cache);
+    let p = Project::default();
+    let rows = find::rows(
+        &request("lm358", Some(Family::OpAmp)),
+        &p,
+        &[],
+        Some(&index),
+    );
+    let row = rows.iter().find(|r| r.name == "LM358").unwrap();
+    let fits = find::load_from(Some(&index), row, &p, None).unwrap().fits;
+    let x = find::load_from(Some(&index), row, &p, Some(&fits[0])).unwrap();
+    assert_eq!(x.part.pins.len(), 8);
+    assert!(x.part.footprint.unwrap().pads.len() >= 8);
 }
 #[test]
 fn recent_parts_come_first_only_without_a_query() {
@@ -182,5 +214,8 @@ fn double_click_places_and_other_keys_are_left_alone() {
 }
 #[test]
 fn counts_are_grouped() {
-    assert_eq!([0, 999, 1000, 22318].map(thousands), ["0", "999", "1,000", "22,318"]);
+    assert_eq!(
+        [0, 999, 1000, 22318].map(thousands),
+        ["0", "999", "1,000", "22,318"]
+    );
 }

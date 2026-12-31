@@ -62,7 +62,8 @@ struct Toast {
     until: f64,
 }
 
-pub fn run() -> Result<(), String> {
+/// Opens the window, with the project in `project` if one is given.
+pub fn run(project: Option<PathBuf>) -> Result<(), String> {
     let asked = std::env::var("CIRCUITCRAFT_WORKSPACE");
     let workspace = match asked.as_deref() {
         Ok("pcb") => 1,
@@ -97,7 +98,17 @@ pub fn run() -> Result<(), String> {
             app.s.chat.open = std::env::var_os("CIRCUITCRAFT_CHAT").is_some();
             app.workspace = workspace;
             app.screenshot = screenshot;
-            if asked.is_err() && app.screenshot.is_none() {
+            let opened = project.is_some_and(|dir| {
+                // The user may name the folder or the project file inside it.
+                let file = dir.file_name().is_some_and(|n| n == "project.ccraft");
+                let dir = dir
+                    .parent()
+                    .filter(|_| file)
+                    .map_or(dir.clone(), Into::into);
+                let dir = std::path::absolute(&dir).unwrap_or(dir);
+                app.s.replace("project.open", json!({ "path": dir }))
+            });
+            if asked.is_err() && app.screenshot.is_none() && !opened {
                 app.command("app.home");
             }
             cc_look::fonts::install(&cc.egui_ctx);

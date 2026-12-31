@@ -316,7 +316,10 @@ fn pad_rows(ui: &mut Ui, p: &mut Pad, notice: &mut Option<String>) {
     }
 }
 fn layer_row(ui: &mut Ui, layer: &mut LayerId) {
-    let mut i = LAYERS.iter().position(|x| x.0 == *layer).unwrap_or(LAYERS.len());
+    let mut i = LAYERS
+        .iter()
+        .position(|x| x.0 == *layer)
+        .unwrap_or(LAYERS.len());
     if choice_row(ui, "Layer", &LAYERS.map(|x| x.1), &mut i)
         && let Some(x) = LAYERS.get(i)
     {
@@ -410,7 +413,11 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
     let library = d.is_some_and(|d| d.builtin && !d.dirty());
     let mut add = false;
     if library && sel.is_none() {
-        dock::note(ui, Tone::Plain, "Library part. A change starts a copy for this project.");
+        dock::note(
+            ui,
+            Tone::Plain,
+            "Library part. A change starts a copy for this project.",
+        );
         group(ui, |ui| add = push_button(ui, "Add to project", true));
     }
     let mut steps = (false, false);
@@ -484,7 +491,9 @@ fn import_form(ui: &mut Ui, s: &mut AppState, mut path: String) {
     dock::title(ui, "Import KiCad file", None);
     let mut done = None;
     group(ui, |ui| {
-        ui.weak("Reads the parts of a .kicad_sym file, or one .kicad_mod footprint, into this project.");
+        ui.weak(
+            "Reads the parts of a .kicad_sym file, or one .kicad_mod footprint, into this project.",
+        );
         text_row(ui, "Path", &mut path);
         done = finish(ui, "Import");
     });

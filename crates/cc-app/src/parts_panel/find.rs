@@ -305,10 +305,7 @@ pub(super) fn load_from(
     let named = part.footprint.as_ref().map(|f| f.name.clone());
     Ok(Loaded {
         datasheet: field(&part, "datasheet").into(),
-        footprint: footprint
-            .map(Into::into)
-            .or(named)
-            .unwrap_or_default(),
+        footprint: footprint.map(Into::into).or(named).unwrap_or_default(),
         fits: Vec::new(),
         part,
     })

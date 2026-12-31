@@ -203,7 +203,11 @@ fn cell(ui: &mut Ui, id: egui::Id, rect: Rect, value: &Cell, wanted: bool, name:
             return out;
         }
         Cell::Choice(options, now) => {
-            let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(2.0, 1.0))).id_salt(id));
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rect.shrink2(vec2(2.0, 1.0)))
+                    .id_salt(id),
+            );
             child.spacing_mut().interact_size.y = ROW - 4.0;
             let mut i = *now;
             let combo = egui::ComboBox::from_id_salt(id)
@@ -227,7 +231,8 @@ fn cell(ui: &mut Ui, id: egui::Id, rect: Rect, value: &Cell, wanted: bool, name:
     let mut draft = ui
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| text.clone());
-    let good = |t: &str| !matches!(value, Cell::Number(_)) || cc_ui::number::parse(t, "mm").is_some();
+    let good =
+        |t: &str| !matches!(value, Cell::Number(_)) || cc_ui::number::parse(t, "mm").is_some();
     let number = matches!(value, Cell::Number(_));
     let font = if number {
         FontId::monospace(Tokens::BODY)
@@ -320,7 +325,14 @@ fn read(part: &Part, pads: bool, row: usize, column: usize) -> Option<Cell> {
         _ => Cell::Label(if has_pad() { "Yes" } else { "No pad" }),
     })
 }
-fn write(part: &mut Part, pads: bool, row: usize, column: usize, e: Edit, notice: &mut Option<String>) {
+fn write(
+    part: &mut Part,
+    pads: bool,
+    row: usize,
+    column: usize,
+    e: Edit,
+    notice: &mut Option<String>,
+) {
     let mut set = |v: f64, min: i64, to: &mut Nm| match props::valid(v, min) {
         Some(n) => *to = n,
         None => *notice = Some("That length is out of range.".into()),
