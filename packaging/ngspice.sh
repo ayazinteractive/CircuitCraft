@@ -31,12 +31,21 @@ case $(uname -s) in
     link="-arch arm64 -arch x86_64"
     flags="$flags $link"
     ;;
-  Linux) link="-static-libgcc -static-libstdc++" ;;
+  Linux) export CC="gcc -static-libgcc" CXX="g++ -static-libgcc" ;;
   *)
     # As a part of the compiler's name: libtool keeps a -static in LDFLAGS for itself.
     export CC="gcc -static" CXX="g++ -static"
     ;;
 esac
+if [ -n "${CXX:-}" ]; then
+  # libtool names these itself, so the linker finds them here first, where only the static ones are.
+  mkdir "$work/static"
+  for l in stdc++ winpthread gcc_eh; do
+    file=$(g++ -print-file-name="lib$l.a")
+    if [ -f "$file" ]; then cp "$file" "$work/static/"; fi
+  done
+  link="-L$work/static"
+fi
 cd "$work/build"
 "$work/ngspice-$version/configure" --without-x --with-readline=no --with-editline=no \
   --with-fftw3=no --disable-openmp --disable-debug --disable-osdi --disable-shared --disable-dependency-tracking \
@@ -81,7 +90,11 @@ case $(uname -s) in
       grep -viE '^(api-ms-win-|kernel32|user32|shlwapi|shell32|advapi32|psapi|ws2_32|msvcrt|ucrtbase|gdi32|ngspice)' || true)
     ;;
 esac
-[ -z "$needs" ] || { echo "ngspice needs more than the system has: $needs" >&2; exit 1; }
+if [ -n "$needs" ]; then
+  echo "ngspice needs more than the system has: $needs" >&2
+  grep -E 'o ngspice(.exe)? ' "$work/build/make.log" | tail -2 | cut -c1-3000 >&2
+  exit 1
+fi
 cd "$root"
 rm -r "$work"
 du -sh "$out"
