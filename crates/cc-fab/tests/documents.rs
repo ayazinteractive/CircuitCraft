@@ -1,0 +1,261 @@
+//! PDF, BOM and pick and place, and the parts of the Gerber files that only new kinds of drawing reach.
+use cc_model::*;
+use std::collections::BTreeMap;
+
+/// Reads the file the way a strict reader does: from the end, through the cross-reference table.
+fn objects(pdf: &[u8]) -> Vec<String> {
+    // One char per byte, so offsets stay valid.
+    let text: String = pdf.iter().map(|b| char::from(*b)).collect();
+    let at: Vec<usize> = text.char_indices().map(|c| c.0).collect();
+    let from = |byte: usize| &text[at[byte]..];
+    let tail = &text[text.rfind("startxref\n").unwrap()..];
+    let start: usize = tail.lines().nth(1).unwrap().parse().unwrap();
+    assert!(tail.ends_with("%%EOF\n"));
+    let table = from(start);
+    let mut lines = table.split_inclusive('\n');
+    assert_eq!(lines.next(), Some("xref\n"));
+    let count: usize = lines.next().unwrap().trim()[2..].parse().unwrap();
+    assert_eq!(lines.next(), Some("0000000000 65535 f \n"));
+    let mut out = Vec::new();
+    for i in 1..count {
+        let l = lines.next().unwrap();
+        assert!(l.len() == 20 && l.ends_with(" 00000 n \n"), "{l:?}");
+        let body = from(l[..10].parse().unwrap());
+        let body = body.strip_prefix(&format!("{i} 0 obj\n")).unwrap();
+        let body = &body[..body.find("\nendobj\n").unwrap()];
+        if let Some((head, data)) = body.split_once("stream\n") {
+            let n = head.split_once("/Length ").unwrap().1;
+            let n: usize = n.split(' ').next().unwrap().parse().unwrap();
+            assert_eq!(&data[n..], "\nendstream", "object {i}");
+        }
+        out.push(body.to_owned());
+    }
+    assert!(table.contains(&format!("/Size {count} ")));
+    // Every reference leads somewhere.
+    for o in &out {
+        let words: Vec<&str> = o
+            .split(|c: char| c.is_whitespace() || "[]<>".contains(c))
+            .collect();
+        for w in words.windows(3).filter(|w| w[2] == "R") {
+            let n: usize = w[0].parse().unwrap();
+            assert!((1..count).contains(&n), "{o}");
+        }
+    }
+    out
+}
+fn pages(o: &[String]) -> usize {
+    o.iter().filter(|o| o.contains("/Type /Page ")).count()
+}
+fn set(p: &mut Project, designator: &str, key: &str, value: &str) {
+    let all = p.sheets.values_mut().flat_map(|s| s.symbols.values_mut());
+    for s in all.filter(|s| s.designator == designator) {
+        s.fields.insert(key.into(), value.into());
+    }
+}
+fn file(p: &Project, name: &str) -> String {
+    let files = cc_fab::gerbers(p).unwrap();
+    let f = files.into_iter().find(|f| f.0 == name).unwrap();
+    String::from_utf8(f.1).unwrap()
+}
+
+#[test]
+fn the_pdf_is_sound_and_searchable() {
+    let mut p = samples::divider();
+    p.info.insert("title".into(), "Güç (kartı) 10 kΩ".into());
+    p.info.insert("author".into(), "Ayşe Yılmaz".into());
+    p.sheets.insert(
+        SheetId(5),
+        Sheet {
+            name: "漢".into(),
+            ..Default::default()
+        },
+    );
+    let layers = cc_fab::board_layers(&p);
+    assert_eq!(layers, [F_SILK, F_MASK, F_CU, B_CU, B_MASK, B_SILK]);
+    let o = objects(&cc_fab::pdf(&p, true, Some(&layers)).unwrap());
+    // Two sheets, six layers and two assembly drawings.
+    assert_eq!(pages(&o), 2 + 6 + 2);
+    let all = o.join("\n");
+    for text in [
+        "(R1) Tj",
+        "(330) Tj",
+        "(GND) Tj",
+        "(G\\374\\347 \\(kart) Tj",
+        "(1:1) Tj",
+        "(1 of 10) Tj",
+    ] {
+        assert!(all.contains(text), "{text}");
+    }
+    // The letters outside WinAnsi are glyphs of ours that name their character.
+    for unicode in ["<03A9>", "<0131>", "<015F>", "<6F22>"] {
+        assert!(all.contains(unicode), "{unicode}");
+    }
+    assert!(all.contains("/MediaBox [0 0 841.890 595.276]"));
+    // Nothing at all is still a valid page.
+    let mut empty = Project::default();
+    assert!(cc_fab::pdf(&empty, true, None).is_err());
+    empty.sheets.insert(SheetId(0), Sheet::default());
+    assert_eq!(
+        pages(&objects(&cc_fab::pdf(&empty, true, None).unwrap())),
+        1
+    );
+}
+#[test]
+fn the_pdf_scales_a_large_board_and_refuses_old_fills() {
+    let mut p = samples::divider();
+    let b = p.board.as_mut().unwrap();
+    b.outline = vec![Drawing {
+        layer: EDGE,
+        width: Nm(0),
+        kind: DrawingKind::Circle {
+            c: Pt::mm(200.0, 200.0),
+            r: Nm::mm(190.0),
+        },
+    }];
+    let zone = Zone {
+        net: None,
+        layers: vec![B_CU],
+        outline: vec![],
+        priority: 0,
+        keepout: false,
+        fill: BTreeMap::new(),
+        filled_at: None,
+    };
+    b.zones.insert(ZoneId(1), zone);
+    let e = cc_fab::pdf(&p, false, Some(&[B_CU])).unwrap_err();
+    assert!(e.contains("pour.fill"), "{e}");
+    let all = objects(&cc_fab::pdf(&p, false, Some(&[F_SILK])).unwrap()).join("\n");
+    assert!(all.contains("(1:5) Tj") && !all.contains("(1:1) Tj"));
+    let e = cc_fab::pdf(&p, false, Some(&[LayerId(5)])).unwrap_err();
+    assert!(e.contains("no layer 5"), "{e}");
+    let f = cc_fab::facts(&p).unwrap();
+    assert_eq!(
+        (f.copper_layers, f.size, f.track, f.drill),
+        (2, Pt::mm(380.0, 380.0), None, Some(Nm::mm(1.0)))
+    );
+}
+#[test]
+fn parts_that_are_not_fitted_are_left_out() {
+    let mut p = samples::divider();
+    let paste = file(&p, "paste-top.gbr").matches("D03*").count();
+    set(&mut p, "R2", "dnp", "Yes");
+    assert_eq!(file(&p, "paste-top.gbr").matches("D03*").count(), paste - 2);
+    // The copper and the mask stay.
+    let full = samples::divider();
+    for name in ["copper-L1.gbr", "mask-top.gbr"] {
+        assert_eq!(file(&p, name), file(&full, name));
+    }
+    let places = cc_fab::pick_place_csv(&p);
+    assert!(
+        !places.contains("R2") && places.contains("R1,330,0805,17.000000,-8.000000,0,top"),
+        "{places}"
+    );
+    let o = objects(&cc_fab::pdf(&p, true, Some(&[])).unwrap()).join("\n");
+    assert!(o.contains("(Not fitted) Tj") && o.contains("(Crossed out, not fitted: R2) Tj"));
+    let bom = cc_fab::bom(&p, &[]).unwrap();
+    let last = bom.lines.last().unwrap();
+    assert!(!last.fitted && last.designators == ["R2"]);
+    assert_eq!(bom.lines.iter().filter(|l| l.fitted).count(), 3);
+    let html = bom.html(&p);
+    let (fitted, absent) = html.split_once("<h2>Not fitted</h2>").unwrap();
+    assert!(fitted.contains(">R1<") && !fitted.contains(">R2<") && absent.contains(">R2<"));
+}
+#[test]
+fn bom_groups_by_what_is_bought() {
+    let mut p = samples::divider();
+    // Same value and footprint, but a resistor and a diode are not one purchase.
+    for d in ["R1", "R2", "D1"] {
+        set(&mut p, d, "value", "10");
+    }
+    let lines = |p: &Project, g: &[&str]| -> Vec<String> {
+        let g: Vec<String> = g.iter().map(|g| (*g).into()).collect();
+        let b = cc_fab::bom(p, &g).unwrap();
+        b.lines.iter().map(|l| l.designators.join(" ")).collect()
+    };
+    assert_eq!(lines(&p, &[]), ["D1", "R1 R2", "V1"]);
+    assert_eq!(lines(&p, &["Value"]), ["D1 R1 R2", "V1"]);
+    set(&mut p, "R1", "MPN", "RC-1");
+    set(&mut p, "R2", "Part Number", "RC-2");
+    set(&mut p, "R2", "Tolerance", "1 %");
+    set(&mut p, "R2", "Datasheet", "javascript:alert(1)");
+    set(&mut p, "R1", "Datasheet", "https://example.com/<a>");
+    assert_eq!(lines(&p, &[]), ["D1", "R1", "R2", "V1"]);
+    assert!(cc_fab::bom(&p, &["colour".into()]).is_err());
+    let csv = cc_fab::bom_csv(&p);
+    let head = "Designators,Quantity,Value,Footprint,Description,Manufacturer,Part number,Datasheet,Tolerance,Fitted\r\n";
+    assert!(csv.starts_with(head), "{csv}");
+    assert!(
+        csv.contains("R2,1,10,0805,,,RC-2,javascript:alert(1),1 %,yes\r\n"),
+        "{csv}"
+    );
+    let html = cc_fab::bom(&p, &[]).unwrap().html(&p);
+    assert!(html.contains("<a href=\"https://example.com/&lt;a&gt;\""));
+    assert!(!html.contains("href=\"javascript"));
+}
+#[test]
+fn shapes_and_text_reach_every_layer() {
+    let mut p = samples::divider();
+    let before = cc_fab::gerbers(&p).unwrap();
+    let layers = [
+        F_CU,
+        B_CU,
+        F_MASK,
+        B_MASK,
+        F_PASTE,
+        B_PASTE,
+        F_SILK,
+        B_SILK,
+        EDGE,
+        LayerId(49),
+        LayerId(41),
+    ];
+    let b = p.board.as_mut().unwrap();
+    for (i, layer) in (1..).zip(layers) {
+        let at = Pt::mm(20.0, 25.0);
+        let text = DrawingKind::Text {
+            at,
+            text: "L".into(),
+            height: Nm::mm(6.0),
+            rot: Angle(0),
+        };
+        // A teardrop: a filled polygon without a pen.
+        let outer = vec![Pt::mm(1.0, 1.0), Pt::mm(3.0, 1.0), Pt::mm(2.0, 3.0)];
+        let drop = DrawingKind::Poly(Poly {
+            outer,
+            holes: vec![],
+        });
+        for (k, kind) in [(0, text), (100, drop)] {
+            b.drawings.insert(
+                ShapeId(i + k),
+                Drawing {
+                    layer,
+                    width: Nm(0),
+                    kind,
+                },
+            );
+        }
+    }
+    let after = cc_fab::gerbers(&p).unwrap();
+    assert_eq!(after.len(), before.len() + 2);
+    for (name, bytes) in after.iter().filter(|f| f.0.ends_with(".gbr")) {
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        // The upright of the L is on the left, or on the right when read from below.
+        let x = if name.contains("bottom") || name == "copper-L2.gbr" {
+            22
+        } else {
+            18
+        };
+        assert!(
+            text.contains(&format!(
+                "X{x}000000Y-22000000D02*\nG01*\nX{x}000000Y-28000000D01*"
+            )),
+            "{name}\n{text}"
+        );
+        assert!(text.contains("X1000000Y-1000000D02*"), "{name}");
+        if name != "edge.gbr" {
+            assert!(text.contains("G36*"), "{name}");
+        }
+    }
+    let other = after.iter().find(|f| f.0 == "layer-41.gbr").unwrap();
+    assert!(String::from_utf8_lossy(&other.1).contains("OtherDrawing,Layer 41*"));
+}

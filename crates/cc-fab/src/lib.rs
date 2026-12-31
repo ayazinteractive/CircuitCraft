@@ -1,10 +1,18 @@
 //! Fabrication outputs. The Gerber/Excellon y axis points up; it is flipped only when writing.
+mod bom;
 pub mod common;
 pub mod font;
+mod layers;
+mod pdf;
+mod schematic;
+mod sheet;
+pub use bom::{Bom, bom, bom_csv, not_fitted, pick_place_csv};
 use cc_geom::{cross, place};
 use cc_model::*;
 use common::{HEIGHT, centre, designators, outline, pad_layers};
-use std::collections::BTreeMap;
+pub use layers::board_layers;
+pub use sheet::pdf;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 const HAIRLINE: Nm = Nm(100_000);
@@ -117,8 +125,8 @@ impl Plot {
                     }
                 }
             }
-            // shortcut: only silkscreen text is drawn; add copper text once DRC and pours can see it.
-            DrawingKind::Text { .. } => self.line("G04 text not drawn: not on silkscreen*"),
+            // `draw_text` has turned it into segments.
+            DrawingKind::Text { .. } => {}
         }
     }
     /// Largest area first: an island inside a hole is drawn after the LPC that opens the hole.
@@ -199,6 +207,8 @@ fn side(l: LayerId, back: bool, copper: &[LayerId]) -> LayerId {
         B_SILK => F_SILK,
         F_PASTE => B_PASTE,
         B_PASTE => F_PASTE,
+        // Adhesive, courtyard and fabrication drawing: even numbers are the back.
+        LayerId(n @ (32 | 33 | 46..=49)) => LayerId(n ^ 1),
         other => other,
     }
 }
@@ -237,7 +247,20 @@ fn moved(d: &Drawing, f: &Placed) -> Drawing {
     };
     Drawing { kind, ..d.clone() }
 }
-/// Expands silkscreen text to lines; everything else stays as it is.
+/// Is the layer read from below? Its text is mirrored.
+fn below(l: LayerId) -> bool {
+    [
+        B_CU,
+        B_SILK,
+        B_MASK,
+        B_PASTE,
+        LayerId(32),
+        LayerId(46),
+        LayerId(48),
+    ]
+    .contains(&l)
+}
+/// Expands text to lines; everything else stays as it is.
 fn draw_text(d: Drawing) -> Vec<Drawing> {
     match &d.kind {
         DrawingKind::Text {
@@ -245,13 +268,13 @@ fn draw_text(d: Drawing) -> Vec<Drawing> {
             text,
             height,
             rot,
-        } if [F_SILK, B_SILK].contains(&d.layer) => {
+        } => {
             let width = if d.width.0 > 0 {
                 d.width
             } else {
                 Nm(height.0 / 100 * 15)
             };
-            font::strokes(text, *at, *height, *rot, d.layer == B_SILK)
+            font::strokes(text, *at, *height, *rot, below(d.layer))
                 .into_iter()
                 .map(|s| Drawing {
                     layer: d.layer,
@@ -275,7 +298,15 @@ fn opens(pad: &Pad, f: &Placed, layer: LayerId, copper: &[LayerId]) -> bool {
         .any(|l| side(l, f.back, copper) == layer)
 }
 
-pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// The board as it is plotted: footprints moved to their places and text turned into lines.
+struct Art<'a> {
+    b: &'a Board,
+    /// From the top to the bottom.
+    copper: Vec<LayerId>,
+    drawings: Vec<Drawing>,
+    edges: Vec<Drawing>,
+}
+fn art(p: &Project) -> Result<Art<'_>, String> {
     let b = p.board.as_ref().ok_or("project has no board")?;
     let mut copper: Vec<LayerId> = b
         .layers
@@ -287,14 +318,6 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
     copper.dedup();
     if copper.is_empty() {
         return Err("board has no copper layer".into());
-    }
-    for z in b.zones.values().filter(|z| !z.keepout) {
-        if z.filled_at.is_none() {
-            let net = z.net.as_ref().map_or("no net", |n| &n.0);
-            return Err(format!(
-                "zone fill is stale or empty ({net}): run pour.fill first"
-            ));
-        }
     }
     let zone_layers = b
         .zones
@@ -314,12 +337,14 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
         ));
     }
 
+    let absent = not_fitted(p);
     let mut drawings: Vec<Drawing> = b.drawings.values().cloned().collect();
     for f in b.footprints.values() {
-        drawings.extend(f.footprint.drawings.iter().map(|d| {
+        let fitted = is_fitted(f, &absent);
+        drawings.extend(f.footprint.drawings.iter().filter_map(|d| {
             let mut d = moved(d, f);
             d.layer = side(d.layer, f.back, &copper);
-            d
+            (fitted || ![F_PASTE, B_PASTE].contains(&d.layer)).then_some(d)
         }));
     }
     for (id, at) in designators(b) {
@@ -339,12 +364,74 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
     }
     let drawings: Vec<Drawing> = drawings.into_iter().flat_map(draw_text).collect();
     // The board edge is the `outline` list; it goes to the edge file whatever its layer field says.
-    let mut edges: Vec<Drawing> = b.outline.clone();
+    let mut edges: Vec<Drawing> = b.outline.iter().cloned().flat_map(draw_text).collect();
     edges.extend(drawings.iter().filter(|d| d.layer == EDGE).cloned());
     if edges.is_empty() {
         return Err("board has no outline".into());
     }
+    Ok(Art {
+        b,
+        copper,
+        drawings,
+        edges,
+    })
+}
+fn is_fitted(f: &Placed, absent: &BTreeSet<SymbolId>) -> bool {
+    f.symbol.is_none_or(|s| !absent.contains(&s))
+}
+/// An old or missing fill would plot a board without its pours.
+fn check_fills(b: &Board) -> Result<(), String> {
+    match b
+        .zones
+        .values()
+        .find(|z| !z.keepout && z.filled_at.is_none())
+    {
+        None => Ok(()),
+        Some(z) => {
+            let net = z.net.as_ref().map_or("no net", |n| &n.0);
+            Err(format!(
+                "zone fill is stale or empty ({net}): run pour.fill first"
+            ))
+        }
+    }
+}
 
+/// What a manufacturer asks for first. `None` when the board has no track or no hole.
+pub struct Facts {
+    pub copper_layers: usize,
+    pub size: Pt,
+    pub track: Option<Nm>,
+    pub drill: Option<Nm>,
+}
+pub fn facts(p: &Project) -> Result<Facts, String> {
+    let Art {
+        b, copper, edges, ..
+    } = art(p)?;
+    let edge: Vec<Pt> = edges
+        .iter()
+        .flat_map(|d| common::trace(&d.kind))
+        .flatten()
+        .collect();
+    let (lo, hi) = common::bounds(edge.iter()).unwrap_or_default();
+    let pads = b.footprints.values().flat_map(|f| &f.footprint.pads);
+    let holes = pads.filter_map(|q| q.drill.as_ref().map(|d| d.size.x.min(d.size.y)));
+    Ok(Facts {
+        copper_layers: copper.len(),
+        size: hi - lo,
+        track: b.tracks.values().map(|t| t.width).min(),
+        drill: b.vias.values().map(|v| v.drill).chain(holes).min(),
+    })
+}
+
+pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let Art {
+        b,
+        copper,
+        drawings,
+        edges,
+    } = art(p)?;
+    check_fills(b)?;
+    let absent = not_fitted(p);
     let mut out = Vec::new();
     let n = copper.len();
     let mut targets: Vec<(LayerId, String, String)> = copper
@@ -375,12 +462,22 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
     ] {
         targets.push((l, name.into(), function.into()));
     }
+    // Any other layer only when something was drawn on it on the board itself.
+    let known: Vec<LayerId> = targets.iter().map(|t| t.0).chain([EDGE]).collect();
+    let others: BTreeSet<LayerId> = b.drawings.values().map(|d| d.layer).collect();
+    for l in others.into_iter().filter(|l| !known.contains(l)) {
+        let (name, function) = match l.0 {
+            49 => ("fab-top.gbr".into(), "AssemblyDrawing,Top".into()),
+            48 => ("fab-bottom.gbr".into(), "AssemblyDrawing,Bot".into()),
+            n => (format!("layer-{n}.gbr"), format!("OtherDrawing,Layer {n}")),
+        };
+        targets.push((l, name, function));
+    }
     let rank = |l: LayerId| copper.iter().position(|c| *c == l);
     for (layer, name, function) in targets {
         let mut plot = Plot::default();
-        // Paste comes only from pads.
         let paste = [F_PASTE, B_PASTE].contains(&layer);
-        let here = || drawings.iter().filter(|d| d.layer == layer && !paste);
+        let here = || drawings.iter().filter(|d| d.layer == layer);
         let mut polys: Vec<Poly> = b
             .zones
             .values()
@@ -396,7 +493,12 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
         for t in b.tracks.values().filter(|t| t.layer == layer) {
             plot.stroke(&t.seg, t.width);
         }
-        for f in b.footprints.values() {
+        // No paste for a part that is not fitted.
+        for f in b
+            .footprints
+            .values()
+            .filter(|f| !paste || is_fitted(f, &absent))
+        {
             for pad in &f.footprint.pads {
                 if opens(pad, f, layer, &copper) {
                     plot.pad(f, pad);
@@ -533,85 +635,6 @@ fn drills(b: &Board, copper: &[LayerId]) -> Result<Vec<(String, Vec<u8>)>, Strin
         .collect())
 }
 
-/// Neutralises prefixes that spreadsheets read as formulas, and quotes the field.
-fn csv(s: &str) -> String {
-    let risky =
-        s.trim_start().starts_with(['=', '+', '-', '@']) || s.starts_with(['\t', '\r', '\n']);
-    let s = if risky { format!("'{s}") } else { s.to_owned() };
-    if s.contains([',', '"', '\n', '\r', ';']) || s.trim() != s {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s
-    }
-}
-/// Puts R2 before R10.
-fn natural(d: &str) -> (String, u64, String) {
-    let head = d.trim_end_matches(|c: char| c.is_ascii_digit());
-    (head.into(), d[head.len()..].parse().unwrap_or(0), d.into())
-}
-pub fn bom_csv(p: &Project) -> String {
-    let mut groups: BTreeMap<(String, PartId), Vec<&str>> = BTreeMap::new();
-    for s in p.sheets.values().flat_map(|s| s.symbols.values()) {
-        let part = p.parts.get(&s.part);
-        // Power ports and ground are not purchased.
-        let virtual_part = part.is_some_and(|q| {
-            q.prefix.starts_with('#') || q.spice.as_ref().is_some_and(|m| m.nodes == ["0"])
-        });
-        if virtual_part || s.designator.starts_with('#') {
-            continue;
-        }
-        let value = s
-            .fields
-            .get("value")
-            .or_else(|| part.and_then(|q| q.fields.get("value")));
-        groups
-            .entry((value.cloned().unwrap_or_default(), s.part))
-            .or_default()
-            .push(&s.designator);
-    }
-    let mut rows: Vec<_> = groups.into_iter().collect();
-    for (_, d) in &mut rows {
-        d.sort_by_key(|d| natural(d));
-    }
-    rows.sort_by_key(|(_, d)| d.first().map(|d| natural(d)));
-    let mut out = String::from("Designators,Quantity,Value,Part,Footprint\r\n");
-    for ((value, id), d) in rows {
-        let part = p.parts.get(&id);
-        let name = part.map_or("", |q| &q.name);
-        let foot = part
-            .and_then(|q| q.footprint.as_ref())
-            .map_or("", |f| &f.name);
-        let _ = write!(
-            out,
-            "{},{},{},{},{}\r\n",
-            csv(&d.join(",")),
-            d.len(),
-            csv(&value),
-            csv(name),
-            csv(foot)
-        );
-    }
-    out
-}
-/// Coordinates use the same axes as Gerber (mm, y up).
-pub fn pick_place_csv(p: &Project) -> String {
-    let mut out = String::from("Designator,X (mm),Y (mm),Rotation,Side\r\n");
-    let mut parts: Vec<&Placed> = p.board.iter().flat_map(|b| b.footprints.values()).collect();
-    parts.sort_by_key(|f| natural(&f.designator));
-    for f in parts {
-        let rot = f64::from(f.rot.0.rem_euclid(360_000)) / 1000.0;
-        let face = if f.back { "bottom" } else { "top" };
-        let _ = write!(
-            out,
-            "{},{},{},{rot},{face}\r\n",
-            csv(&f.designator),
-            mm(f.at.x),
-            mm(Nm(-f.at.y.0))
-        );
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,8 +665,13 @@ mod tests {
             designator: if back { "U10" } else { "U2" }.into(),
             footprint: Footprint {
                 pads: vec![
-                    pad(PadShape::Rect, 1.0, None, &[F_CU]),
-                    pad(PadShape::Oval, 4.0, Some(slot.clone()), &[F_CU, B_CU]),
+                    pad(PadShape::Rect, 1.0, None, &[F_CU, F_MASK, F_PASTE]),
+                    pad(
+                        PadShape::Oval,
+                        4.0,
+                        Some(slot.clone()),
+                        &[F_CU, B_CU, F_MASK, B_MASK],
+                    ),
                     pad(PadShape::Round, 7.0, Some(npth.clone()), &[]),
                 ],
                 ..Default::default()
@@ -772,6 +800,16 @@ mod tests {
         assert!(file(&board(), "edge.gbr").contains("X20000000Y-20000000D01*"));
     }
     #[test]
+    fn a_copper_only_pad_stays_under_the_mask() {
+        let mut p = board();
+        let open = |p: &Project, name| file(p, name).matches("D03*").count();
+        let (mask, paste) = (open(&p, "mask-top.gbr"), open(&p, "paste-top.gbr"));
+        for f in p.board.as_mut().unwrap().footprints.values_mut() {
+            f.footprint.pads[0].layers = vec![F_CU];
+        }
+        assert!(open(&p, "mask-top.gbr") < mask && open(&p, "paste-top.gbr") < paste);
+    }
+    #[test]
     fn drills_split_by_plating_and_span() {
         let pth = file(&board(), "drill-pth.drl");
         assert!(pth.contains("METRIC\nT1C0.300000\nT2C0.500000\n%"), "{pth}");
@@ -884,11 +922,9 @@ mod tests {
     #[test]
     fn csv_groups_sorts_and_escapes() {
         let mut p = board();
-        assert!(
-            pick_place_csv(&p).ends_with(
-                "U2,10.000000,-5.000000,90,top\r\nU10,10.000000,-5.000000,45,bottom\r\n"
-            )
-        );
+        assert!(pick_place_csv(&p).ends_with(
+            "U2,,,10.000000,-5.000000,90,top\r\nU10,,,10.000000,-5.000000,45,bottom\r\n"
+        ));
         p.parts.insert(
             PartId(1),
             Part {
@@ -917,10 +953,7 @@ mod tests {
         }
         p.sheets.insert(SheetId(1), sheet);
         let bom = bom_csv(&p);
-        assert!(
-            bom.contains("\"R2,R10\",2,1k,\"R, \"\"thin\"\"\",\r\n"),
-            "{bom}"
-        );
+        assert!(bom.contains("\"R2,R10\",2,1k,"), "{bom}");
         assert!(bom.contains("R3,1,'=1+1,"), "{bom}");
     }
     #[test]
@@ -937,7 +970,8 @@ mod tests {
         let all: Vec<char> = ('a'..='z')
             .chain('A'..='Z')
             .chain('0'..='9')
-            .chain("ŞşİıĞğÇçÖöÜüµΩ°±".chars())
+            .chain("ŞşİıĞğÇçÖöÜüµΩ°±≤≥×→Δ".chars())
+            .chain(('!'..='~').filter(char::is_ascii_punctuation))
             .collect();
         let unknown = one('\u{6f22}');
         for (i, c) in all.iter().enumerate() {

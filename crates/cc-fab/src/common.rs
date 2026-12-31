@@ -56,19 +56,10 @@ pub fn outline(pad: &Pad) -> Vec<Pt> {
     out.dedup();
     out
 }
-/// The layers of a pad with the openings it leaves unsaid: mask over its outer copper, and paste if it has no hole.
+/// The layers a pad appears on: exactly those it lists, as in KiCad. A pad that lists only copper stays under the mask.
+/// Paste never goes into a hole.
 pub fn pad_layers(pad: &Pad) -> Vec<LayerId> {
-    let has = |set: &[LayerId]| pad.layers.iter().any(|l| set.contains(l));
     let mut out = pad.layers.clone();
-    let (mask, paste) = (has(&[F_MASK, B_MASK]), has(&[F_PASTE, B_PASTE]));
-    for (cu, m, p) in [(F_CU, F_MASK, F_PASTE), (B_CU, B_MASK, B_PASTE)] {
-        if has(&[cu]) && !mask {
-            out.push(m);
-        }
-        if has(&[cu]) && !mask && !paste {
-            out.push(p);
-        }
-    }
     out.retain(|l| pad.drill.is_none() || ![F_PASTE, B_PASTE].contains(l));
     out
 }
@@ -128,7 +119,7 @@ fn half(text: &str, height: Nm) -> Pt {
     )
 }
 /// Closed for circles, polygons and texts, open for segments.
-fn trace(kind: &DrawingKind) -> Vec<Vec<Pt>> {
+pub(crate) fn trace(kind: &DrawingKind) -> Vec<Vec<Pt>> {
     let turn = |c: Pt, p: Pt, n: i32, step: i32| -> Vec<Pt> {
         let at = |i| place(p - c, c, Angle(i * step), false);
         (0..=n).map(at).collect()
@@ -172,7 +163,7 @@ fn trace(kind: &DrawingKind) -> Vec<Vec<Pt>> {
     }
 }
 /// Lower and upper corner.
-fn bounds<'a>(pts: impl Iterator<Item = &'a Pt>) -> Option<(Pt, Pt)> {
+pub(crate) fn bounds<'a>(pts: impl Iterator<Item = &'a Pt>) -> Option<(Pt, Pt)> {
     pts.fold(None, |b, p| {
         let (lo, hi) = b.unwrap_or((*p, *p));
         let pick = |f: fn(Nm, Nm) -> Nm, q: Pt| Pt {

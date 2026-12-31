@@ -42,7 +42,7 @@ fn board() -> Project {
         size: Pt::mm(size.0, size.1),
         shape,
         drill: None,
-        layers: vec![F_CU],
+        layers: vec![F_CU, F_MASK, F_PASTE],
     };
     let hole = |w, h, plated| {
         Some(Drill {
@@ -77,7 +77,7 @@ fn board() -> Project {
         pad(7, -3.0, 2.5, 0, (1.0, 1.0), PadShape::Rect),
     ];
     pads[4].drill = hole(1.6, 0.6, true);
-    pads[4].layers = vec![F_CU, B_CU];
+    pads[4].layers = vec![F_CU, B_CU, F_MASK, B_MASK];
     pads[5].drill = hole(1.0, 1.0, false);
     pads[5].layers = vec![];
     // Explicit technical layers: mask but no paste.
@@ -343,7 +343,7 @@ fn a_foreign_parser_finds_the_board_model() {
                 } else {
                     !inner && front != f.back
                 };
-                if !here || (paste && pad.layers.contains(&F_MASK)) {
+                if !here || (paste && !pad.layers.contains(&F_PASTE)) {
                     continue;
                 }
                 let at = place(pad.at, f.at, f.rot, f.back);
