@@ -37,7 +37,10 @@ With KiCad 10.0.9 and ngspice 47 on macOS:
 - Gerber, IPC-2581 and ODB++ copper, mask and paste differ from KiCad's own output by less than 0.02 mm² per layer.
 - 7,253 of the 7,258 STEP files in KiCad's library load completely; 5 load partly.
 - 146 random circuits simulate to the values of an independent solver.
-- About 1,200 random editing sessions: undo, redo and the connectivity always agree.
+- About 1,200 random editing sessions: undo, redo and the connectivity always agree. Random clicks, keys and drags over
+  the whole app leave a valid project that saves, undoes and redoes.
+- 24,000 random part moves and 2,300 random track and via drags cut no connection without saying so.
+- Six boards with fine-pitch parts, among them an LQFP-64 and a BGA-100 at 0.8 mm, autoroute completely.
 - A simulation deck passes an allow-list; about 40 ways to load code or read files through a model were refused.
 - Speed (release): 500 parts edit in milliseconds, 20,000 tracks draw in about 5 ms per frame, a 32 MB KiCad board opens
   in 0.4 s.
@@ -52,3 +55,8 @@ With KiCad 10.0.9 and ngspice 47 on macOS:
 6. LAPLACE and FREQ sources fail in ngspice itself; model cards with XSPICE parts are refused on purpose.
 7. A solder mask sliver check is missing.
 8. Edits made by the assistant leave zones to be filled again by hand or by `pour.fill`.
+9. Area rules and rules for one net are not written to `.kicad_pcb`, so KiCad checks those places with the board's limits.
+10. The exposed pad of a QFN gets no thermal vias by itself; place them with `route.via`.
+11. The autorouter leaves a net out completely if one of its pins cannot be reached, and it does not route differential
+    pairs.
+12. A part marked as not fitted in a `.kicad_pcb` that has no schematic counts as fitted, with a warning.
