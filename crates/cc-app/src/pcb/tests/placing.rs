@@ -17,7 +17,8 @@ fn routed() -> Hand {
 }
 /// A board with real parts, if this machine has it. The files are only read.
 fn real() -> Option<Hand> {
-    let dir = "/private/tmp/claude-501/s/885522307741/scratchpad/real/proj";
+    // A larger board to try, if there is one: CC_PROJECT=<project folder>.
+    let dir = std::env::var("CC_PROJECT").unwrap_or_default();
     let mut s = Session::new(Project::default());
     if let Err(e) = s.execute("project.open", &json!({"path": dir})) {
         eprintln!("skipped: {}", e.message);

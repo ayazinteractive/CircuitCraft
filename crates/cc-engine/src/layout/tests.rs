@@ -30,7 +30,8 @@ fn routed() -> Session {
 }
 /// A project with real parts, if it is on this machine.
 fn real() -> Option<Session> {
-    let dir = "/private/tmp/claude-501/s/885522307741/scratchpad/real/proj";
+    // A larger board to try, if there is one: CC_PROJECT=<project folder>.
+    let dir = std::env::var("CC_PROJECT").unwrap_or_default();
     let mut s = Session::new(Project::default());
     match s.execute("project.open", &json!({"path": dir})) {
         Ok(_) => Some(s),
