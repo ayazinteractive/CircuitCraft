@@ -21,6 +21,6 @@ The goal is the work a small team does every day in Altium Designer, not every f
 | Simulation | Monte Carlo, signal and power integrity | No |
 | Output | Gerber X2, drill, paste, pick and place, BOM, PDF, IPC-2581, ODB++, IPC-D-356, one output folder | Yes |
 | Output | `.kicad_pcb`, and opening whole KiCad projects | Yes |
-| Output | STEP of the board | No |
+| Output | STEP of the board with its parts | Yes |
 | Work | Cross-probing, command search, custom shortcuts, git-friendly files | Yes |
 | Work | AI agents over MCP and in the app | Yes |

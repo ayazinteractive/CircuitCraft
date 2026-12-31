@@ -30,8 +30,8 @@
   classes and area rules, checked in the background as you work.
 - **Autorouter:** runs in the background and can be cancelled. Nets it cannot route are reported with the reason.
 - **3D view:** the finished board with the real bodies of its parts.
-- **Output:** one button writes a folder with Gerber X2, drill, paste, IPC-2581, ODB++, IPC-D-356, pick and place, BOM,
-  PDF drawings and `.kicad_pcb`.
+- **Output:** one button writes a folder with Gerber X2, drill, paste, IPC-2581, ODB++, IPC-D-356, STEP, pick and place,
+  BOM, PDF drawings and `.kicad_pcb`.
 - **KiCad projects:** open one directly. What cannot be carried over is listed.
 - **AI agents:** a built-in MCP server, and an assistant panel that connects to a coding agent you already use.
 
