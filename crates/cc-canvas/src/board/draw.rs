@@ -784,6 +784,15 @@ impl Draw {
                 dot(first);
                 dot(z);
             }
+            "dimension" => {
+                if s.draft.len() < s.ends()
+                    && let Some(z) = to
+                {
+                    self.dashed(&[first, z], 1.0, accent);
+                }
+                s.draft.iter().for_each(|q| dot(*q));
+                to.into_iter().for_each(dot);
+            }
             "line" | "rect" | "circle" => {
                 if let Some(k) = to.and_then(|q| tools::shape_of(&s.tool, first, q)) {
                     for v in lines(&k) {

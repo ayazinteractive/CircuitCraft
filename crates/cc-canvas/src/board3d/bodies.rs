@@ -1,6 +1,6 @@
 //! Simple bodies for parts, chosen by the package family in the footprint's name.
 use super::raster::Paint;
-use super::scene::{Builder, to_board};
+use super::scene::{Builder, directions, to_board};
 use cc_model::{Placed, Pt};
 use egui::Color32;
 
@@ -152,10 +152,14 @@ impl Pen<'_> {
         let low: Vec<_> = base.iter().map(|p| self.at(*p, z0)).collect();
         let high: Vec<_> = top.iter().map(|p| self.at(*p, z1)).collect();
         let n = low.len().min(high.len());
+        let around = directions(&low, &high);
         for i in 0..n {
             let j = (i + 1) % n;
-            self.b
-                .quad([low[i], low[j], high[j], high[i]], [[0.0; 2]; 4], paint);
+            self.b.wall(
+                [low[i], low[j], high[j], high[i]],
+                [around[i], around[j]],
+                paint,
+            );
         }
         // What stands on the board needs no underside.
         let lids = [Some(high), (z0 != 0.0).then_some(low)];

@@ -786,6 +786,7 @@ mod tests {
                 back: false,
                 locked: false,
                 nets: [("1".to_string(), NetName("A".into()))].into(),
+                not_fitted: false,
             };
             b.footprints.insert(FootprintId(i as u128), f);
         }

@@ -1,10 +1,12 @@
 //! Turns the board into triangles and one flag texture per side.
-use super::raster::{BOARD, COPPER, Mask, OPEN, Paint, Part, SILK, Tri};
+use super::raster::{BOARD, COPPER, Mask, OPEN, Paint, Part, SILK, Tri, tinted};
 use super::{bodies, models};
 use cc_fab::font;
 use cc_geom::{dist, place};
 use cc_model::*;
-use std::collections::BTreeMap;
+use egui::Color32;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 const DEFAULT_THICKNESS: f64 = 1.6;
 const DEFAULT_HEIGHT: f64 = 1.0;
@@ -18,14 +20,25 @@ const JOIN: f64 = 10_000.0;
 
 type Edge = (Pt, Pt);
 
+/// Sets and clears the flags of texels, as an area with exact borders.
+pub struct Area {
+    pub set: u8,
+    pub clear: u8,
+    /// Millimetres, as `Tri`.
+    pub quads: Vec<[[f32; 3]; 4]>,
+}
 pub struct Scene {
     pub tris: Vec<Tri>,
     /// The inner copper layers, only visible through a transparent board.
     pub inner: Vec<Tri>,
-    /// Front, back, then the inner copper layers from the top.
+    /// Front, back, then the inner copper layers from the top. Empty if the areas were asked for.
     pub masks: Vec<Mask>,
+    /// The same as areas, in the order they are applied; empty if textures were asked for.
+    pub sheets: Vec<Vec<Area>>,
     /// Width, height and thickness in mm.
     pub size: [f32; 3],
+    /// The closed outline, mm in the scene.
+    outline: Vec<[[f32; 2]; 2]>,
     /// Centre of the outline in board coordinates, nm.
     mid: (f64, f64),
     /// Length of the board's diagonal in mm; 0 if there is nothing to draw.
@@ -38,11 +51,21 @@ impl Scene {
             tris: Vec::new(),
             inner: Vec::new(),
             masks: Vec::new(),
+            sheets: Vec::new(),
             size: [0.0; 3],
+            outline: Vec::new(),
             mid: (0.0, 0.0),
             diagonal: 0.0,
             notes,
         }
+    }
+    /// Is a point of the scene on the board? Its holes count as board.
+    pub fn inside(&self, p: [f32; 2]) -> bool {
+        let hit = |[a, b]: &&[[f32; 2]; 2]| {
+            (a[1] > p[1]) != (b[1] > p[1])
+                && p[0] < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1])
+        };
+        self.outline.iter().filter(hit).count() % 2 == 1
     }
     /// Board coordinates in nm to millimetres in the scene.
     pub fn at(&self, p: (f64, f64)) -> [f64; 2] {
@@ -54,7 +77,66 @@ impl Scene {
 pub struct Bodies {
     pub simple: Vec<Tri>,
     pub real: Vec<Part>,
+    pub items: Vec<Item>,
     pub notes: Vec<&'static str>,
+}
+
+/// What one footprint has in `Bodies`.
+pub struct Item {
+    pub id: FootprintId,
+    pub simple: Range<usize>,
+    pub real: Range<usize>,
+    /// The box around it, mm in the scene.
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+    /// Middle and half the size of the box that is turned with the part, and that turn as cosine and sine.
+    pub base: [f32; 4],
+    pub turn: [f32; 2],
+}
+impl Bodies {
+    /// The triangles of a part in the scene.
+    pub fn triangles<'a>(&'a self, i: &Item) -> impl Iterator<Item = [[f32; 3]; 3]> + 'a {
+        let real = self.real[i.real.clone()].iter().flat_map(|p| {
+            let map = |t: &cc_step::Triangle| t.at.map(|q| p.place(q));
+            p.body.tris.iter().map(map)
+        });
+        self.simple[i.simple.clone()]
+            .iter()
+            .map(|t| t.at)
+            .chain(real)
+    }
+    /// The parts to draw: without the hidden ones, the selected ones in another color.
+    pub fn shown(
+        &self,
+        hidden: &BTreeSet<FootprintId>,
+        selected: &[FootprintId],
+        accent: Color32,
+    ) -> Shown {
+        let mut out = Shown::default();
+        for i in self.items.iter().filter(|i| !hidden.contains(&i.id)) {
+            let tint = selected.contains(&i.id).then_some(accent);
+            out.simple
+                .extend(self.simple[i.simple.clone()].iter().map(|t| Tri {
+                    paint: match t.paint {
+                        Paint::Solid(c) => Paint::Solid(tinted(c, tint)),
+                        other => other,
+                    },
+                    ..*t
+                }));
+            let real = self.real[i.real.clone()].iter().cloned();
+            out.real.extend(real.map(|p| Part { tint, ..p }));
+            out.bases.push((i.base, i.turn, i.lo[2] + i.hi[2] > 0.0));
+        }
+        out
+    }
+}
+/// What is drawn of the parts.
+#[derive(Default)]
+pub struct Shown {
+    pub simple: Vec<Tri>,
+    pub real: Vec<Part>,
+    /// Where the parts stand: `Item::base`, `Item::turn` and if it is on the front.
+    pub bases: Vec<([f32; 4], [f32; 2], bool)>,
 }
 
 /// Even-odd scanline fill, so concave areas, holes and unordered edges need no triangulation.
@@ -82,6 +164,96 @@ fn scan(
             }
         }
     }
+}
+/// The same rule as trapezoids: upper left, upper right, lower right, lower left.
+// shortcut: edges that cross between two corners swap at the next corner, cut them there if drawings need it
+fn cover(edges: impl IntoIterator<Item = Edge>) -> Vec<[(f64, f64); 4]> {
+    let f = |p: Pt| (p.x.0 as f64, p.y.0 as f64);
+    let mut all: Vec<[(f64, f64); 2]> = edges
+        .into_iter()
+        .filter(|(a, b)| a.y != b.y)
+        .map(|(a, b)| {
+            if a.y < b.y {
+                [f(a), f(b)]
+            } else {
+                [f(b), f(a)]
+            }
+        })
+        .collect();
+    all.sort_unstable_by(|a, b| a[0].1.total_cmp(&b[0].1));
+    let mut ys: Vec<f64> = all.iter().flatten().map(|p| p.1).collect();
+    ys.sort_unstable_by(f64::total_cmp);
+    ys.dedup();
+    let x = |e: usize, y: f64| {
+        let [a, b] = all[e];
+        a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1)
+    };
+    let mut out = Vec::new();
+    let mut emit = |(l, r, from): (usize, usize, f64), to: f64| {
+        out.push([
+            (x(l, from), from),
+            (x(r, from), from),
+            (x(r, to), to),
+            (x(l, to), to),
+        ]);
+    };
+    let (mut active, mut next): (Vec<(f64, usize)>, usize) = (Vec::new(), 0);
+    // The open trapezoid to the right of an edge: its other edge, its start and the row it was last seen in.
+    let mut open = vec![(usize::MAX, 0.0, 0); all.len()];
+    let mut lefts: Vec<usize> = Vec::new();
+    for (row, w) in (2..).zip(ys.windows(2)) {
+        active.retain(|e| all[e.1][1].1 > w[0]);
+        while all.get(next).is_some_and(|e| e[0].1 <= w[0]) {
+            active.push((0.0, next));
+            next += 1;
+        }
+        let mid = (w[0] + w[1]) / 2.0;
+        active.iter_mut().for_each(|e| e.0 = x(e.1, mid));
+        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let pairs = active.as_chunks::<2>().0;
+        for [l, r] in pairs {
+            let o = &mut open[l.1];
+            if o.0 == r.1 && o.2 + 1 == row {
+                o.2 = row;
+            } else if o.2 + 1 == row {
+                emit((l.1, o.0, o.1), w[0]);
+                *o = (r.1, w[0], row);
+            } else {
+                *o = (r.1, w[0], row);
+            }
+        }
+        for l in lefts.drain(..).filter(|l| open[*l].2 != row) {
+            emit((l, open[l].0, open[l].1), w[0]);
+        }
+        lefts.extend(pairs.iter().map(|p| p[0].1));
+    }
+    let end = ys.last().copied().unwrap_or(0.0);
+    for l in lefts {
+        emit((l, open[l].0, open[l].1), end);
+    }
+    out
+}
+/// The directions of the walls between two rings at their corners; zero if the walls are flat.
+pub(super) fn directions(low: &[[f32; 3]], high: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    let n = low.len().min(high.len());
+    if n <= 8 {
+        return vec![[0.0; 3]; n];
+    }
+    let minus = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let one = |i: usize| {
+        // Rings may repeat a corner where two arcs meet.
+        let near = |step: usize| {
+            let at = |k: usize| low[(i + k * step) % n];
+            (1..n).map(at).find(|p| *p != low[i]).unwrap_or(low[i])
+        };
+        let (t, up) = (minus(near(1), near(n - 1)), minus(high[i], low[i]));
+        [
+            t[1] * up[2] - t[2] * up[1],
+            t[2] * up[0] - t[0] * up[2],
+            t[0] * up[1] - t[1] * up[0],
+        ]
+    };
+    (0..n).map(one).collect()
 }
 fn ring_edges(r: &[Pt]) -> impl Iterator<Item = Edge> + '_ {
     r.iter().copied().zip(r.iter().copied().cycle().skip(1))
@@ -231,6 +403,8 @@ pub(super) struct Builder {
     /// Half of the board's thickness, mm.
     pub z: f32,
     inner: Vec<LayerId>,
+    /// The height of each inner layer.
+    levels: Vec<f32>,
     out: Scene,
 }
 impl Builder {
@@ -254,28 +428,45 @@ impl Builder {
         self.out.tris.push(Tri {
             at,
             uv: [[0.0; 2]; 3],
+            normal: [[0.0; 3]; 3],
             paint,
         });
+    }
+    /// A quad whose first and last corner share a direction, and the other two.
+    pub fn wall(&mut self, q: [[f32; 3]; 4], [a, b]: [[f32; 3]; 2], paint: Paint) {
+        let around = [a, b, b, a];
+        for i in [[0, 1, 2], [0, 2, 3]] {
+            self.out.tris.push(Tri {
+                at: i.map(|i| q[i]),
+                uv: [[0.0; 2]; 3],
+                normal: i.map(|i| around[i]),
+                paint,
+            });
+        }
     }
     pub fn quad(&mut self, q: [[f32; 3]; 4], uv: [[f32; 2]; 4], paint: Paint) {
         for i in [[0, 1, 2], [0, 2, 3]] {
             self.out.tris.push(Tri {
                 at: i.map(|i| q[i]),
                 uv: i.map(|i| uv[i]),
+                normal: [[0.0; 3]; 3],
                 paint,
             });
         }
     }
-    fn wall(&mut self, (a, b): Edge, z: (f32, f32), paint: Paint) {
+    fn side(&mut self, (a, b): Edge, z: (f32, f32), paint: Paint) {
         let q = [
             self.at(a, z.0),
             self.at(b, z.0),
             self.at(b, z.1),
             self.at(a, z.1),
         ];
-        self.quad(q, [[0.0; 2]; 4], paint);
+        self.wall(q, [[0.0; 3]; 2], paint);
     }
     fn paint(&mut self, side: usize, edges: impl IntoIterator<Item = Edge>, set: u8, clear: u8) {
+        if !self.out.sheets.is_empty() {
+            return self.area(side, edges, set, clear);
+        }
         let (mid, half, res) = (self.out.mid, self.half, self.res);
         let t = |p: Pt| {
             (
@@ -293,8 +484,32 @@ impl Builder {
             },
         );
     }
+    fn area(&mut self, side: usize, edges: impl IntoIterator<Item = Edge>, set: u8, clear: u8) {
+        if set | clear == 0 {
+            return;
+        }
+        let z = match side {
+            0 => self.z,
+            1 => -self.z,
+            i => self.levels[i - 2],
+        };
+        let quads = cover(edges).into_iter().map(|q| {
+            q.map(|p| {
+                let [x, y] = self.out.at(p);
+                [x as f32, y as f32, z]
+            })
+        });
+        let quads: Vec<_> = quads.collect();
+        // Everything that only sets flags may change places, and so may what clears the same ones: the
+        // silkscreen is complete before the first pad clears it, and the holes come last.
+        let areas = &mut self.out.sheets[side];
+        match areas.iter_mut().find(|a| a.set == set && a.clear == clear) {
+            Some(a) => a.quads.extend(quads),
+            None => areas.push(Area { set, clear, quads }),
+        }
+    }
     fn hole(&mut self, ring: &[Pt], plated: bool) {
-        for side in 0..self.out.masks.len() {
+        for side in 0..2 + self.inner.len() {
             self.paint(side, ring_edges(ring), 0, BOARD | COPPER);
         }
         let paint = if plated {
@@ -302,8 +517,18 @@ impl Builder {
         } else {
             Paint::Laminate
         };
-        for e in ring_edges(ring) {
-            self.wall(e, (-self.z, self.z), paint);
+        let level = |z: f32| ring.iter().map(|p| self.at(*p, z)).collect::<Vec<_>>();
+        let (low, high) = (level(-self.z), level(self.z));
+        let around = directions(&low, &high);
+        for i in 0..ring.len() {
+            let j = (i + 1) % ring.len();
+            if ring[i] != ring[j] {
+                self.wall(
+                    [low[i], low[j], high[j], high[i]],
+                    [around[i], around[j]],
+                    paint,
+                );
+            }
         }
     }
     /// A drawing on copper, mask or silkscreen, in board coordinates.
@@ -349,7 +574,7 @@ impl Builder {
 pub(super) fn to_board(p: Pt, f: &Placed) -> Pt {
     place(p, f.at, f.rot, f.back)
 }
-/// `texels` is the texture size along the longer side of the board.
+/// `texels` is the texture size along the longer side of the board; 0 gives areas instead of textures.
 pub fn build(b: &Board, texels: usize) -> Scene {
     let mut edges: Vec<Edge> = b.outline.iter().flat_map(|d| lines(&d.kind)).collect();
     edges.extend(
@@ -386,15 +611,19 @@ pub fn build(b: &Board, texels: usize) -> Scene {
         res,
         z,
         inner: inner.iter().map(|l| l.0).collect(),
+        levels: inner.iter().map(|l| l.1).collect(),
         out: Scene {
             diagonal: (w.hypot(h) / 1e6) as f32,
             mid: (lo.x.0 as f64 + w / 2.0, lo.y.0 as f64 + h / 2.0),
-            masks: (0..2 + inner.len())
+            masks: (0..if texels > 0 { 2 + inner.len() } else { 0 })
                 .map(|_| Mask {
                     width: tw,
                     height: th,
                     data: vec![0; tw * th],
                 })
+                .collect(),
+            sheets: (0..if texels > 0 { 0 } else { 2 + inner.len() })
+                .map(|_| Vec::new())
                 .collect(),
             size: [(w / 1e6) as f32, (h / 1e6) as f32, z * 2.0],
             ..Scene::empty(Vec::new())
@@ -411,8 +640,16 @@ pub fn build(b: &Board, texels: usize) -> Scene {
             Paint::Face(side),
         );
     }
+    let flat = |p: Pt, s: &Builder| {
+        let [x, y, _] = s.at(p, 0.0);
+        [x, y]
+    };
+    s.out.outline = edges
+        .iter()
+        .map(|e| [flat(e.0, &s), flat(e.1, &s)])
+        .collect();
     for e in edges {
-        s.wall(e, (-z, z), Paint::Laminate);
+        s.side(e, (-z, z), Paint::Laminate);
     }
     let board = s.out.tris.len();
     for (i, (_, z)) in inner.iter().enumerate() {
@@ -537,11 +774,13 @@ pub fn build(b: &Board, texels: usize) -> Scene {
 /// Real bodies where their files are read, simple ones for the others. Without a tolerance all are simple.
 pub fn bodies(b: &Board, scene: &Scene, tolerance: Option<f64>) -> Bodies {
     let mut out = Bodies::default();
+    let mut items = Vec::new();
     let mut s = Builder {
         half: (0.0, 0.0),
         res: 0.0,
         z: scene.size[2] / 2.0,
         inner: Vec::new(),
+        levels: Vec::new(),
         out: Scene {
             mid: scene.mid,
             ..Scene::empty(Vec::new())
@@ -552,15 +791,47 @@ pub fn bodies(b: &Board, scene: &Scene, tolerance: Option<f64>) -> Bodies {
             .iter()
             .any(|x| x.id == l && x.kind == LayerKind::Courtyard)
     };
-    for f in b.footprints.values() {
+    for (id, f) in &b.footprints {
+        let first = (s.out.tris.len(), out.real.len());
         let found = tolerance.map(|t| models::parts(f, scene, t, &mut out.real));
         let (real, note) = found.unwrap_or_default();
         out.notes.extend(note.filter(|n| !out.notes.contains(n)));
         if !real {
             body(&mut s, f, yard);
         }
+        items.push((*id, first.0..s.out.tris.len(), first.1..out.real.len(), f));
     }
     out.simple = s.out.tris;
+    let item = |(id, simple, real, f): (_, Range<usize>, Range<usize>, &Placed)| {
+        let (sin, cos) = (f64::from(f.rot.0) / 1000.0).to_radians().sin_cos();
+        let (sin, cos) = (sin as f32, cos as f32);
+        let [mut lo, mut hi] = [[f32::MAX; 3], [f32::MIN; 3]];
+        let [mut from, mut to] = [[f32::MAX; 2], [f32::MIN; 2]];
+        let boxes = out.real[real.clone()].iter().flat_map(Part::corners);
+        let points = out.simple[simple.clone()].iter().flat_map(|t| t.at);
+        for p in points.chain(boxes) {
+            for k in 0..3 {
+                (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
+            }
+            let q = [p[0] * cos + p[1] * sin, p[1] * cos - p[0] * sin];
+            for k in 0..2 {
+                (from[k], to[k]) = (from[k].min(q[k]), to[k].max(q[k]));
+            }
+        }
+        let m = [0, 1].map(|k| (from[k] + to[k]) / 2.0);
+        let h = [0, 1].map(|k| (to[k] - from[k]) / 2.0);
+        let mid = [m[0] * cos - m[1] * sin, m[0] * sin + m[1] * cos];
+        (lo[0] <= hi[0]).then_some(Item {
+            id,
+            simple,
+            real,
+            lo,
+            hi,
+            base: [mid[0], mid[1], h[0], h[1]],
+            turn: [cos, sin],
+        })
+    };
+    out.items = items.into_iter().filter_map(item).collect();
     out
 }
 /// The inner copper layers from the top, and their height above the middle of the board.
@@ -621,7 +892,7 @@ fn body(s: &mut Builder, f: &Placed, yard: impl Fn(LayerId) -> bool) {
     };
     let ring = [lo, Pt { x: hi.x, y: lo.y }, hi, Pt { x: lo.x, y: hi.y }].map(|p| to_board(p, f));
     for e in ring_edges(&ring) {
-        s.wall(e, (base, top), Paint::Solid(bodies::EPOXY));
+        s.side(e, (base, top), Paint::Solid(bodies::EPOXY));
     }
     let q = ring.map(|p| s.at(p, top));
     s.quad(q, [[0.0; 2]; 4], Paint::Solid(bodies::EPOXY));
@@ -677,6 +948,34 @@ mod tests {
         );
         // Two faces and a wall for each of the ten edges.
         assert_eq!(s.tris.len(), 2 * (2 + 10));
+    }
+    #[test]
+    fn areas_cover_the_same_as_the_scan() {
+        // A star with a hole, a ring around nothing and a part that only touches a corner.
+        let star: Vec<_> = (0..22)
+            .map(|i| {
+                let (a, r) = (f64::from(i) * 0.2856, if i % 2 == 0 { 9.0 } else { 4.0 });
+                (10.0 + r * a.cos(), 10.0 + r * a.sin())
+            })
+            .collect();
+        let hole = [(8.0, 8.0), (12.0, 9.0), (11.0, 12.0)];
+        let all = [ring(&star), ring(&hole)];
+        let quads = cover(all.iter().flat_map(|r| ring_edges(r)));
+        let size = |r: &[(f64, f64)]| {
+            let next = r.iter().cycle().skip(1);
+            let two: f64 = r.iter().zip(next).map(|(a, b)| a.0 * b.1 - a.1 * b.0).sum();
+            two.abs() / 2.0
+        };
+        let got: f64 = quads.iter().map(|q| size(q)).sum::<f64>() / 1e12;
+        let want = size(&star) - size(&hole);
+        assert!((got / want - 1.0).abs() < 1e-6, "{got} {want}");
+        // As many as corners at most: a trapezoid goes on while its two sides do.
+        assert!(
+            quads.len() <= star.len() + hole.len() + 4,
+            "{}",
+            quads.len()
+        );
+        assert!(cover([]).is_empty());
     }
     #[test]
     fn open_outline_is_reported_and_small_gaps_are_joined() {
@@ -754,6 +1053,7 @@ mod tests {
             back: false,
             locked: true,
             nets: BTreeMap::new(),
+            not_fitted: false,
         };
         let mut b = Board {
             layers: vec![
@@ -846,6 +1146,7 @@ mod tests {
             back: true,
             locked: false,
             nets: BTreeMap::new(),
+            not_fitted: false,
         };
         let b = Board {
             outline: vec![poly(

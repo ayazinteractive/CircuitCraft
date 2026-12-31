@@ -229,6 +229,15 @@ impl Pen<'_> {
     fn child(&self, c: &SheetRef) {
         let stroke = Stroke::new(self.symbol_width(), self.eda.symbol);
         let r = self.box_of((c.at, c.at + c.size));
+        if c.repeat > 0 {
+            // A pile of sheets.
+            let by = self.px(GAP).clamp(3.0, 6.0);
+            for k in [2.0, 1.0] {
+                let r = r.translate(Vec2::splat(k * by));
+                self.painter
+                    .rect(r, 2.0, self.eda.symbol_fill, stroke, StrokeKind::Middle);
+            }
+        }
         self.painter
             .rect(r, 2.0, self.eda.symbol_fill, stroke, StrokeKind::Middle);
         for (_, q) in &c.ports {

@@ -1,7 +1,7 @@
 use crate::{pcb, state::AppState};
 use cc_canvas::board3d::{LOADING, MaskColor, STALE};
 use cc_look::tokens::Tokens;
-use cc_model::{Board, LayerKind};
+use cc_model::{Board, FootprintId, Item, LayerKind};
 use cc_ui::{
     dock, forms,
     shell::{self, Button, Section, Status, Tab, Tone},
@@ -12,6 +12,11 @@ const EXPORT: &str = "export.kicad_pcb";
 
 pub fn tabs(s: &AppState) -> Vec<Tab> {
     let ready = s.session.project().board.is_some();
+    let some = !s.board3d.selected.is_empty();
+    let when = |enabled: bool, b: Button| Button {
+        enabled: b.enabled && enabled,
+        ..b
+    };
     let b = |id: &str, label: &str, icon: &str, active: bool| Button {
         id: id.into(),
         label: label.into(),
@@ -31,6 +36,10 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                 b("view.back", "Back", "back", false),
                 b("view.isometric", "Isometric", "view3d", false),
                 b("view.fit", "Fit", "fit", false),
+                when(
+                    some,
+                    b("view.fit_selected", "Fit selection", "zoom_in", false),
+                ),
             ],
         ),
         sec(
@@ -43,7 +52,24 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                     "eye",
                     s.prefs.transparent,
                 ),
+                when(
+                    some,
+                    b("view.hide", "Hide selected parts", "eye_off", false),
+                ),
+                when(
+                    !s.board3d.hidden.is_empty(),
+                    b("view.show_all", "Show hidden parts", "ic", false),
+                ),
             ],
+        ),
+        sec(
+            "Inspect",
+            vec![b(
+                "view.measure",
+                "Measure between two points",
+                "rule",
+                s.board3d.measure,
+            )],
         ),
     ];
     vec![Tab {
@@ -59,6 +85,20 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
         "view.back" => v.look(PI, PI),
         "view.isometric" => v.look(PI / 4.0, 0.955),
         "view.fit" => v.fit = true,
+        "view.fit_selected" => v.fit_selected = true,
+        "view.hide" => {
+            let selected = std::mem::take(&mut v.selected);
+            s.board.selected.retain(|i| match i {
+                Item::Footprint(id) => !selected.contains(id),
+                _ => true,
+            });
+            v.hidden.extend(selected);
+        }
+        "view.show_all" => v.hidden.clear(),
+        "view.measure" => {
+            v.measure = !v.measure;
+            v.points.clear();
+        }
         "view.parts" => v.show_parts = !v.show_parts,
         "view.transparent" => s.prefs.transparent = !s.prefs.transparent,
         "open.solidcraft" => {
@@ -79,8 +119,11 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
 }
 /// The file named in the notice of a successful export.
 fn exported(notice: &str) -> Option<&str> {
-    notice.strip_prefix("Exported: ")
+    let path = notice.strip_prefix("Exported: ")?;
+    Some(path.split(KEPT).next().unwrap_or(path))
 }
+/// Begins the sentence about files the export left alone.
+const KEPT: &str = ". Not replaced, ";
 fn open(path: &str) -> Result<(), String> {
     let out = std::process::Command::new("open")
         .args(["-a", "SolidCraft", path])
@@ -109,6 +152,16 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         // The canvas does not run, so what it said about the board before would stay.
         s.board3d.size = [0.0; 3];
         s.board3d.notes.clear();
+        s.board3d.report = Default::default();
+    }
+    if let Some(b) = &p.board {
+        s.board3d.hidden.retain(|id| b.footprints.contains_key(id));
+        // The selection is the one of the PCB workspace.
+        let parts = s.board.selected.iter().filter_map(|i| match i {
+            Item::Footprint(id) if b.footprints.contains_key(id) => Some(*id),
+            _ => None,
+        });
+        s.board3d.selected = parts.collect();
     }
     status(ui, s, p.board.as_ref());
     dock::right(ui, "view3d_right", |ui| {
@@ -123,7 +176,27 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         return;
     }
     s.board3d.locate = Some(cc_library::model_file);
+    if s.board3d.measure
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        action(s, "view.measure");
+    }
     cc_canvas::board3d::show(ui, &p, &mut s.board3d);
+    match s.board3d.clicked.take() {
+        Some(Some(id)) => select(ui, s, Item::Footprint(id)),
+        Some(None) => s.board.selected.clear(),
+        None => {}
+    }
+}
+/// A click selects; with Shift or Cmd it adds or removes.
+fn select(ui: &egui::Ui, s: &mut AppState, item: Item) {
+    let more = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+    let all = &mut s.board.selected;
+    match all.iter().position(|x| *x == item) {
+        Some(n) if more => drop(all.remove(n)),
+        _ if more => all.push(item),
+        _ => *all = vec![item],
+    }
 }
 fn has_outline(b: &Board) -> bool {
     cc_canvas::board::outline_size(b).is_some()
@@ -179,6 +252,10 @@ fn settings(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
     dock::rows(ui, |ui| {
         let names = MaskColor::ALL.map(|m| m.1);
         forms::choice_row(ui, "Solder mask", &names, &mut s.prefs.mask);
+        let mut finish = usize::from(s.board3d.tin);
+        if forms::segmented_row(ui, "Pad finish", &["Gold", "Tin"], &mut finish) {
+            s.board3d.tin = finish == 1;
+        }
         forms::check_row(ui, "Show parts", &mut s.board3d.show_parts);
         forms::check_row(ui, "Transparent board", &mut s.prefs.transparent);
         if cfg!(target_os = "macos") && b.is_some_and(has_outline) {
@@ -207,19 +284,78 @@ fn settings(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
             dock::note(ui, tone, n);
         }
     });
+    dock::section(ui, "Fit in the enclosure", |ui| fits(ui, s, b));
     dock::section(ui, "Mouse", |ui| {
         forms::info_row(ui, "Turn", "Drag");
-        forms::info_row(ui, "Move", "Shift+drag or middle button");
+        forms::info_row(ui, "Move", "Right or middle drag");
         forms::info_row(ui, "Zoom", "Wheel");
+        forms::info_row(ui, "Select a part", "Click");
     });
+}
+
+/// Heights, collisions and what reaches over the edge.
+fn fits(ui: &mut egui::Ui, s: &mut AppState, b: &Board) {
+    if s.board3d.notes.contains(&LOADING) {
+        // Simple shapes stand in until then; their numbers would be wrong.
+        dock::note(ui, Tone::Plain, LOADING);
+        return;
+    }
+    let name = |id: &FootprintId| {
+        let f = b.footprints.get(id);
+        f.map(|f| f.designator.clone()).unwrap_or_default()
+    };
+    let id = ui.scope_id().with("height_limit");
+    let mut limit = ui.data(|d| d.get_temp::<f64>(id)).unwrap_or(0.0);
+    let r = &s.board3d.report;
+    for (side, list) in ["Highest, front", "Highest, back"].iter().zip(&r.heights) {
+        let text = list.first().map_or("Nothing".into(), |(p, h)| {
+            format!("{} · {} mm", name(p), mm(*h))
+        });
+        forms::info_row(ui, side, &text);
+    }
+    let mut typed = Some(limit);
+    if forms::number_row(ui, "Height limit", &mut typed, "mm") {
+        limit = typed.unwrap_or(0.0).max(0.0);
+        ui.data_mut(|d| d.insert_temp(id, limit));
+    }
+    for n in warnings(&s.board3d.report, limit, name) {
+        dock::note(ui, Tone::Warning, &n);
+    }
+}
+/// A limit of 0 is none.
+fn warnings(
+    r: &cc_canvas::board3d::Report,
+    limit: f64,
+    name: impl Fn(&FootprintId) -> String,
+) -> Vec<String> {
+    const SHOWN: usize = 20;
+    let touching = r.touching.iter();
+    let mut all: Vec<String> = touching
+        .map(|(a, b)| format!("{} and {} run into each other", name(a), name(b)))
+        .collect();
+    let high = r.heights.iter().flatten();
+    let high = high.filter(|h| limit > 0.0 && f64::from(h.1) > limit + 1e-3);
+    all.extend(high.map(|(p, h)| format!("{} is {} mm high", name(p), mm(*h))));
+    let over = r.over.iter();
+    all.extend(over.map(|(p, d)| {
+        format!(
+            "{} reaches {} mm over the edge of the board",
+            name(p),
+            mm(*d)
+        )
+    }));
+    if all.len() > SHOWN {
+        let more = all.len() - SHOWN;
+        all.truncate(SHOWN);
+        all.push(format!("{more} more"));
+    }
+    all
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cc_engine::Session;
-    use cc_model::FootprintId;
-    use eframe::icon_data::IconDataExt;
     #[test]
     fn buttons_are_handled_and_the_view_draws() {
         let mut s = AppState::new(Session::new(cc_model::samples::divider()));
@@ -245,14 +381,52 @@ mod tests {
         assert!(!action(&mut s, "drc.run"));
     }
     #[test]
+    fn hiding_takes_the_part_out_of_the_selection_and_warnings_name_parts() {
+        let mut s = AppState::new(Session::new(cc_model::samples::divider()));
+        let ctx = egui::Context::default();
+        let frame = |s: &mut AppState| {
+            let mut out = ctx.run_ui(Default::default(), |ui| show(ui, s));
+            out.textures_delta.clear();
+        };
+        let id = FootprintId(2);
+        s.board.selected = vec![Item::Footprint(id)];
+        frame(&mut s);
+        assert_eq!(s.board3d.selected, [id]);
+        assert!(action(&mut s, "view.hide"));
+        assert!(s.board.selected.is_empty() && s.board3d.hidden.contains(&id));
+        assert!(action(&mut s, "view.show_all") && s.board3d.hidden.is_empty());
+
+        let report = cc_canvas::board3d::Report {
+            heights: [vec![(id, 8.5), (FootprintId(1), 2.0)], vec![]],
+            touching: vec![(FootprintId(1), id)],
+            over: vec![(id, 1.25)],
+        };
+        let name = |id: &FootprintId| format!("U{}", id.0);
+        let all = warnings(&report, 5.0, name);
+        assert_eq!(
+            all,
+            [
+                "U1 and U2 run into each other",
+                "U2 is 8.5 mm high",
+                "U2 reaches 1.25 mm over the edge of the board"
+            ]
+        );
+        assert_eq!(warnings(&report, 0.0, name).len(), 2);
+    }
+    #[test]
     fn export_notice_gives_the_path() {
         assert_eq!(
             exported("Exported: /a b/c.kicad_pcb"),
             Some("/a b/c.kicad_pcb")
         );
+        assert_eq!(
+            exported("Exported: /a b/c.kicad_pcb. Not replaced, because: c.kicad_pro"),
+            Some("/a b/c.kicad_pcb")
+        );
         assert_eq!(exported("Export failed: the file already exists."), None);
         // The wording belongs to the PCB workspace.
-        assert!(include_str!("pcb/output.rs").contains("\"Exported: {}\""));
+        let owner = include_str!("pcb/output.rs");
+        assert!(owner.contains("\"Exported: {}{}\"") && owner.contains(KEPT));
     }
     #[test]
     fn model_paths_are_found_only_where_a_step_file_is() {
@@ -282,217 +456,5 @@ mod tests {
                 None => println!("KiCad's models are not installed"),
             }
         }
-    }
-
-    /// Footprints of the installed library on a board: id, place in mm, degrees, back.
-    fn board(w: f64, h: f64, parts: &[(&str, f64, f64, i32, bool)]) -> cc_model::Project {
-        use cc_model::*;
-        let dir = std::env::temp_dir().join("cc-board3d-index.json");
-        let folders = cc_library::Folders::detect();
-        let index = cc_library::Index::open(&folders, &dir, &Default::default()).unwrap();
-        let mut p = samples::divider();
-        let b = p.board.as_mut().unwrap();
-        b.footprints.clear();
-        let c = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| Pt::mm(x, y));
-        let side = |i: usize| Drawing {
-            layer: EDGE,
-            width: Nm::mm(0.1),
-            kind: DrawingKind::Seg(Seg::Line {
-                a: c[i],
-                b: c[(i + 1) % 4],
-            }),
-        };
-        b.outline = (0..4).map(side).collect();
-        for (i, (id, x, y, deg, back)) in parts.iter().enumerate() {
-            let footprint = index.footprint(id).unwrap_or_else(|e| panic!("{id}: {e}"));
-            let placed = Placed {
-                symbol: Some(SymbolId(i as u128 + 1)),
-                designator: format!("U{}", i + 1),
-                footprint,
-                at: Pt::mm(*x, *y),
-                rot: Angle(deg * 1000),
-                back: *back,
-                locked: false,
-                nets: Default::default(),
-            };
-            b.footprints.insert(FootprintId(i as u128), placed);
-        }
-        p
-    }
-    use cc_canvas::board3d::State;
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-    /// Draws until all models are there and prints how long a frame of the resting and of the turning view takes.
-    fn draw(
-        p: &Arc<cc_model::Project>,
-        size: [f32; 2],
-        set: impl Fn(&mut State),
-    ) -> egui::ColorImage {
-        let ctx = egui::Context::default();
-        let last = std::cell::RefCell::new(None);
-        let frame = |s: &mut State, events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
-                max_texture_side: Some(8192),
-                events,
-                ..Default::default()
-            };
-            let start = Instant::now();
-            let mut out = ctx.run_ui(input, |ui| cc_canvas::board3d::show(ui, p, s));
-            let ms = start.elapsed().as_secs_f64() * 1e3;
-            for d in out.textures_delta.set.iter().flat_map(|d| d.1) {
-                let egui::ImageData::Color(i) = d.image.clone();
-                if i.height() == size[1] as usize {
-                    *last.borrow_mut() = Some(i);
-                }
-            }
-            out.textures_delta.clear();
-            ms
-        };
-        let mut s = State::default();
-        s.locate = Some(cc_library::model_file);
-        set(&mut s);
-        let start = Instant::now();
-        frame(&mut s, vec![]);
-        while s.notes.contains(&LOADING) {
-            std::thread::sleep(Duration::from_millis(5));
-            frame(&mut s, vec![]);
-            assert!(start.elapsed().as_secs() < 60);
-        }
-        let loaded = start.elapsed().as_secs_f64() * 1e3;
-        std::thread::sleep(Duration::from_millis(1500)); // the finer bodies
-        let view = (s.yaw, s.pitch);
-        let at = |i: usize| egui::Pos2::new(size[0] / 2.0 + i as f32, size[1] / 2.0);
-        let press = |pressed| egui::Event::PointerButton {
-            pos: at(0),
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Default::default(),
-        };
-        frame(&mut s, vec![egui::Event::PointerMoved(at(0)), press(true)]);
-        let turn = |i: usize| frame(&mut s, vec![egui::Event::PointerMoved(at(i * 8))]);
-        let mut turning: Vec<f64> = (1..15).map(turn).skip(3).collect();
-        turning.sort_by(f64::total_cmp);
-        frame(&mut s, vec![press(false)]);
-        (s.yaw, s.pitch) = view;
-        frame(&mut s, vec![]);
-        let mut resting: Vec<f64> = (0..5)
-            .map(|_| {
-                s.zoom *= 1.00001;
-                frame(&mut s, vec![])
-            })
-            .collect();
-        resting.sort_by(f64::total_cmp);
-        println!(
-            "models after {loaded:.0} ms; resting {:.1} ms, turning {:.1} ms {:?}",
-            resting[2], turning[5], s.notes
-        );
-        let image = last.borrow_mut().take().unwrap();
-        Arc::unwrap_or_clone(image)
-    }
-    fn save(name: &str, i: &egui::ColorImage) {
-        let dir = std::path::PathBuf::from(
-            std::env::var("CC_PICTURES").expect("CC_PICTURES names the folder"),
-        );
-        std::fs::create_dir_all(&dir).unwrap();
-        let over = |c: &egui::Color32| egui::Color32::from_gray(210).blend(*c).to_array();
-        let png = egui::IconData {
-            rgba: i.pixels().iter().flat_map(over).collect(),
-            width: i.width() as u32,
-            height: i.height() as u32,
-        };
-        std::fs::write(dir.join(name), png.to_png_bytes().unwrap()).unwrap();
-    }
-    const PARTS: [&str; 6] = [
-        "Resistor_SMD:R_0805_2012Metric",
-        "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
-        "Package_QFP:LQFP-48_7x7mm_P0.5mm",
-        "Connector_USB:USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal",
-        "Connector_PinHeader_2.54mm:PinHeader_1x06_P2.54mm_Vertical",
-        "Capacitor_THT:CP_Radial_D8.0mm_P3.50mm",
-    ];
-    /// `CC_PICTURES=<folder> cargo test --release -p cc-app board3d -- --ignored --nocapture`
-    #[test]
-    #[ignore = "writes pictures to look at"]
-    fn single_parts() {
-        for id in PARTS {
-            let p = Arc::new(board(14.0, 14.0, &[(id, 7.0, 7.0, 0, false)]));
-            let i = draw(&p, [900.0, 700.0], |s| s.look(0.5, 0.95));
-            save(&format!("part-{}.png", id.split(':').nth(1).unwrap()), &i);
-        }
-    }
-    #[test]
-    #[ignore = "writes pictures to look at"]
-    fn whole_boards() {
-        let mut parts = Vec::new();
-        for (i, id) in PARTS.into_iter().enumerate() {
-            let x = 12.0 + 16.0 * i as f64;
-            parts.push((id, x, 12.0, 0, false));
-            parts.push((id, x, 32.0, 30 * i as i32, false));
-            parts.push((id, x, 52.0, 30 * i as i32, true));
-        }
-        parts.push((
-            "Button_Switch_THT:SW_DIP_SPSTx03_Slide_6.7x9.18mm_W7.62mm_P2.54mm_LowProfile",
-            12.0,
-            66.0,
-            0,
-            false,
-        ));
-        parts.push((
-            "Button_Switch_THT:SW_DIP_SPSTx03_Slide_6.7x9.18mm_W7.62mm_P2.54mm_LowProfile",
-            72.0,
-            66.0,
-            45,
-            true,
-        ));
-        let mut p = board(104.0, 84.0, &parts);
-        // Every kind of motion at once, to compare the order of the turns.
-        let f = p
-            .board
-            .as_mut()
-            .unwrap()
-            .footprints
-            .get_mut(&FootprintId(3))
-            .unwrap();
-        let m = &mut f.footprint.models[0];
-        (m.offset, m.scale, m.rotate) = ([1.0, 2.0, 3.0], [1.0, 2.0, 1.0], [20.0, 40.0, 60.0]);
-        let dir = std::path::PathBuf::from(std::env::var("CC_PICTURES").unwrap());
-        let _ = std::fs::remove_file(dir.join("whole.kicad_pcb"));
-        let mut session = Session::new(p);
-        session
-            .execute(
-                "export.kicad_pcb",
-                &serde_json::json!({"path": dir.join("whole.kicad_pcb")}),
-            )
-            .unwrap();
-        let p = session.project();
-        for (name, yaw, pitch) in [("front", 0.0, 0.0), ("back", PI, PI), ("iso", 0.5, 0.95)] {
-            let i = draw(p, [1600.0, 1200.0], |s| s.look(yaw, pitch));
-            save(&format!("whole-{name}.png"), &i);
-        }
-        let many: Vec<_> = (0..200)
-            .map(|i| {
-                (
-                    PARTS[[0, 0, 0, 1, 1, 2, 5, 4, 3, 0][i % 10]],
-                    8.0 + 11.0 * (i % 20) as f64,
-                    10.0 + 16.0 * (i / 20) as f64,
-                    90 * (i / 20) as i32,
-                    i % 7 == 0,
-                )
-            })
-            .collect();
-        let p = Arc::new(board(228.0, 168.0, &many));
-        let i = draw(&p, [1600.0, 1000.0], |s| s.look(0.5, 0.95));
-        save("many.png", &i);
-        draw(&p, [3200.0, 2000.0], |s| s.look(0.5, 0.95)); // the same on a dense screen
-        draw(&p, [1600.0, 1000.0], |s| {
-            s.look(0.5, 0.95);
-            (s.fit, s.zoom) = (false, 4.0);
-        });
-        draw(
-            &Arc::new(cc_model::samples::divider()),
-            [1600.0, 1000.0],
-            |_| (),
-        );
     }
 }

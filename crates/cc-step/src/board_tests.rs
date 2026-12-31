@@ -80,6 +80,7 @@ fn part(name: &str, at: Pt, back: bool, pads: Vec<Pad>, models: Vec<Model3d>) ->
         back,
         locked: false,
         nets: Default::default(),
+        not_fitted: false,
     }
 }
 /// 40 x 30 mm with round corners of 5 mm and a round cutout of 3 mm radius, far from the sheet's corner.

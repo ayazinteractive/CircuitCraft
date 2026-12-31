@@ -25,6 +25,7 @@ fn board(back: bool) -> Board {
         back,
         locked: false,
         nets: [("1".to_string(), NetName("A".into()))].into(),
+        not_fitted: false,
     };
     let t = Track {
         net: None,

@@ -542,6 +542,7 @@ dependencies = [
  "cc-agent",
  "cc-canvas",
  "cc-engine",
+ "cc-fab",
  "cc-geom",
  "cc-library",
  "cc-look",
@@ -561,13 +562,18 @@ dependencies = [
 name = "cc-canvas"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cc-fab",
  "cc-geom",
+ "cc-kicad",
+ "cc-library",
  "cc-look",
  "cc-model",
  "cc-net",
  "cc-step",
+ "eframe",
  "egui",
+ "egui-wgpu",
 ]
 
 [[package]]

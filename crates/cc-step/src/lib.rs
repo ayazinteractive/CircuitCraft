@@ -23,6 +23,8 @@ const BYTES: u64 = 64 << 20;
 pub struct Triangle {
     /// Corners in millimetres, counter-clockwise from outside.
     pub at: [[f32; 3]; 3],
+    /// The direction of the surface at each corner, 127 long. Faces that meet in an edge differ there.
+    pub normal: [[i8; 3]; 3],
     /// sRGB.
     pub color: [u8; 3],
 }

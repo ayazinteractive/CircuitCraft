@@ -64,7 +64,7 @@ pub struct MenuItem {
 pub struct State {
     pub view: View,
     pub selected: Vec<Item>,
-    /// "place" moves the selected part with the pointer. "select" "track" "pair" "tune" "via" "hole" "text" "line" "rect" "circle" "measure", and the ones that draw an
+    /// "place" moves the selected part with the pointer. "select" "track" "pair" "tune" "via" "hole" "text" "line" "rect" "circle" "measure" "dimension", and the ones that draw an
     /// area: "zone" "keepout" "area" "outline" "cutout" "stitch". Any other name acts like "select".
     pub tool: String,
     pub active: LayerId,
@@ -84,6 +84,8 @@ pub struct State {
     pub pouring: bool,
     /// What the next click of the "text" or "hole" tool leaves, around the origin.
     pub stamp: Option<Drawing>,
+    /// The "dimension" tool measures a radius or a hole: one click on it, not two ends.
+    pub round: bool,
     pub findings: Vec<Finding>,
     pub fitted: bool,
     /// The ratsnest of the shown board. `None`: a small board computes its own, a large one draws none.
@@ -193,6 +195,8 @@ pub enum Event {
     /// The "text" or "hole" tool was clicked here.
     Click(Pt),
     Shape(DrawingKind),
+    /// What to measure, one place or two, and last where the figure goes.
+    Dimension(Vec<Pt>),
     /// A closed board edge or cut-out.
     Edge(Vec<Seg>),
     /// A closed area; which one depends on the tool.

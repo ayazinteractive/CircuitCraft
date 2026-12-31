@@ -16,3 +16,12 @@ cc-fab.workspace = true
 cc-net.workspace = true
 cc-look.workspace = true
 egui.workspace = true
+# As eframe has them; cc-app hands over the device.
+egui-wgpu = { version = "0.38", default-features = false }
+bytemuck = "1"
+
+[dev-dependencies]
+# Turns on the graphics backends for the tests that compare the two pictures.
+eframe.workspace = true
+cc-library.workspace = true
+cc-kicad.workspace = true

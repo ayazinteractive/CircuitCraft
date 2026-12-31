@@ -93,6 +93,8 @@ pub struct Solid<'a> {
     pub points: Vec<V>,
     /// Corners and the face they come from.
     pub tris: Vec<([u32; 3], u32)>,
+    /// The direction of the surface at every corner of `tris`, up to its sign; zero where it has none.
+    pub normals: Vec<[[f32; 3]; 3]>,
     /// Faces that are missing, with the reason.
     pub failed: Vec<String>,
 }
@@ -108,12 +110,18 @@ impl<'a> Solid<'a> {
             edges: HashMap::new(),
             points: Vec::new(),
             tris: Vec::new(),
+            normals: Vec::new(),
             failed: Vec::new(),
         }
     }
     fn add(&mut self, p: V) -> u32 {
         self.points.push(p);
         self.points.len() as u32 - 1
+    }
+    /// The other side of all triangles from `first` on becomes the outside.
+    fn turn_over(&mut self, first: usize) {
+        self.tris[first..].iter_mut().for_each(|t| t.0.swap(1, 2));
+        self.normals[first..].iter_mut().for_each(|n| n.swap(1, 2));
     }
     pub fn shell(&mut self, id: u32, forward: bool, depth: usize) -> Result<(), String> {
         let e = self.file.get(id)?;
@@ -130,7 +138,7 @@ impl<'a> Solid<'a> {
                 self.failed.push(e);
             }
             if !forward {
-                self.tris[first..].iter_mut().for_each(|t| t.0.swap(1, 2));
+                self.turn_over(first);
             }
             if self.tris.len() > TRIANGLES || self.start.elapsed() > LIMIT {
                 return Err("the file is too complex".into());
@@ -224,7 +232,7 @@ impl<'a> Solid<'a> {
             let first = self.tris.len();
             self.face(p.id(2)?, depth + 1)?;
             if !p.flag(3) {
-                self.tris[first..].iter_mut().for_each(|t| t.0.swap(1, 2));
+                self.turn_over(first);
             }
             return Ok(());
         }
@@ -592,15 +600,24 @@ impl<'a> Solid<'a> {
             self.points.push(*p);
             ids.push(self.points.len() as u32 - 1);
         }
+        let normals: Vec<[f32; 3]> = if s.flat() {
+            vec![[0.0; 3]; mesh.at.len()]
+        } else {
+            let one = |p: &Uv| s.normal([p[0] / scale[0], p[1] / scale[1]], scale);
+            mesh.at.iter().map(one).collect()
+        };
         for t in mesh.tris {
+            let mut n = t.map(|i| normals[i as usize]);
             let mut t = t.map(|i| ids[i as usize]);
             if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
                 continue; // at a tip
             }
             if !forward {
                 t.swap(1, 2);
+                n.swap(1, 2);
             }
             self.tris.push((t, face));
+            self.normals.push(n);
         }
         if clean { Ok(()) } else { Err(CROSSED.into()) }
     }

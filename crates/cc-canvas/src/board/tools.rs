@@ -33,7 +33,16 @@ pub(super) fn run(
     out: &mut Vec<Event>,
 ) -> (Option<Pt>, Vec<String>) {
     let area = AREAS.contains(&s.tool.as_str());
-    let drafts = ["track", "pair", "line", "rect", "circle", "measure"].contains(&s.tool.as_str());
+    let drafts = [
+        "track",
+        "pair",
+        "line",
+        "rect",
+        "circle",
+        "measure",
+        "dimension",
+    ]
+    .contains(&s.tool.as_str());
     if !(area || drafts) {
         s.draft.clear();
     }
@@ -147,6 +156,22 @@ pub(super) fn run(
                 s.draft.push(to);
             }
             hint = measure_hint(b, s);
+        }
+        "dimension" => {
+            if let Some((_, to)) = click
+                && s.draft.last() != Some(&to)
+            {
+                s.draft.push(to);
+                if s.draft.len() > s.ends() {
+                    out.push(Event::Dimension(std::mem::take(&mut s.draft)));
+                }
+            }
+            hint.push(match s.draft.len() {
+                n if n == s.ends() => "Click where the figure goes".into(),
+                0 if s.round => "Click the hole, circle or arc".into(),
+                0 => "Click the first end".into(),
+                _ => "Click the other end".into(),
+            });
         }
         _ if area => {
             let first = s.draft.first().copied();
@@ -419,6 +444,9 @@ fn snapped(b: &Board, s: &State, c: Pt, tol: f64) -> Pt {
         }
         "tune" | "via" => touch_at(b, c, s.active, tol, grid),
         "measure" => copper_at(b, c, s.active, 0.0),
+        "dimension" if s.draft.len() >= s.ends() => None,
+        "dimension" if s.round => Some((c, None)),
+        "dimension" => spot_near(b, c, tol * 1.6).map(|q| (q, None)),
         _ => None,
     };
     on.map_or(grid, |q| q.0)
@@ -658,6 +686,10 @@ fn area_hint(s: &State) -> Vec<String> {
 }
 
 impl State {
+    /// How many places a dimension measures.
+    pub fn ends(&self) -> usize {
+        if self.round { 1 } else { 2 }
+    }
     /// Takes up a board edge again that could not be used, without its closing segment.
     pub fn resume(&mut self, path: &[Seg]) {
         self.draft.clear();

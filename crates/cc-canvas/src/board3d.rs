@@ -1,16 +1,23 @@
-//! 3D picture of the board, drawn on the CPU into a texture.
+//! 3D picture of the board, drawn on the graphics card or, without one, on the CPU into a texture.
 mod bodies;
+mod gpu;
+mod hand;
 mod models;
+#[cfg(test)]
+mod pictures;
 mod raster;
 mod scene;
 use cc_look::{EdaTokens, Tokens};
-use cc_model::Project;
-use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Stroke, vec2};
+use cc_model::{FootprintId, Project};
+use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Stroke, Vec2, vec2};
+use egui_wgpu::{RenderState, wgpu};
+pub use hand::Report;
 pub use models::Locate;
 use raster::{COPPER, Camera, Colors, OPEN, SILK};
-use scene::{Bodies, Scene};
-use std::f32::consts::PI;
-use std::sync::Arc;
+use scene::{Bodies, Scene, Shown};
+use std::collections::BTreeSet;
+use std::f32::consts::{FRAC_PI_2, PI};
+use std::sync::{Arc, Mutex};
 
 /// Colors of the solder mask; the silkscreen follows. Real materials, so the same in both themes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,7 +60,7 @@ pub const MISSING: &str = "Some 3D models are missing, simple shapes are shown";
 const CLOSE: f32 = 12.0;
 const TEXELS: (usize, usize) = (1024, 4096);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct State {
     /// Radians. Yaw 0 and pitch 0 look at the front from straight above.
     pub yaw: f32,
@@ -64,7 +71,25 @@ pub struct State {
     pub pan: [f32; 2],
     /// Fit the picture into the view on the next frame.
     pub fit: bool,
+    /// Fit the selected parts into the view on the next frame.
+    pub fit_selected: bool,
     pub mask: MaskColor,
+    /// Tin on the pads instead of gold.
+    pub tin: bool,
+    /// Parts drawn in the accent color.
+    pub selected: Vec<FootprintId>,
+    /// What was clicked since the last look: a part, or something else.
+    pub clicked: Option<Option<FootprintId>>,
+    /// Parts that are not drawn.
+    pub hidden: BTreeSet<FootprintId>,
+    /// The measuring tool: a click sets a point.
+    pub measure: bool,
+    /// Up to two points, mm from the middle of the board.
+    pub points: Vec<[f32; 3]>,
+    /// Heights and collisions; empty while models are read.
+    pub report: Report,
+    /// The graphics card of the window; without it the picture is drawn on the CPU.
+    pub gpu: Option<RenderState>,
     /// See the inner copper through the laminate.
     pub transparent: bool,
     /// What the picture does not show, for the status bar.
@@ -84,7 +109,16 @@ impl Default for State {
             show_parts: true,
             pan: [0.0; 2],
             fit: true,
+            fit_selected: false,
             mask: MaskColor::default(),
+            tin: false,
+            selected: Vec::new(),
+            clicked: None,
+            hidden: BTreeSet::new(),
+            measure: false,
+            points: Vec::new(),
+            report: Report::default(),
+            gpu: None,
             transparent: false,
             notes: Vec::new(),
             size: [0.0; 3],
@@ -94,6 +128,12 @@ impl Default for State {
     }
 }
 impl State {
+    /// The last picture drawn on the graphics card, to read it back in tests.
+    pub fn picture(&self) -> Option<wgpu::Texture> {
+        let gpu = self.cache.gpu.as_ref()?;
+        let gpu = gpu.lock().unwrap_or_else(|e| e.into_inner());
+        gpu.image().cloned()
+    }
     /// Looks from this direction and fits the board.
     pub fn look(&mut self, yaw: f32, pitch: f32) {
         (self.yaw, self.pitch, self.fit) = (yaw, pitch, true);
@@ -105,25 +145,32 @@ struct Key {
     colors: Colors,
     size: [usize; 2],
     ss: usize,
-    parts: bool,
 }
+/// What was picked from the bodies: which were hidden, which selected, and in which color.
+type Choice = (Option<BTreeSet<FootprintId>>, Vec<FootprintId>, Color32);
 #[derive(Clone, Default)]
 struct Cache {
     /// Holding the project keeps its address unique, so comparing pointers is safe.
     scene: Option<(Arc<Project>, usize, Arc<Scene>)>,
     /// The parts, the version of the models and the tolerance they were built with.
     bodies: Option<(u64, f64, Arc<Bodies>)>,
-    frame: Option<(Key, egui::TextureHandle)>,
-}
-impl std::fmt::Debug for Cache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Cache")
-    }
+    shown: Option<(Choice, Arc<Shown>)>,
+    /// The texture drawn on the CPU; `None` if the picture is on the graphics card.
+    frame: Option<(Key, Option<egui::TextureHandle>, egui::TextureId)>,
+    gpu: Option<Arc<Mutex<gpu::Gpu>>>,
+    /// This card failed; it is not asked again.
+    refused: Option<wgpu::Device>,
+    /// The point that stays in place while the view turns.
+    pivot: Option<[f32; 3]>,
 }
 
-fn colors(e: &EdaTokens, mask: MaskColor, transparent: bool) -> Colors {
+fn colors(e: &EdaTokens, mask: MaskColor, tin: bool, transparent: bool) -> Colors {
     const LAMINATE: Color32 = Color32::from_rgb(150, 138, 98);
-    const GOLD: Color32 = Color32::from_rgb(212, 180, 104);
+    let finish = if tin {
+        Color32::from_rgb(196, 199, 203)
+    } else {
+        Color32::from_rgb(212, 180, 104)
+    };
     let [mut bare, copper] = mask.pair();
     if transparent {
         // As a tint a dark mask would vanish on a dark background.
@@ -139,14 +186,14 @@ fn colors(e: &EdaTokens, mask: MaskColor, transparent: bool) -> Colors {
             let on = |flag: u8| i & usize::from(flag) != 0;
             match () {
                 () if on(SILK) => silk,
-                () if on(OPEN) && on(COPPER) => GOLD,
+                () if on(OPEN) && on(COPPER) => finish,
                 () if on(OPEN) => LAMINATE,
                 () if on(COPPER) => copper,
                 () => bare,
             }
         }),
         laminate: LAMINATE,
-        metal: GOLD,
+        metal: finish,
         inner: e.inner,
         clear: if transparent { 0.72 } else { 0.0 },
     }
@@ -155,13 +202,9 @@ fn colors(e: &EdaTokens, mask: MaskColor, transparent: bool) -> Colors {
 fn base(size: [f32; 2], s: &Scene) -> f32 {
     size[0].min(size[1]) / s.diagonal
 }
-fn visible<'a>(
-    s: &'a Scene,
-    simple: &'a [raster::Tri],
-    inner: bool,
-) -> impl Iterator<Item = raster::Tri> {
+fn visible<'a>(s: &'a Scene, shown: &'a Shown, inner: bool) -> impl Iterator<Item = raster::Tri> {
     let inner = s.inner.iter().filter(move |_| inner);
-    s.tris.iter().chain(simple).chain(inner).copied()
+    s.tris.iter().chain(&shown.simple).chain(inner).copied()
 }
 fn fit(s: &mut State, scene: &Scene, bodies: &Bodies, size: [f32; 2]) {
     let cam = Camera {
@@ -170,66 +213,179 @@ fn fit(s: &mut State, scene: &Scene, bodies: &Bodies, size: [f32; 2]) {
         scale: 1.0,
         pan: [0.0; 2],
     };
+    let only = s.fit_selected && !s.fit;
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    let real = bodies.real.iter().flat_map(raster::Part::corners);
-    let all = visible(scene, &bodies.simple, false).flat_map(|t| t.at);
-    for p in all.chain(real) {
+    let wanted = |id| {
+        if only {
+            s.selected.contains(id)
+        } else {
+            s.show_parts && !s.hidden.contains(id)
+        }
+    };
+    let parts = bodies.items.iter().filter(|i| wanted(&i.id));
+    let half = scene.size.map(|v| v / 2.0);
+    let board = (!only).then(|| hand::corners(half.map(|v| -v), half));
+    let all = parts.map(|i| hand::corners(i.lo, i.hi)).chain(board);
+    for p in all.flatten() {
         let p = cam.turn(p);
         for k in 0..2 {
             (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
         }
     }
+    // Around a part some of the board stays in view.
+    let room = if only { 0.4 } else { 0.8 };
     let scale = (0..2)
-        .map(|k| size[k] * 0.8 / (hi[k] - lo[k]))
+        .map(|k| size[k] * room / (hi[k] - lo[k]))
         .fold(f32::MAX, f32::min);
     if scale.is_finite() && scale > 0.0 {
-        s.zoom = scale / base(size, scene);
+        s.zoom = (scale / base(size, scene)).min(ZOOM);
         s.pan = [0, 1].map(|k| (lo[k] + hi[k]) / 2.0);
     }
-    s.fit = false;
+    (s.fit, s.fit_selected) = (false, false);
+}
+/// The largest zoom.
+const ZOOM: f32 = 400.0;
+
+/// The camera in points.
+fn camera(s: &State, scene: &Scene, r: Rect) -> Camera {
+    Camera {
+        yaw: s.yaw,
+        pitch: s.pitch,
+        scale: base([r.width(), r.height()], scene) * s.zoom,
+        pan: s.pan,
+    }
+}
+/// A point on the screen to the view plane, mm.
+fn plane(cam: &Camera, r: Rect, p: Pos2) -> [f32; 2] {
+    let d = (p - r.center()) / cam.scale;
+    [cam.pan[0] + d.x, cam.pan[1] - d.y]
+}
+/// A point of the scene to the screen.
+fn screen(cam: &Camera, r: Rect, p: [f32; 3]) -> Pos2 {
+    let [x, y, _] = cam.turn(p);
+    r.center() + vec2(x - cam.pan[0], cam.pan[1] - y) * cam.scale
 }
 /// True while the camera moves.
-fn navigate(ui: &egui::Ui, resp: &egui::Response, s: &mut State, scene: &Scene) -> bool {
-    let size = [resp.rect.width(), resp.rect.height()];
+fn navigate(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    s: &mut State,
+    scene: &Scene,
+    bodies: &Bodies,
+) -> bool {
+    let r = resp.rect;
     let before = (s.yaw, s.pitch, s.zoom, s.pan);
     let d = resp.drag_delta();
     let shift = ui.input(|i| i.modifiers.shift);
     let left = resp.dragged_by(PointerButton::Primary);
-    if resp.dragged_by(PointerButton::Middle) || (left && shift) {
-        let scale = base(size, scene) * s.zoom;
-        s.pan = [s.pan[0] - d.x / scale, s.pan[1] + d.y / scale];
+    let cam = camera(s, scene, r);
+    let find = |s: &State, p: Pos2| {
+        let shown = |id| s.show_parts && !s.hidden.contains(&id);
+        hand::pick(scene, bodies, shown, &cam, plane(&cam, r, p))
+    };
+    if resp.drag_started_by(PointerButton::Primary) {
+        let from = ui.input(|i| i.pointer.press_origin());
+        s.cache.pivot = from.and_then(|p| find(s, p)).map(|h| h.at);
+    }
+    let moves = [PointerButton::Middle, PointerButton::Secondary];
+    if moves.into_iter().any(|b| resp.dragged_by(b)) || (left && shift) {
+        s.pan = [s.pan[0] - d.x / cam.scale, s.pan[1] + d.y / cam.scale];
     } else if left {
         s.yaw = (s.yaw + d.x * 0.01).rem_euclid(2.0 * PI);
         s.pitch = (s.pitch - d.y * 0.01).clamp(0.0, PI);
+        if let Some(p) = s.cache.pivot {
+            let (from, to) = (cam.turn(p), camera(s, scene, r).turn(p));
+            s.pan = [0, 1].map(|k| s.pan[k] + to[k] - from[k]);
+        }
     }
     if let Some(p) = resp.hover_pos() {
         let (z, wheel) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta().y));
         let f = if z != 1.0 { z } else { (wheel * 0.004).exp() };
-        let zoom = (s.zoom * f).clamp(0.05, 100.0);
         // The point under the pointer stays in place.
-        let off = p - resp.rect.center();
-        let k = (1.0 / s.zoom - 1.0 / zoom) / base(size, scene);
-        s.pan = [s.pan[0] + off.x * k, s.pan[1] - off.y * k];
-        s.zoom = zoom;
+        let cam = camera(s, scene, r);
+        let from = plane(&cam, r, p);
+        s.zoom = (s.zoom * f).clamp(0.05, ZOOM);
+        let to = plane(&camera(s, scene, r), r, p);
+        s.pan = [0, 1].map(|k| s.pan[k] + from[k] - to[k]);
+    }
+    if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+        let hit = find(s, p);
+        if s.measure {
+            if let Some(h) = hit {
+                if s.points.len() > 1 {
+                    s.points.clear();
+                }
+                // A corner of the body near the pointer is meant exactly.
+                let near = |c: &[f32; 3]| screen(&cam, r, *c).distance(p) < 10.0;
+                s.points.push(h.corner.filter(near).unwrap_or(h.at));
+            }
+        } else {
+            s.clicked = Some(hit.and_then(|h| h.part));
+        }
+        ui.ctx().request_repaint();
     }
     before != (s.yaw, s.pitch, s.zoom, s.pan)
+}
+/// The measured distance over the picture.
+fn ruler(painter: &egui::Painter, r: Rect, cam: &Camera, points: &[[f32; 3]], t: &Tokens) {
+    let ends: Vec<Pos2> = points.iter().map(|p| screen(cam, r, *p)).collect();
+    for p in &ends {
+        painter.circle(*p, 3.5, t.accent, Stroke::new(1.0, t.panel));
+    }
+    let ([a, b], [p, q]) = (points, &ends[..]) else {
+        return;
+    };
+    painter.line_segment([*p, *q], Stroke::new(1.5, t.accent));
+    let d = [0, 1, 2].map(|k| b[k] - a[k]);
+    let text = format!(
+        "{:.3} mm\nX {:.3}  Y {:.3}  Z {:.3}",
+        hand::length(d),
+        d[0].abs(),
+        d[1].abs(),
+        d[2].abs()
+    );
+    let font = FontId::proportional(Tokens::BODY);
+    let label = painter.layout_no_wrap(text, font, t.text);
+    let at = p.lerp(*q, 0.5) + vec2(12.0, 12.0);
+    let back = Rect::from_min_size(at, label.size()).expand(6.0);
+    painter.rect(
+        back,
+        4.0,
+        t.panel,
+        Stroke::new(1.0, t.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(at, label, t.text);
 }
 
 pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     let (resp, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
     let r = resp.rect;
-    painter.rect_filled(r, 0, Tokens::get(ui.ctx()).canvas);
+    let tokens = Tokens::get(ui.ctx());
+    painter.rect_filled(r, 0, tokens.canvas);
     let Some(b) = &p.board else {
         (s.notes, s.cache, s.size) = (Vec::new(), Cache::default(), [0.0; 3]);
+        (s.report, s.points) = (Report::default(), Vec::new());
         return;
     };
     if r.width() < 1.0 || r.height() < 1.0 {
         return;
     }
-    let held = s.cache.scene.take().filter(|(q, _, _)| Arc::ptr_eq(p, q));
+    let card = open_card(s);
+    let held = s
+        .cache
+        .scene
+        .take()
+        .filter(|(q, texels, _)| Arc::ptr_eq(p, q) && (*texels == 0) == card.is_some());
     let mut fresh = held.is_none();
-    let (_, mut texels, mut scene) =
-        held.unwrap_or_else(|| (p.clone(), TEXELS.0, Arc::new(scene::build(b, TEXELS.0))));
+    if fresh {
+        // They may have been measured on something that moved.
+        s.points.clear();
+    }
+    let (_, mut texels, mut scene) = held.unwrap_or_else(|| {
+        let texels = if card.is_some() { 0 } else { TEXELS.0 };
+        (p.clone(), texels, Arc::new(scene::build(b, texels)))
+    });
     let paths = || {
         let all = b.footprints.values().flat_map(|f| &f.footprint.models);
         all.map(|m| m.path.as_str())
@@ -252,7 +408,7 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     let held = s.cache.bodies.take();
     let tolerance = held.as_ref().map_or(models::COARSE, |h| h.1);
     let held = held.filter(|h| !fresh && h.0 == models::version());
-    fresh |= held.is_none();
+    let mut new = held.is_none();
     let mut bodies = held.unwrap_or_else(|| parts(tolerance));
     let notes = [&scene.notes[..], &bodies.2.notes].concat();
     if s.notes != notes || s.size != scene.size {
@@ -264,27 +420,25 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     if scene.diagonal <= 0.0 {
         s.cache = Cache {
             scene: Some((p.clone(), texels, scene)),
-            bodies: None,
-            frame: None,
+            ..Cache::default()
         };
         return;
     }
     let size = [r.width(), r.height()];
-    if s.fit {
+    if s.fit || s.fit_selected {
         fit(s, &scene, &bodies.2, size);
     }
-    let moving = navigate(ui, &resp, s, &scene);
+    let moving = navigate(ui, &resp, s, &scene, &bodies.2) | compass(ui, r, s, &scene);
 
     let max = ui.input(|i| i.max_texture_side).max(1);
     let ppp = ui
         .ctx()
         .pixels_per_point()
         .min(max as f32 / size[0].max(size[1]));
+    let view = camera(s, &scene, r);
     let cam = Camera {
-        yaw: s.yaw,
-        pitch: s.pitch,
-        scale: base(size, &scene) * s.zoom * ppp,
-        pan: s.pan,
+        scale: view.scale * ppp,
+        ..view
     };
     let tolerance = if cam.scale < CLOSE {
         models::COARSE
@@ -293,29 +447,58 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     };
     if tolerance != bodies.1 {
         bodies = parts(tolerance);
+        new = true;
+    }
+    if new {
+        let known = !bodies.2.notes.contains(&LOADING);
+        let report = known.then(|| hand::report(&scene, &bodies.2));
+        let report = report.unwrap_or_default();
+        if report != s.report {
+            s.report = report;
+            ui.ctx().request_repaint();
+        }
         fresh = true;
     }
     // One texel per sample while the board fills the view; sharper when zoomed in.
     let want = (cam.scale * scene.diagonal * 2.0) as usize;
     let want = want.clamp(TEXELS.0, TEXELS.1).next_power_of_two();
-    if want > texels {
+    if want > texels && texels > 0 {
         (texels, scene) = (want, Arc::new(scene::build(b, want)));
         fresh = true;
     }
+    let hidden = s.show_parts.then(|| s.hidden.clone());
+    let choice = (hidden, s.selected.clone(), tokens.accent);
+    let shown = match s.cache.shown.take() {
+        Some((c, shown)) if c == choice && !fresh => shown,
+        _ => {
+            fresh = true;
+            let hidden = choice.0.as_ref();
+            Arc::new(hidden.map_or_else(Shown::default, |h| bodies.2.shown(h, &choice.1, choice.2)))
+        }
+    };
     let key = Key {
         cam,
-        colors: colors(&EdaTokens::get(ui.ctx()), s.mask, s.transparent),
+        colors: colors(&EdaTokens::get(ui.ctx()), s.mask, s.tin, s.transparent),
         size: size.map(|v| ((v * ppp).round() as usize).clamp(1, max)),
-        ss: if moving { 1 } else { 2 },
-        parts: s.show_parts,
+        ss: if moving && card.is_none() { 1 } else { 2 },
     };
-    let texture = match s.cache.frame.take() {
-        Some((k, t)) if k == key && !fresh => t,
-        old => {
-            let none = Bodies::default();
-            let shown = if key.parts { &*bodies.2 } else { &none };
+    let mut frame = s
+        .cache
+        .frame
+        .take()
+        .filter(|f| f.1.is_none() == card.is_some());
+    if fresh || frame.as_ref().is_none_or(|f| f.0 != key) {
+        if let Some(card) = &card {
+            let mut card = card.lock().unwrap_or_else(|e| e.into_inner());
+            let id = card.draw(&scene, &shown, &key.cam, &key.colors, key.size);
+            if id.is_none() {
+                s.cache.refused = s.gpu.as_ref().map(|g| g.device.clone());
+                ui.ctx().request_repaint();
+            }
+            frame = id.map(|id| (key, None, id));
+        } else {
             let image = raster::render(
-                visible(&scene, &shown.simple, key.colors.clear > 0.0),
+                visible(&scene, &shown, key.colors.clear > 0.0),
                 &shown.real,
                 &scene.masks,
                 &key.cam,
@@ -324,48 +507,130 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
                 key.ss,
             );
             let options = egui::TextureOptions::LINEAR;
-            match old {
-                Some((_, mut t)) => {
+            let texture = match frame.and_then(|f| f.1) {
+                Some(mut t) => {
                     t.set(image, options);
                     t
                 }
                 None => ui.ctx().load_texture("board3d", image, options),
-            }
+            };
+            let id = texture.id();
+            frame = Some((key, Some(texture), id));
         }
-    };
-    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    painter.image(texture.id(), r, uv, Color32::WHITE);
-    compass(&painter, r, &key.cam, &Tokens::get(ui.ctx()));
+    }
+    if let Some((_, _, id)) = &frame {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        // On whole pixels, so that nothing is blurred.
+        let snap = |v: f32| (v * ppp).round() / ppp;
+        let at = Pos2::new(snap(r.min.x), snap(r.min.y));
+        let size = vec2(key.size[0] as f32, key.size[1] as f32) / ppp;
+        painter.image(*id, Rect::from_min_size(at, size), uv, Color32::WHITE);
+    }
+    gizmo(&painter, r, &view, &tokens);
+    ruler(&painter, r, &view, &s.points, &tokens);
+    let Cache {
+        gpu,
+        refused,
+        pivot,
+        ..
+    } = std::mem::take(&mut s.cache);
     s.cache = Cache {
         scene: Some((p.clone(), texels, scene)),
         bodies: Some(bodies),
-        frame: Some((key, texture)),
+        shown: Some((choice, shown)),
+        frame,
+        gpu,
+        refused,
+        pivot,
     };
     if moving {
         ui.ctx().request_repaint(); // the sharp picture follows when the camera stops
     }
 }
+/// The renderer on the card of this window, if it has one that works.
+fn open_card(s: &mut State) -> Option<Arc<Mutex<gpu::Gpu>>> {
+    let state = s.gpu.as_ref();
+    let state = state.filter(|g| s.cache.refused.as_ref() != Some(&g.device));
+    let Some(state) = state else {
+        s.cache.gpu = None;
+        return None;
+    };
+    let held = s.cache.gpu.take();
+    let works = |g: &Arc<Mutex<gpu::Gpu>>| {
+        let g = g.lock().unwrap_or_else(|e| e.into_inner());
+        g.works_on(state)
+    };
+    s.cache.gpu = match held {
+        Some(g) if works(&g) => Some(g),
+        // Lost: nothing more comes from this device.
+        Some(_) => None,
+        None => gpu::Gpu::new(state).map(|g| Arc::new(Mutex::new(g))),
+    };
+    if s.cache.gpu.is_none() {
+        s.cache.refused = Some(state.device.clone());
+    }
+    s.cache.gpu.clone()
+}
 
+/// Length of the axes in the corner, and the room an end takes.
+const AXIS: f32 = 26.0;
+const TIP: f32 = 8.0;
+/// The ends of the axes: direction, letter, and the camera that looks from there.
+const ENDS: [([f32; 3], &str, [f32; 2]); 6] = [
+    ([1.0, 0.0, 0.0], "X", [1.5 * PI, FRAC_PI_2]),
+    ([0.0, 1.0, 0.0], "Y", [PI, FRAC_PI_2]),
+    ([0.0, 0.0, 1.0], "Z", [0.0, 0.0]),
+    ([-1.0, 0.0, 0.0], "", [FRAC_PI_2, FRAC_PI_2]),
+    ([0.0, -1.0, 0.0], "", [0.0, FRAC_PI_2]),
+    ([0.0, 0.0, -1.0], "", [PI, PI]),
+];
+fn ends(r: Rect, cam: &Camera) -> [(f32, usize, Vec2); 6] {
+    let mut all = [0, 1, 2, 3, 4, 5].map(|i| {
+        let v = cam.turn(ENDS[i].0);
+        (v[2], i, vec2(v[0], -v[1]) * AXIS)
+    });
+    // The nearest last.
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let c = middle(r).to_vec2();
+    all.map(|(z, i, v)| (z, i, c + v))
+}
+fn middle(r: Rect) -> Pos2 {
+    r.right_top() + vec2(-AXIS - TIP - 12.0, AXIS + TIP + 12.0)
+}
+/// A click on the end of an axis looks from there. True if the view changed.
+fn compass(ui: &egui::Ui, r: Rect, s: &mut State, scene: &Scene) -> bool {
+    let area = Rect::from_center_size(middle(r), Vec2::splat(2.0 * (AXIS + TIP)));
+    let resp = ui.interact(area, ui.scope_id().with("compass"), egui::Sense::click());
+    let resp = resp.on_hover_text("Click the end of an axis to look from there");
+    let Some(p) = resp.interact_pointer_pos().filter(|_| resp.clicked()) else {
+        return false;
+    };
+    let all = ends(r, &camera(s, scene, r));
+    let hit = all
+        .iter()
+        .rev()
+        .find(|e| e.2.to_pos2().distance(p) <= TIP + 1.0);
+    if let Some((_, i, _)) = hit {
+        let [yaw, pitch] = ENDS[*i].2;
+        s.look(yaw, pitch);
+        ui.ctx().request_repaint();
+    }
+    hit.is_some()
+}
 /// The axes of the board in the corner of the view.
-fn compass(painter: &egui::Painter, r: Rect, cam: &Camera, t: &Tokens) {
-    const SIZE: f32 = 22.0;
-    let c = r.right_top() + vec2(-SIZE - 22.0, SIZE + 22.0);
-    let mut axes = [
-        ([1.0, 0.0, 0.0], "X", t.error),
-        ([0.0, 1.0, 0.0], "Y", t.success),
-        ([0.0, 0.0, 1.0], "Z", t.accent),
-    ]
-    .map(|(v, name, color)| (cam.turn(v), name, color));
-    axes.sort_by(|a, b| a.0[2].total_cmp(&b.0[2]));
-    for (v, name, color) in axes {
-        let dir = vec2(v[0], -v[1]);
-        painter.line_segment([c, c + dir * SIZE], Stroke::new(1.5, color));
-        // An axis that points at the viewer has no room for its letter.
-        if dir.length() > 0.3 {
-            let font = FontId::proportional(Tokens::BODY - 1.0);
-            let at = c + dir * SIZE + dir.normalized() * 8.0;
-            painter.text(at, Align2::CENTER_CENTER, name, font, t.text_dim);
+fn gizmo(painter: &egui::Painter, r: Rect, cam: &Camera, t: &Tokens) {
+    let c = middle(r);
+    for (_, i, at) in ends(r, cam) {
+        let (at, name) = (at.to_pos2(), ENDS[i].1);
+        let color = [t.error, t.success, t.accent][i % 3];
+        if name.is_empty() {
+            painter.circle(at, TIP * 0.6, t.canvas, Stroke::new(1.0, color));
+            continue;
         }
+        painter.line_segment([c, at], Stroke::new(1.5, color));
+        painter.circle_filled(at, TIP, color);
+        let font = FontId::proportional(Tokens::BODY - 1.0);
+        painter.text(at, Align2::CENTER_CENTER, name, font, t.canvas);
     }
 }
 
@@ -386,7 +651,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| show(ui, p, s));
-        let id = s.cache.frame.as_ref().map(|f| f.1.id());
+        let id = s.cache.frame.as_ref().map(|f| f.2);
         let n = out
             .textures_delta
             .set
@@ -423,7 +688,9 @@ mod tests {
         run(&p, &mut s, vec![button(b, false)]);
         assert!(
             (s.yaw - yaw - 0.4).abs() < 1e-3 && (s.pitch - 1.1).abs() < 1e-3,
-            "{s:?}"
+            "{} {}",
+            s.yaw,
+            s.pitch
         );
         Arc::make_mut(&mut p).board = None;
         run(&p, &mut s, vec![]);
@@ -449,7 +716,7 @@ mod tests {
             b.tracks.insert(TrackId(id), t);
         }
         let scene = scene::build(b, 1024);
-        let c = colors(&EdaTokens::dark(), MaskColor::Green, false);
+        let c = colors(&EdaTokens::dark(), MaskColor::Green, false, false);
         let look = |yaw, pitch| {
             let cam = Camera {
                 yaw,
@@ -458,7 +725,7 @@ mod tests {
                 pan: [0.0; 2],
             };
             raster::render(
-                visible(&scene, &[], false),
+                visible(&scene, &Shown::default(), false),
                 &[],
                 &scene.masks,
                 &cam,

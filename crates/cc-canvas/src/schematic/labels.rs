@@ -46,7 +46,13 @@ pub(super) struct Scene {
     pub texts: Vec<(ShapeId, Area)>,
 }
 fn child_names(p: &Project, sheet: &Sheet) -> Vec<Option<String>> {
-    let name = |c: &SheetRef| p.sheets.get(&c.sheet).map(|s| s.name.clone());
+    let name = |c: &SheetRef| {
+        let name = &p.sheets.get(&c.sheet)?.name;
+        Some(match c.repeat {
+            0 => name.clone(),
+            n => format!("{name} ({n} channels)"),
+        })
+    };
     sheet.children.iter().map(name).collect()
 }
 /// Text size in units of the font size; `true` for the monospace face.

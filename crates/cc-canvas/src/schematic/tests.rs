@@ -194,6 +194,8 @@ fn with_child() -> (Project, SheetId) {
         },
     );
     let child = SheetRef {
+        repeat: 0,
+        channel: None,
         sheet: SheetId(7),
         at: Pt::new(-20 * G, -10 * G),
         size: Pt::new(10 * G, 8 * G),
@@ -208,6 +210,8 @@ fn a_dragged_sheet_box_emits_one_move() {
     let g = 1_270_000;
     let sheet = Sheet {
         children: vec![SheetRef {
+            repeat: 0,
+            channel: None,
             sheet: SheetId(7),
             at: Pt::new(0, 0),
             size: Pt::new(8 * g, 8 * g),

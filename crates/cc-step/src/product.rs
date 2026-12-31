@@ -444,12 +444,26 @@ impl<'a> Reader<'a> {
             .collect();
         #[cfg(test)]
         self.out.bodies.push(self.out.tris.len());
-        self.out
-            .tris
-            .extend(solid.tris.iter().map(|(t, face)| Triangle {
+        for ((t, face), n) in solid.tris.iter().zip(&solid.normals) {
+            let [a, b, c] = t.map(|i| solid.points[i as usize]);
+            let flat = crate::vec::unit(cross(sub(b, a), sub(c, a))).unwrap_or_default();
+            let normal = n.map(|n| {
+                let n = n.map(f64::from);
+                let side = dot(n, flat);
+                // A chord never turns that far from its surface: the surface has a tip here.
+                let n = if side.abs() < 0.1 {
+                    flat
+                } else {
+                    mul(n, side.signum())
+                };
+                at.dir(n).map(|v| (v * 127.0).round() as i8)
+            });
+            self.out.tris.push(Triangle {
                 at: t.map(|i| points[i as usize]),
+                normal,
                 color: self.colors.get(face).copied().unwrap_or(whole),
-            }));
+            });
+        }
         Ok(())
     }
 }

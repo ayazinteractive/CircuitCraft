@@ -45,6 +45,22 @@ pub fn locate(b: &Board, item: &Item) -> Option<Pt> {
         _ => None,
     }
 }
+/// The nearest place an end of a dimension sticks to: a pad, hole, via, part or corner of the board.
+pub(super) fn spot_near(b: &Board, p: Pt, tol: f64) -> Option<Pt> {
+    let parts = b.footprints.values().flat_map(|f| {
+        let pads = f.footprint.pads.iter().map(|q| to_board(f, q.at));
+        pads.chain([f.at])
+    });
+    let corners = b.outline.iter().filter_map(|d| match &d.kind {
+        DrawingKind::Seg(Seg::Line { a, .. } | Seg::Arc { a, .. }) => Some(*a),
+        _ => None,
+    });
+    let all = parts.chain(b.vias.values().map(|v| v.at)).chain(corners);
+    all.map(|q| (dist(p, q), q))
+        .filter(|x| x.0 <= tol)
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .map(|x| x.1)
+}
 /// The 45° segment first, then the straight one, or the other way round.
 pub(super) fn path45(a: Pt, b: Pt, straight: bool) -> Vec<Pt> {
     let (dx, dy) = (b.x.0 - a.x.0, b.y.0 - a.y.0);
@@ -342,15 +358,19 @@ pub(super) fn hit(b: &Board, p: Pt, tol: f64, s: &State) -> Option<Item> {
             return Some(Item::Track(*id));
         }
     }
-    if on(Kind::Text) {
-        let shape = b.drawings.iter().find(|(_, d)| {
+    // The lines of a dimension start on what it measures, so they come after everything else.
+    let shape = |last: bool| {
+        let own = |id: &ShapeId| b.dimensions.iter().any(|m| m.drawings.contains(id));
+        let mut all = b.drawings.iter().filter(|_| on(Kind::Text));
+        let hit = all.find(|(id, d)| {
             let (v, r) = trace(&d.kind);
             let reach = (d.width.0 / 2).max(r) as f64 + tol;
-            s.shows(d.layer) && v.iter().any(|v| near_path(p, v, reach))
+            s.shows(d.layer) && v.iter().any(|v| near_path(p, v, reach)) && own(id) == last
         });
-        if let Some((id, _)) = shape {
-            return Some(Item::BoardShape(*id));
-        }
+        hit.map(|(id, _)| Item::BoardShape(*id))
+    };
+    if let Some(i) = shape(false) {
+        return Some(i);
     }
     if on(Kind::Zone) {
         let zone = b.zones.iter().find(|(_, z)| {
@@ -369,6 +389,7 @@ pub(super) fn hit(b: &Board, p: Pt, tol: f64, s: &State) -> Option<Item> {
         .filter(|(_, (lo, hi))| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y)
         .min_by_key(|(_, (lo, hi))| i128::from(hi.x.0 - lo.x.0) * i128::from(hi.y.0 - lo.y.0))
         .map(|(id, _)| Item::Footprint(*id))
+        .or_else(|| shape(true))
 }
 
 /// The zone whose copper is under the pointer; the one with the highest priority on the active layer first. A click

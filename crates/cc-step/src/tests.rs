@@ -271,6 +271,17 @@ fn units_places_colors_and_seams() {
         for t in &l.tris {
             let side = t.at.iter().all(|p| p[2] > -20.001) && t.at.iter().any(|p| p[2] < -0.001);
             assert_eq!(t.color, if side { [0, 0, 255] } else { [255, 0, 0] });
+            // The floor is flat; everywhere else the direction leads away from the axis or the middle of the ball.
+            let floor = t.at.iter().all(|p| p[2] > -0.001);
+            for (p, n) in t.at.iter().zip(t.normal) {
+                let want = match () {
+                    () if floor => [0.0, 0.0, 1.0],
+                    () if side => [(p[0] - 100.0) / 10.0, p[1] / 10.0, 0.0],
+                    () => [(p[0] - 100.0) / 10.0, p[1] / 10.0, (p[2] + 20.0) / 10.0],
+                };
+                let off = |k: usize| (f32::from(n[k]) / 127.0 - want[k]).abs();
+                assert!((0..3).all(|k| off(k) < 0.02), "{p:?} {n:?} {want:?}");
+            }
         }
     }
 }

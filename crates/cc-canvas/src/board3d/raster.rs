@@ -20,20 +20,31 @@ pub struct Tri {
     pub at: [[f32; 3]; 3],
     /// Texel position, only for `Paint::Face`.
     pub uv: [[f32; 2]; 3],
+    /// The direction of a round surface at the corners; zero on a flat one.
+    pub normal: [[f32; 3]; 3],
     pub paint: Paint,
 }
 /// A body read from a file, at its place in the scene.
+#[derive(Clone)]
 pub struct Part {
     pub at: Affine,
     pub body: Arc<Body>,
+    /// Mixed into its colors: the part is selected.
+    pub tint: Option<Color32>,
+}
+/// The color of a selected part.
+pub fn tinted(c: Color32, tint: Option<Color32>) -> Color32 {
+    tint.map_or(c, |t| c.lerp_to_gamma(t, 0.5))
 }
 impl Part {
+    /// From the file to the scene.
+    pub fn place(&self, p: [f32; 3]) -> [f32; 3] {
+        self.at
+            .map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
+    }
     /// The corners of the box around the part, in the scene.
     pub fn corners(&self) -> [[f32; 3]; 8] {
-        self.body.corners().map(|p| {
-            self.at
-                .map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
-        })
+        self.body.corners().map(|p| self.place(p))
     }
 }
 /// Texel flags of one side. A texel without `BOARD` is a hole.
@@ -153,8 +164,8 @@ fn place(
         {
             continue;
         }
-        for (at, color) in &tris[a - start..b - start] {
-            let v = at.map(map);
+        for t in &tris[a - start..b - start] {
+            let v = t.at.map(map);
             let low = |k: usize| v[0][k].min(v[1][k]).min(v[2][k]);
             let peak = |k: usize| v[0][k].max(v[1][k]).max(v[2][k]);
             let (x0, x1, y0, y1) = (low(0), peak(0), low(1), peak(1));
@@ -176,10 +187,11 @@ fn place(
                 -(d(1, 0) * d(2, 1) - d(1, 1) * d(2, 0)),
             ];
             let Some(k) = light(n) else { continue };
+            let [red, green, blue] = t.color;
             let id = out.small.len() as u32;
             out.small.push(Small {
                 v,
-                color: shade(*color, k),
+                color: shade(tinted(Color32::from_rgb(red, green, blue), part.tint), k),
             });
             let band = |y: f32| (y.max(0.0) as usize / high).min(bands - 1);
             for b in &mut out.bands[band(y0)..=band(y1)] {

@@ -28,6 +28,10 @@ pub struct State {
     pub selected: Vec<Item>,
     /// The sheet the application shows
     pub sheet: SheetId,
+    /// The use of that sheet whose names are shown, when it is used more than once; `None` is the first one
+    pub channel: Option<SheetId>,
+    /// The new sheet box is another use of this sheet
+    pub same_as: Option<SheetId>,
     /// Active tool: "select" "wire" "place" "no_connect" "sheet" "port" "text" "line" "rectangle" "paste"; any
     /// other name acts like "select"
     pub tool: String,

@@ -356,6 +356,26 @@ impl Surface {
             Surface::Extrusion { curve, d, .. } => add(curve.at(u), mul(*d, v)),
         }
     }
+    /// The direction of the surface, up to its sign; at a tip the one right beside it, and zero if there is none.
+    /// `scale`: lengths on the surface per parameter.
+    pub fn normal(&self, uv: Uv, scale: Uv) -> [f32; 3] {
+        const STEP: f64 = 1e-4;
+        let at = |[u, v]: Uv| {
+            let along = |k: usize| {
+                let mut ends = [[u, v]; 2];
+                ends[0][k] -= STEP / scale[k];
+                ends[1][k] += STEP / scale[k];
+                sub(self.at(ends[1]), self.at(ends[0]))
+            };
+            let n = cross(along(0), along(1));
+            // Much shorter than the usual step in one direction is a tip.
+            unit(n).filter(|_| len(n) > 1e-3 * STEP * STEP)
+        };
+        let beside = [[0.0, 0.0], [0.0, 1.0], [0.0, -1.0], [1.0, 0.0], [-1.0, 0.0]];
+        let near = |d: Uv| at([0, 1].map(|k| uv[k] + d[k] * 100.0 * STEP / scale[k]));
+        let n = beside.into_iter().find_map(near).unwrap_or_default();
+        n.map(|v| v as f32)
+    }
     /// Where a whole line of parameters is one point: the direction that is free there, and the
     /// parameter of the other direction.
     pub fn tip(&self, p: V) -> Option<(usize, f64)> {

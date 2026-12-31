@@ -622,6 +622,12 @@ fn with_unit(number: &str, e: i32, unit: &str) -> String {
     };
     format!("{number}{gap}{prefix}{unit}")
 }
+/// The thousands exponent and the prefix that suit a value.
+pub fn prefix(v: f64, unit: &str) -> (i32, &'static str) {
+    let e = exponent(v, unit);
+    let all = ["f", "p", "n", "µ", "m", "", "k", "M", "G", "T"];
+    (e, all[(e + 5) as usize])
+}
 /// Value with an SI prefix and four digits: 0.0047 → "4.7 mV".
 pub fn si(v: f64, unit: &str) -> String {
     if !v.is_finite() {
@@ -734,6 +740,78 @@ pub fn sample(x: &[f64], y: &[f64], c: f64) -> Option<f64> {
     }
     let (x0, y0) = (*x.get(i.checked_sub(1)?)?, *y.get(i - 1)?);
     Some(y0 + (y1 - y0) * (c - x0) / (x1 - x0))
+}
+
+/// How often values fall into equal steps of `range`, with a line at their mean.
+pub fn histogram(
+    ui: &egui::Ui,
+    area: Rect,
+    title: &str,
+    unit: &str,
+    range: (f64, f64),
+    counts: &[usize],
+    mean: Option<f64>,
+) {
+    let t = Tokens::get(ui.ctx());
+    let ink = EdaTokens::get(ui.ctx()).plot[0];
+    let p = ui.painter_at(area);
+    let font = FontId::proportional(TEXT);
+    let top = area.top() + 24.0;
+    let plot = Rect::from_min_max(
+        pos2(area.left() + 12.0, top),
+        area.max - vec2(12.0, X_LABELS),
+    );
+    let most = counts.iter().copied().max().unwrap_or_default();
+    if most == 0 || plot.height() < 10.0 || range.1 <= range.0 {
+        return;
+    }
+    let name = p.layout_no_wrap(title.into(), FontId::monospace(TEXT), t.text);
+    p.galley(pos2(plot.left(), area.top() + 6.0), name, t.text);
+    let step = plot.width() / counts.len() as f32;
+    for (i, n) in counts.iter().enumerate().filter(|c| *c.1 > 0) {
+        let x = plot.left() + step * i as f32;
+        let height = plot.height() * *n as f32 / most as f32;
+        let bar = Rect::from_min_max(
+            pos2(x + 1.0, plot.bottom() - height),
+            pos2(x + step - 1.0, plot.bottom()),
+        );
+        p.rect_filled(bar, 1.0, ink.gamma_multiply(0.75));
+        let r = ui.interact(bar, ui.scope_id().with(("bar", i)), Sense::hover());
+        let edge = |i: usize| range.0 + (range.1 - range.0) * i as f64 / counts.len() as f64;
+        let runs = if *n == 1 { "run" } else { "runs" };
+        r.on_hover_text(format!(
+            "{n} {runs} from {} to {}",
+            si(edge(i), unit),
+            si(edge(i + 1), unit)
+        ));
+    }
+    p.hline(plot.x_range(), plot.bottom(), Stroke::new(1.0, t.border));
+    let y = plot.bottom() + 4.0;
+    let ends = [
+        (plot.left(), Align2::LEFT_TOP, range.0),
+        (plot.right(), Align2::RIGHT_TOP, range.1),
+    ];
+    let mut free = plot.x_range();
+    for (k, (x, align, v)) in ends.into_iter().enumerate() {
+        let r = p.text(pos2(x, y), align, si(v, unit), font.clone(), t.text_dim);
+        if k == 0 {
+            free.min = r.right() + 8.0;
+        } else {
+            free.max = r.left() - 8.0;
+        }
+    }
+    if let Some(m) = mean {
+        let share = ((m - range.0) / (range.1 - range.0)) as f32;
+        let x = plot.left() + plot.width() * share;
+        p.vline(x, plot.y_range(), Stroke::new(1.5, t.text));
+        let text = format!("mean {}", si(m, unit));
+        let galley = p.layout_no_wrap(text, font, t.text);
+        let half = galley.size().x / 2.0;
+        if free.max - free.min > half * 2.0 {
+            let x = x.clamp(free.min + half, free.max - half);
+            p.galley(pos2(x - half, y), galley, t.text);
+        }
+    }
 }
 
 /// A single plot with one cursor and no stack: (name, x, y).

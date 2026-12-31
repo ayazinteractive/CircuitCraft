@@ -3,7 +3,6 @@ use super::raster::Part;
 use super::scene::Scene;
 use cc_geom::place;
 use cc_model::{Model3d, Placed, Pt};
-use egui::Color32;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,7 +16,7 @@ pub const FINE: f64 = 0.02;
 const WORKERS: usize = 4;
 
 pub struct Body {
-    pub tris: Vec<([[f32; 3]; 3], Color32)>,
+    pub tris: Vec<cc_step::Triangle>,
     /// Lowest and highest corner.
     bounds: [[f32; 3]; 2],
 }
@@ -53,13 +52,9 @@ pub fn version() -> u64 {
 }
 
 fn read(path: &str, locate: Locate, tolerance: f64) -> Option<Body> {
-    let tris: Vec<_> = cc_step::read(&locate(path)?, tolerance)
-        .ok()?
-        .into_iter()
-        .map(|t| (t.at, Color32::from_rgb(t.color[0], t.color[1], t.color[2])))
-        .collect();
+    let tris = cc_step::read(&locate(path)?, tolerance).ok()?;
     let mut bounds = [[f32::MAX; 3], [f32::MIN; 3]];
-    for p in tris.iter().flat_map(|t| t.0) {
+    for p in tris.iter().flat_map(|t| t.at) {
         for (k, v) in p.into_iter().enumerate() {
             bounds[0][k] = bounds[0][k].min(v);
             bounds[1][k] = bounds[1][k].max(v);
@@ -123,7 +118,11 @@ pub fn parts(
             (Some(Slot::Ready(body)), _)
             | (Some(Slot::Waiting) | None, Some(Slot::Ready(body))) => {
                 let at = position(m, f, scene);
-                out.push(Part { at, body });
+                out.push(Part {
+                    at,
+                    body,
+                    tint: None,
+                });
             }
             (Some(Slot::Missing), _) => note = Some(super::MISSING),
             _ => {
@@ -188,6 +187,7 @@ mod tests {
             back,
             locked: false,
             nets: Default::default(),
+            not_fitted: false,
         }
     }
     fn model(path: &str) -> Model3d {
