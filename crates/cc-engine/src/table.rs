@@ -84,7 +84,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         icon: "component",
         shortcut: Some("P"),
         effect: Effect::Edit,
-        input: r#"{"type":"object","properties":{"part":{"type":"string"},"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"rot":{"type":"integer"},"designator":{"type":"string"},"value":{"type":"string"},"sheet":{"type":"string"},"unit":{"type":"integer","minimum":0,"maximum":255,"description":"Of a part in several units: 1 is A. With the designator of a component that lacks this unit it joins that one. Default 0: the whole part"}},"required":["part","at"],"additionalProperties":false}"#,
+        input: r#"{"type":"object","properties":{"part":{"type":"string","description":"Name of a project or built-in part, or Library:Symbol"},"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"rot":{"type":"integer","description":"0, 90000, 180000 or 270000"},"designator":{"type":"string"},"value":{"type":"string"},"sheet":{"type":"string"},"unit":{"type":"integer","minimum":0,"maximum":255,"description":"Of a part in several units: 1 is A. With the designator of a component that lacks this unit it joins that one. Default 0: the whole part"}},"required":["part","at"],"additionalProperties":false}"#,
     },
     CommandSpec {
         id: "schematic.move",
@@ -309,9 +309,9 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: None,
         effect: Effect::Edit,
         input: concat!(
-            r#"{"type":"object","properties":{"at":"#,
+            r#"{"type":"object","description":"For pins that stay open on purpose: name them in pins, or give a point","properties":{"pins":{"type":"array","items":{"type":"string"},"description":"Such as \"U1.13\" or \"U1.NC\""},"at":"#,
             schema!(pt),
-            r#","sheet":{"type":"string"}},"required":["at"],"additionalProperties":false}"#
+            r#","sheet":{"type":"string"}},"additionalProperties":false}"#
         ),
     },
     CommandSpec {

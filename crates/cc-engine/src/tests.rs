@@ -42,6 +42,256 @@ fn every_command_is_wired_and_schema_valid() {
     }
 }
 #[test]
+fn pins_join_nets_by_name() {
+    let mut s = Session::new(Project::default());
+    let mut run = |id: &str, v: Value| s.execute(id, &v);
+    let at = |x: i64, y: i64| json!({"x": x * 1_270_000, "y": y * 1_270_000});
+    for (d, x) in [("R1", 0), ("R2", 10)] {
+        run(
+            "schematic.place",
+            json!({"part": "R", "designator": d, "at": at(x, 0)}),
+        )
+        .unwrap();
+    }
+    let r = run(
+        "schematic.net",
+        json!({"name": "mid", "pins": ["R1.2", "R2.1"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        (&r["pins_on_net"], &r["wires_added"]),
+        (&json!(2), &json!(2))
+    );
+    let r = run("schematic.net", json!({"name": "GND", "pins": ["R2.2"]})).unwrap();
+    assert_eq!((&r["net"], &r["pins_on_net"]), (&json!("0"), &json!(2)));
+    run("schematic.no_connect", json!({"pins": ["R1.1"]})).unwrap();
+    // Again is no change; another net is refused, and nothing is left of the pins before it.
+    let r = run("schematic.net", json!({"name": "mid", "pins": ["R1.2"]})).unwrap();
+    assert_eq!(r["wires_added"], 0);
+    let e = run(
+        "schematic.net",
+        json!({"name": "x", "pins": ["R1.1", "R1.2"]}),
+    )
+    .unwrap_err();
+    assert!(
+        e.message.contains("already connected to mid"),
+        "{}",
+        e.message
+    );
+    let e = run("schematic.net", json!({"name": "x", "pins": ["R1.7"]})).unwrap_err();
+    assert!(e.message.contains("it has: 1"), "{}", e.message);
+    // The pin of a neighbour in the way makes the wire shorter; it never joins it.
+    run(
+        "schematic.place",
+        json!({"part": "R", "designator": "R3", "at": at(0, -6)}),
+    )
+    .unwrap();
+    run("schematic.net", json!({"name": "top", "pins": ["R1.1"]})).unwrap();
+    let nets = run("net.list", json!({})).unwrap();
+    let own = |n: &str| {
+        let all = nets["nets"].as_array().unwrap().iter();
+        all.clone().find(|x| x["name"] == n).unwrap()["pins"].clone()
+    };
+    assert_eq!(own("top"), json!(["R1.1"]));
+    assert!(
+        s.project()
+            .sheets
+            .values()
+            .all(|s| s.no_connects.is_empty())
+    );
+}
+#[test]
+fn a_swapped_part_keeps_its_nets() {
+    let mut s = Session::new(Project::default());
+    let mut run = |id: &str, v: Value| s.execute(id, &v);
+    let at = |x: i64, y: i64| json!({"x": x * 1_270_000, "y": y * 1_270_000});
+    let pin = |n: &str, name: &str, y: i64| json!({"number": n, "name": name, "at": at(-4, y), "dir": 180_000, "kind": "Passive"});
+    for (name, pins) in [
+        (
+            "Old",
+            vec![
+                pin("1", "VIN", 0),
+                pin("2", "GND", 2),
+                pin("3", "VOUT", 4),
+                pin("4", "NC", 6),
+            ],
+        ),
+        (
+            "New",
+            vec![pin("1", "GND", 0), pin("2", "VO", 2), pin("3", "VIN", 4)],
+        ),
+    ] {
+        let part = json!({"name": name, "prefix": "U", "pins": pins, "drawings": [], "fields": {}});
+        run("library.part_save", json!({"part": part})).unwrap();
+    }
+    run("schematic.place", json!({"part": "Old", "at": at(0, 0)})).unwrap();
+    run(
+        "schematic.place",
+        json!({"part": "R", "designator": "R1", "at": at(20, 0)}),
+    )
+    .unwrap();
+    for (net, pins) in [("IN", ["U1.VIN", "R1.1"]), ("OUT", ["U1.VOUT", "R1.2"])] {
+        run("schematic.net", json!({"name": net, "pins": pins})).unwrap();
+    }
+    run("schematic.net", json!({"name": "GND", "pins": ["U1.GND"]})).unwrap();
+    run("schematic.no_connect", json!({"at": at(-4, 6)})).unwrap();
+    let e = run(
+        "schematic.swap",
+        json!({"id": "U1", "part": "New", "nets": {"VX": "OUT"}}),
+    )
+    .unwrap_err();
+    assert!(
+        e.message.contains("no pin VX") && e.message.contains("2 VO"),
+        "{}",
+        e.message
+    );
+    let r = run(
+        "schematic.swap",
+        json!({"id": "U1", "part": "New", "nets": {"VO": "OUT"}}),
+    )
+    .unwrap();
+    assert_eq!(
+        (&r["designator"], &r["open_pins"]),
+        (&json!("U1"), &Value::Null)
+    );
+    let nets = run("net.list", json!({})).unwrap();
+    let mut got: Vec<(String, Vec<String>)> =
+        serde_json::from_value::<Vec<Value>>(nets["nets"].clone())
+            .unwrap()
+            .iter()
+            .map(|n| {
+                (
+                    n["name"].as_str().unwrap().into(),
+                    serde_json::from_value(n["pins"].clone()).unwrap(),
+                )
+            })
+            .collect();
+    for n in &mut got {
+        n.1.retain(|p| !p.starts_with('#'));
+        n.1.sort();
+    }
+    got.sort();
+    let want = [
+        ("0", vec!["U1.1"]),
+        ("IN", vec!["R1.1", "U1.3"]),
+        ("OUT", vec!["R1.2", "U1.2"]),
+    ];
+    assert_eq!(json!(got), json!(want));
+    let p = s.project();
+    let sheet = &p.sheets[&p.root];
+    // Nothing of the old part is left lying around.
+    assert_eq!(
+        (
+            sheet.wires.len(),
+            sheet.no_connects.len(),
+            sheet.symbols.len()
+        ),
+        (5, 0, 3)
+    );
+}
+#[test]
+fn a_pour_over_the_board_follows_the_outline() {
+    let mut s = Session::new(cc_model::samples::divider());
+    s.execute("pour.create", &json!({"net": "GND", "layer": 31}))
+        .unwrap();
+    s.execute(
+        "board.outline",
+        &json!({"width": 70_000_000, "height": 60_000_000}),
+    )
+    .unwrap();
+    let b = s.project().board.clone().unwrap();
+    let far = b
+        .zones
+        .values()
+        .next()
+        .unwrap()
+        .outline
+        .iter()
+        .max()
+        .unwrap();
+    assert_eq!(*far, Pt::new(70_000_000, 60_000_000));
+}
+#[test]
+fn names_stand_for_ids() {
+    let mut s = Session::new(cc_model::samples::divider());
+    s.execute(
+        "schematic.set_field",
+        &json!({"id": "R2", "key": "value", "value": "7k"}),
+    )
+    .unwrap();
+    s.execute("board.move", &json!({"id": "R2", "to": {"x": 7, "y": 7}}))
+        .unwrap();
+    let p = s.project().clone();
+    assert!(
+        p.symbols()
+            .any(|x| x.1.designator == "R2" && x.1.fields["value"] == "7k")
+    );
+    let b = p.board.as_ref().unwrap();
+    assert!(
+        b.footprints
+            .values()
+            .any(|f| f.designator == "R2" && f.at == Pt::new(7, 7))
+    );
+    s.execute("edit.delete", &json!({"items": [{"Symbol": "R2"}]}))
+        .unwrap();
+    // C1 is also a hex number: it must not be taken for an id.
+    for (id, v) in [
+        ("schematic.rotate", json!({"id": "C1"})),
+        ("board.flip", json!({"id": "C1"})),
+        ("edit.delete", json!({"items": [{"Symbol": "C1"}]})),
+        (
+            "schematic.place",
+            json!({"part": "R", "at": {"x": 0, "y": 0}, "sheet": "C1"}),
+        ),
+    ] {
+        let e = s.execute(id, &v).unwrap_err();
+        assert!(
+            e.message.ends_with("is called C1") || e.message.contains("called C1;"),
+            "{}",
+            e.message
+        );
+    }
+    s.execute(
+        "schematic.place",
+        &json!({"part": "R", "at": {"x": 0, "y": 0}, "sheet": "Main"}),
+    )
+    .unwrap();
+    let e = s
+        .execute(
+            "schematic.place",
+            &json!({"part": "R", "at": {"x": 0, "y": 0}, "rot": 90}),
+        )
+        .unwrap_err();
+    assert_eq!(e.field.as_deref(), Some("rot"));
+}
+#[test]
+fn pictures_and_open_connections() {
+    let mut s = Session::new(cc_model::samples::divider());
+    let r = s.execute("drc.run", &json!({})).unwrap();
+    assert!(r["unrouted"].as_u64().unwrap() > 0 && !r["unrouted_first"].is_null());
+    let v = s.execute("view.svg", &json!({"what": "board"})).unwrap();
+    assert!(
+        v["svg"].as_str().unwrap().starts_with("<svg")
+            && v["notes"][0].as_str().unwrap().contains("not routed")
+    );
+    s.execute(
+        "schematic.place",
+        &json!({"part": "R", "designator": "<\"&", "at": {"x": 0, "y": 63500000}}),
+    )
+    .unwrap();
+    let v = s
+        .execute("view.svg", &json!({"what": "schematic", "sheet": "Main"}))
+        .unwrap();
+    // Text is drawn, so a name cannot put markup into the picture.
+    assert!(
+        !v["svg"].as_str().unwrap().contains("<\"&") && !v["marks"].as_array().unwrap().is_empty()
+    );
+    let e = s
+        .execute("view.svg", &json!({"what": "board", "layers": [7]}))
+        .unwrap_err();
+    assert!(e.message.contains("no layer 7"));
+}
+#[test]
 fn error_leaves_project_alone() {
     let mut s = session();
     let before = s.project().clone();
@@ -791,7 +1041,7 @@ fn wrong_nets_locks_and_layers_are_refused() {
     let mut s = Session::new(samples::divider());
     let fail = |s: &mut Session, id: &str, q: Value| s.execute(id, &q).unwrap_err().code;
     assert_eq!(
-        fail(&mut s, "pour.create", json!({"net": "GND", "layer": 31})),
+        fail(&mut s, "pour.create", json!({"net": "gone", "layer": 31})),
         "invalid_params"
     );
     let r = run(

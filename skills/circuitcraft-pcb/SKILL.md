@@ -7,7 +7,8 @@ description: Lay out a board in CircuitCraft over MCP - placement, rules, routin
 Each line in a code block is one tool call: the tool, then its arguments. `$name = ` keeps the `id` from the reply;
 replace `"$name"` with that id in later calls. The examples use the sample project, whose ids are fixed.
 
-Lengths are integers in nm (1 mm = 1000000) and y points **down**. Layers: `0` is the front copper, `31` the back copper.
+Lengths are integers in nm (1 mm = 1000000) and y points **down**. Layers: `0` is the front copper, `31` the back copper, `1` to
+`30` the inner ones. `inspect_project {"view": "rules"}` lists them. A designator works in place of a footprint's id.
 
 ## Transfer and placement
 
@@ -18,9 +19,10 @@ the board; move them inside the outline. Run it again after every schematic chan
 call_command {"id": "project.sample"}
 call_command {"id": "board.update_from_schematic"}
 call_command {"id": "board.outline", "params": {"width": 50000000, "height": 30000000}}
-inspect_project {"limit": 20}
 call_command {"id": "board.move", "params": {"id": "00000000000000000000000000000004", "to": {"x": 38000000, "y": 15000000}}}
-call_command {"id": "board.rotate", "params": {"id": "00000000000000000000000000000004"}}
+call_command {"id": "board.rotate", "params": {"id": "R2"}}
+inspect_project {"view": "board"}
+look {"what": "board"}
 ```
 
 Several items at once: `edit.move`, `edit.align`, `edit.copy` and `edit.paste` take footprints, tracks, vias, zones and board
@@ -29,6 +31,19 @@ shapes. Tracks move only when they are in the selection. A locked item refuses t
 ```
 call_command {"id": "edit.align", "params": {"items": [{"Footprint": "00000000000000000000000000000001"}, {"Footprint": "00000000000000000000000000000003"}], "how": "center_y"}}
 call_command {"id": "edit.lock", "params": {"items": [{"Footprint": "00000000000000000000000000000001"}], "locked": true}}
+```
+
+In `inspect_project`, `box` is `[x0, y0, x1, y1]` of a part with its courtyard: boxes must not overlap. `look` shows what is not
+routed in magenta and numbers the DRC findings; `region` zooms in until the pads show their nets.
+
+## Four layers
+
+Set the stack before routing. Copper ids rise from 0 over 1 and 2 to 31, with a dielectric between neighbours. Then pour ground
+on an inner layer and the supply on the other.
+
+```
+call_command {"id": "board.stackup", "params": {"layers": [{"id": 0, "name": "F.Cu", "kind": "Copper", "thickness": 35000}, {"id": 100, "name": "Prepreg 1", "kind": "Dielectric", "thickness": 200000, "epsilon_r": 4.5}, {"id": 1, "name": "In1.Cu", "kind": "Copper", "thickness": 35000}, {"id": 101, "name": "Core", "kind": "Dielectric", "thickness": 1100000, "epsilon_r": 4.5}, {"id": 2, "name": "In2.Cu", "kind": "Copper", "thickness": 35000}, {"id": 102, "name": "Prepreg 2", "kind": "Dielectric", "thickness": 200000, "epsilon_r": 4.5}, {"id": 31, "name": "B.Cu", "kind": "Copper", "thickness": 35000}]}}
+call_command {"id": "pour.create", "params": {"net": "GND", "layer": 1}}
 ```
 
 ## Rules before copper
@@ -73,6 +88,12 @@ call_command {"id": "export.bom"}
 call_command {"id": "export.gerber", "params": {"path": "out/gerber"}}
 call_command {"id": "export.kicad_pcb", "params": {"path": "out/board.kicad_pcb"}}
 call_command {"id": "project.save", "params": {"path": "out/project"}}
+```
+
+`export.all` writes everything a manufacturer needs into one folder, and refuses while `check` is not `clean`.
+
+```
+check {}
 ```
 
 Writing over existing files fails with `exists`; pass `"overwrite": true` only when the user wants that.

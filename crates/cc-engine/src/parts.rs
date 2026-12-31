@@ -147,7 +147,18 @@ fn search(v: &Value, next: &Project, access: &Access) -> Res<Value> {
         match index(&access.cancel) {
             Err(e) => out["installed_error"] = json!(e.message),
             Ok(index) => {
-                let hits = index.search(&q.query, limit - parts.len());
+                let mut hits = index.search(&q.query, limit - parts.len());
+                // Every word has to match, which a description in one's own words rarely does.
+                let mut words: Vec<&str> = q.query.split_whitespace().collect();
+                while hits.is_empty() && parts.is_empty() && words.len() > 1 {
+                    words.pop();
+                    let fewer = words.join(" ");
+                    hits = index.search(&fewer, limit);
+                    if !hits.is_empty() {
+                        out["hint"] =
+                            json!(format!("Nothing has every word; these match \"{fewer}\""));
+                    }
+                }
                 parts.extend(hits.into_iter().map(|e| {
                     json!({"id": e.id, "name": e.id.split_once(':').map_or("", |x| x.1),
                 "description": e.description, "pins": e.pins, "footprint": e.footprint,

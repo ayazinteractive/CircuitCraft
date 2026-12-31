@@ -324,7 +324,13 @@ impl Pdf {
         for c in text.chars() {
             let wide = f64::from(advance(c, s.bold)) / 1000.0;
             let narrow = (wide / 0.56).clamp(0.5, 1.0);
-            for seg in font::strokes(&c.to_string(), Pt::default(), Nm(UNIT), Angle::default(), false) {
+            for seg in font::strokes(
+                &c.to_string(),
+                Pt::default(),
+                Nm(UNIT),
+                Angle::default(),
+                false,
+            ) {
                 let to = |q: Pt| {
                     let (x, y) = (q.x.0 as f64 / UNIT as f64, q.y.0 as f64 / UNIT as f64);
                     let x = (left + wide / 2.0 + x * CAP * narrow) * s.size;

@@ -9,12 +9,16 @@ run a check. Report what still fails; a check you did not run is not a pass.
 
 ## Look first
 
-`summary` replaces every list with its length. `limit` and `offset` page through the lists (symbols and wires of each sheet,
-nets, footprints, tracks, vias, zones); `page.totals` has the full lengths and `page.more` says whether anything is left.
+`look` shows a sheet or the board as an image; findings are numbered in it. `inspect_project` gives a short form; `view` picks one
+part in full (`schematic`, `nets`, `board`, `copper`, `rules`), `of` some designators, `summary` only counts. Lists stop at 100
+rows: `page.more` says whether anything is left, `limit` and `offset` read on.
 
 ```
 call_command {"id": "project.sample"}
 inspect_project {"summary": true}
+inspect_project {"view": "nets"}
+inspect_project {"of": ["R1"]}
+look {"what": "schematic"}
 inspect_project {"limit": 2}
 inspect_project {"limit": 2, "offset": 2}
 call_command {"id": "net.list"}
@@ -22,7 +26,8 @@ call_command {"id": "net.list"}
 
 ## Rules
 
-`check` runs ERC and DRC. Each finding has `code`, `severity`, `message`, `at` and `subjects`.
+`check` runs ERC and DRC and counts `unrouted` connections. `clean` is true if there is no error, nothing is unrouted and the board
+matches the schematic; read the warnings too. At most 8 findings of a kind are listed, the rest is counted in `not_listed`.
 
 ```
 check {}
@@ -37,8 +42,7 @@ check {}
 | `short`, `clearance` | Copper of two nets touches or is too close |
 | `zone-unfilled` | Copper changed after the fill: run `pour.fill` |
 
-**An empty DRC does not mean the board is routed**: missing connections are not reported. Look at `failed` in the reply of
-`autoroute`.
+`unrouted_first` names the open nets. `board_differs` says what `board.update_from_schematic` would change.
 
 ```
 autoroute {}
@@ -48,16 +52,20 @@ check {}
 ## Simulation
 
 Every electrical number comes from ngspice. Voltages are `v(<net>)`, pin currents `i(<designator>.<pin>)` into the pin, all in
-lower case. `x` is the `axis` (time, frequency or the swept source). A result belongs to the circuit it ran on: run it again
+lower case. The reply has the figures of each curve: `min`, `max`, `mean`, `hz` (from crossings of the middle), and for `Ac`
+`minus_3db_hz` (relative to the largest value). Name curves in `vectors`; `points` returns that many samples of each. A result belongs to the circuit it ran on: run it again
 after an edit.
 
 ```
 simulate {"analysis": "Op"}
 simulate {"analysis": {"Transient": {"step": 0.00001, "stop": 0.001, "start": 0}}}
 simulate {"analysis": {"DcSweep": {"source": "V1", "from": 0, "to": 5, "step": 0.5}}}
-simulate {"analysis": {"Ac": {"points_per_decade": 10, "from_hz": 10, "to_hz": 100000}}}
+simulate {"analysis": {"Ac": {"points_per_decade": 10, "from_hz": 10, "to_hz": 100000}}, "vectors": ["v(out)"], "points": 5}
 call_command {"id": "sim.deck", "params": {"analysis": "Op"}}
 ```
+
+Parts without a model are skipped, and `warnings` names them. `schematic.set_model` gives a part a model from text or a file; a
+source for `Ac` needs `AC 1`, for example `.subckt GEN P N`, `V1 P N DC 0 AC 1`, `.ends` on the input connector.
 
 If ngspice is missing the call fails. Say so; do not estimate the result.
 

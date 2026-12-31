@@ -31,15 +31,24 @@ fn paint(line: Option<(f64, Rgb)>, fill: Option<Rgb>) -> Paint {
 fn window(all: (Pt, Pt), mirror: bool, shot: &Shot, inside: impl FnOnce(&mut Pdf, View)) -> String {
     let (lo, hi) = match shot.region {
         Some((a, b)) => (
-            Pt { x: a.x.min(b.x), y: a.y.min(b.y) },
-            Pt { x: a.x.max(b.x), y: a.y.max(b.y) },
+            Pt {
+                x: a.x.min(b.x),
+                y: a.y.min(b.y),
+            },
+            Pt {
+                x: a.x.max(b.x),
+                y: a.y.max(b.y),
+            },
         ),
         None => {
             let r = Pt::new(1_000_000, 1_000_000);
             (all.0 - r, all.1 + r)
         }
     };
-    let real = ((hi.x - lo.x).to_mm().max(0.1), (hi.y - lo.y).to_mm().max(0.1));
+    let real = (
+        (hi.x - lo.x).to_mm().max(0.1),
+        (hi.y - lo.y).to_mm().max(0.1),
+    );
     let scale = SIDE / real.0.max(real.1);
     let size = (real.0 * scale + 2.0 * RULER, real.1 * scale + 2.0 * RULER);
     let v = View::window((lo, hi), scale, mirror, size);
@@ -100,10 +109,18 @@ pub fn sheet_svg(p: &Project, id: SheetId, shot: &Shot) -> Result<String, String
 }
 /// The board as SVG, `layers` on top of each other. From below when `back` is set. Pours are pale, so that the tracks
 /// show; pads carry their net when there is room.
-pub fn board_svg(p: &Project, layers: &[LayerId], back: bool, shot: &Shot) -> Result<String, String> {
+pub fn board_svg(
+    p: &Project,
+    layers: &[LayerId],
+    back: bool,
+    shot: &Shot,
+) -> Result<String, String> {
     let art = art(p)?;
     let b = art.b;
-    if let Some(l) = layers.iter().find(|l| !b.layers.iter().any(|x| x.id == **l)) {
+    if let Some(l) = layers
+        .iter()
+        .find(|l| !b.layers.iter().any(|x| x.id == **l))
+    {
         return Err(format!("the board has no layer {}", l.0));
     }
     let mut all: Vec<Pt> = Vec::new();
@@ -116,7 +133,12 @@ pub fn board_svg(p: &Project, layers: &[LayerId], back: bool, shot: &Shot) -> Re
     let all = bounds(all.iter()).ok_or("the board is empty")?;
     let absent = not_fitted(p);
     // The side that is looked at comes last.
-    let mut order: Vec<LayerId> = art.copper.iter().copied().filter(|l| layers.contains(l)).collect();
+    let mut order: Vec<LayerId> = art
+        .copper
+        .iter()
+        .copied()
+        .filter(|l| layers.contains(l))
+        .collect();
     if !back {
         order.reverse();
     }
@@ -128,7 +150,11 @@ pub fn board_svg(p: &Project, layers: &[LayerId], back: bool, shot: &Shot) -> Re
             pdf.end_group();
         }
         for l in others {
-            let ink = if [F_SILK, B_SILK].contains(l) { DIM } else { color(*l, &art.copper) };
+            let ink = if [F_SILK, B_SILK].contains(l) {
+                DIM
+            } else {
+                color(*l, &art.copper)
+            };
             for d in art.drawings.iter().filter(|d| d.layer == *l && *l != EDGE) {
                 drawing(pdf, v, d, ink, false);
             }
@@ -141,16 +167,38 @@ pub fn board_svg(p: &Project, layers: &[LayerId], back: bool, shot: &Shot) -> Re
         }
         let outer = if back { B_CU } else { F_CU };
         for f in b.footprints.values().filter(|_| order.contains(&outer)) {
-            for pad in f.footprint.pads.iter().filter(|d| opens(d, f, outer, &art.copper)) {
-                let Some(net) = f.nets.get(&pad.number) else { continue };
+            for pad in f
+                .footprint
+                .pads
+                .iter()
+                .filter(|d| opens(d, f, outer, &art.copper))
+            {
+                let Some(net) = f.nets.get(&pad.number) else {
+                    continue;
+                };
                 pad_text(pdf, v, f, pad, &net.0);
             }
         }
-        for (id, at) in designators(b) {
-            let Some(f) = b.footprints.get(&id).filter(|f| f.back == back) else { continue };
-            let ink = if is_fitted(f, &absent) { INK } else { NOT_FITTED };
+        // The silkscreen has them already.
+        let silk = if back { B_SILK } else { F_SILK };
+        for (id, at) in designators(b)
+            .into_iter()
+            .filter(|_| !layers.contains(&silk))
+        {
+            let Some(f) = b.footprints.get(&id).filter(|f| f.back == back) else {
+                continue;
+            };
+            let ink = if is_fitted(f, &absent) {
+                INK
+            } else {
+                NOT_FITTED
+            };
             let size = (v.len(HEIGHT) / CAP).clamp(2.6, 6.0);
-            pdf.text(v.at(at), &f.designator, Style::new(size, ink).bold().anchor(0, 0));
+            pdf.text(
+                v.at(at),
+                &f.designator,
+                Style::new(size, ink).bold().anchor(0, 0),
+            );
         }
     }))
 }
@@ -161,13 +209,25 @@ fn pad_text(pdf: &mut Pdf, v: View, f: &Placed, pad: &Pad, net: &str) {
         .map(|q| v.at(on_board(f, place(q, pad.at, pad.rot, false))))
         .collect();
     let span = |i: fn(&P) -> f64| {
-        let (a, b) = ring.iter().map(i).fold((f64::MAX, f64::MIN), |s, x| (s.0.min(x), s.1.max(x)));
+        let (a, b) = ring
+            .iter()
+            .map(i)
+            .fold((f64::MAX, f64::MIN), |s, x| (s.0.min(x), s.1.max(x)));
         ((a + b) / 2.0, b - a)
     };
     let ((x, w), (y, h)) = (span(|q| q.0), span(|q| q.1));
     let (long, short, rot) = if h > w { (h, w, 90.0) } else { (w, h, 0.0) };
-    let size = (short * 0.8).min(long * 0.9 / width(net, false).max(0.1)).min(5.0);
+    let size = (short * 0.8)
+        .min(long * 0.9 / width(net, false).max(0.1))
+        .min(5.0);
     if size >= 1.8 {
-        pdf.text((x, y), net, Style { rot, ..Style::new(size, WHITE).anchor(0, 0) });
+        pdf.text(
+            (x, y),
+            net,
+            Style {
+                rot,
+                ..Style::new(size, WHITE).anchor(0, 0)
+            },
+        );
     }
 }

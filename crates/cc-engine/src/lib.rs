@@ -1,5 +1,6 @@
 //! Session and commands. `Session::execute` is the only way to change the project.
 mod access;
+mod agent_ops;
 mod board_ops;
 mod edit_ops;
 mod import;
@@ -193,6 +194,7 @@ pub fn commands() -> &'static [CommandSpec] {
     static ALL: std::sync::LazyLock<Vec<CommandSpec>> = std::sync::LazyLock::new(|| {
         [
             table::COMMANDS,
+            agent_ops::COMMANDS,
             edit_ops::COMMANDS,
             board_ops::COMMANDS,
             parts::COMMANDS,

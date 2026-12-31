@@ -432,7 +432,7 @@ pub(crate) fn follow(
 fn find_pin(p: &Project, name: &str, field: &str) -> Res<(SheetId, PinRef, Pt)> {
     let (des, pin) = name
         .rsplit_once('.')
-        .ok_or_else(|| bad(field, "Pin must look like R1.1 (designator.pin)"))?;
+        .ok_or_else(|| bad(field, "Pin must look like R1.1 (designator.pin); schematic.net joins pins to a net by its name, such as GND"))?;
     for (sheet, s) in &p.sheets {
         for (id, sym) in s.symbols.iter().filter(|(_, x)| x.designator == des) {
             let part = p.shown_part(sym).ok_or_else(|| missing("part"))?;
@@ -601,6 +601,10 @@ pub(crate) fn path_ok(path: &mut Vec<Pt>) -> Res<()> {
     Ok(())
 }
 fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
+    if q.rot.is_some_and(|r| r.0 % 90_000 != 0) {
+        let message = "Symbols turn in steps of 90 degrees, and rot is in thousandths of a degree: 90 degrees is 90000";
+        return Err(bad("rot", message));
+    }
     let p = Arc::make_mut(next);
     // A further unit is of the same part as its component, which may have got a footprint of its own.
     let own = p.symbols().map(|x| x.1);
@@ -640,6 +644,7 @@ fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
             .find(|d| !designator_used(p, d))
             .unwrap_or_default(),
     };
+    let names = json!(pin_names(part.pins.iter()));
     let mut fields = part.fields;
     if let Some(v) = q.value {
         fields.insert("value".into(), v);
@@ -659,7 +664,14 @@ fn place(next: &mut Arc<Project>, q: Place) -> Res<Value> {
     if let Some(from) = sibling {
         copy_component(p, from, &[id]);
     }
-    Ok(json!({"id": id, "designator": designator}))
+    let mut out = json!({"id": id, "designator": designator});
+    if names != json!({}) {
+        out["pins"] = names;
+    }
+    if q.at.x.0 % GRID != 0 || q.at.y.0 % GRID != 0 {
+        out["warning"] = json!("Off the grid of 1270000 nm: pins may not meet wires");
+    }
+    Ok(out)
 }
 fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
     let p = Arc::make_mut(next);
@@ -772,6 +784,20 @@ fn fill_zones(next: &mut Arc<Project>, rev: u64) -> Res<usize> {
     }
     Ok(count)
 }
+/// A pour that covered the whole board covers the new one, too.
+fn pours_follow(next: &mut Arc<Project>, old: Option<&[Pt]>) {
+    let Some(new) = next.board.as_ref().and_then(outline_ring) else {
+        return;
+    };
+    let whole = |z: &Zone| Some(z.outline.as_slice()) == old && z.outline != new;
+    if next.board.iter().any(|b| b.zones.values().any(whole))
+        && let Some(b) = &mut Arc::make_mut(next).board
+    {
+        for z in b.zones.values_mut().filter(|z| whole(z)) {
+            z.outline.clone_from(&new);
+        }
+    }
+}
 /// The board edge as one ring; pieces that do not close give their bounding box.
 fn outline_ring(b: &Board) -> Option<Vec<Pt>> {
     let mut open: Vec<Vec<Pt>> = Vec::new();
@@ -854,6 +880,12 @@ fn nets(p: &Project) -> Value {
         })
         .collect()
 }
+/// Names that say more than the number.
+fn pin_names<'a>(pins: impl Iterator<Item = &'a Pin>) -> BTreeMap<&'a str, &'a str> {
+    pins.filter(|n| !["", "~", n.number.as_str()].contains(&n.name.trim()))
+        .map(|n| (n.number.as_str(), n.name.as_str()))
+        .collect()
+}
 fn inspect(p: &Project) -> Value {
     let sheets: Vec<Value> = p
         .sheets
@@ -869,7 +901,9 @@ fn inspect(p: &Project) -> Value {
                         .filter(|(r, _)| r.symbol == *k)
                         .map(|(r, at)| (r.pin.as_str(), *at))
                         .collect();
-                    json!({"id": k, "designator": y.designator, "unit": y.unit,
+                    let part = p.shown_part(y);
+                    let names: BTreeMap<&str, &str> = pin_names(part.iter().flat_map(|x| &x.pins));
+                    json!({"id": k, "designator": y.designator, "unit": y.unit, "pin_names": names,
                         "part": p.parts.get(&y.part).map(|x| &x.name), "at": y.at, "rot": y.rot,
                         "mirror": y.mirror, "fields": y.fields, "pins": pins})
                 })
@@ -886,7 +920,15 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
     if let Some(mut shown) = crate::variants::output(id, next) {
         return run(id, v, &mut shown, rev, access);
     }
+    // Names in place of ids, for everyone who does not pick with a mouse.
+    let named = crate::agent_ops::resolve(id, v, next)?;
+    let edge = match id {
+        "board.outline" | "board.outline_path" => next.board.as_ref().and_then(outline_ring),
+        _ => None,
+    };
+    let v = named.as_ref().unwrap_or(v);
     for module in [
+        crate::agent_ops::run,
         crate::edit_ops::run,
         crate::board_ops::run,
         crate::parts::run,
@@ -896,6 +938,9 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         crate::layout::run,
     ] {
         if let Some(r) = module(id, v, next, access) {
+            if id == "board.outline_path" && r.is_ok() {
+                pours_follow(next, edge.as_deref());
+            }
             return r;
         }
     }
@@ -1099,6 +1144,19 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             none()?;
             board(next)?;
             out = json!({"findings": cc_drc::Drc::new(next).check(cancel)});
+            // No rule is broken by what is missing, so it is said here.
+            let open = cc_net::ratsnest(board(next)?);
+            let mut nets: Vec<&NetName> = open.iter().map(|x| &x.0).collect();
+            nets.dedup();
+            nets.truncate(20);
+            out["unrouted"] = json!(open.len());
+            if !open.is_empty() {
+                out["unrouted_first"] = json!(nets);
+            }
+            let differs = outputs::differences(next);
+            if !differs.is_empty() {
+                out["board_differs"] = json!(differs.iter().take(20).collect::<Vec<_>>());
+            }
         }
         "board.update_from_schematic" => {
             none()?;
@@ -1127,6 +1185,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                     }),
                 })
                 .collect();
+            pours_follow(next, edge.as_deref());
         }
         "board.move" => {
             let q: MoveFootprint = parse(v)?;

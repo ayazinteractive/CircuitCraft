@@ -5,7 +5,8 @@ description: Draw a schematic in CircuitCraft over MCP - parts, wires, net names
 # Drawing a schematic
 
 Each line in a code block is one tool call: the tool, then its arguments. `$name = ` keeps the `id` from the reply (the
-`clip` for `edit.copy`); replace `"$name"` with it in later calls. `find_commands {"query": "align"}` finds commands by words.
+`clip` for `edit.copy`); replace `"$name"` with it in later calls. A designator (`"R1"`) or sheet name (`"Main"`) works in place
+of an id. `find_commands {"query": "align"}` finds commands by words.
 
 ## Units
 
@@ -29,10 +30,19 @@ call_command {"id": "schematic.set_field", "params": {"id": "$r1", "key": "value
 call_command {"id": "schematic.move", "params": {"id": "$r1", "to": {"x": 15240000, "y": 0}}}
 ```
 
+- `schematic.net` connects any number of pins to a net by name, each with a short labelled wire, or a ground symbol for
+  `GND`. It is the quickest way to draw a netlist and never touches another pin.
 - `schematic.connect` draws a wire between two pins of the same sheet. Wires follow when a symbol moves.
 - Points connect when they coincide or when an end lies on a wire. Two wires that cross do **not** connect; add
   `schematic.junction` at the crossing.
-- A pin that is meant to stay open gets `schematic.no_connect` at its position.
+- A pin that is meant to stay open gets `schematic.no_connect {"pins": ["U1.13"]}`.
+
+```
+$c1 = call_command {"id": "schematic.place", "params": {"part": "C", "designator": "C1", "at": {"x": 30480000, "y": 0}, "value": "100n"}}
+call_command {"id": "schematic.net", "params": {"name": "SUPPLY", "pins": ["C1.1"]}}
+call_command {"id": "schematic.net", "params": {"name": "GND", "pins": ["C1.2"]}}
+look {"what": "schematic"}
+```
 
 ## Net names
 
@@ -56,7 +66,7 @@ $load = call_command {"id": "schematic.sheet_add", "params": {"name": "Load", "a
 call_command {"id": "schematic.sheet_port", "params": {"sheet": "$load", "name": "in", "at": {"x": 20320000, "y": 2540000}}}
 $r2 = call_command {"id": "schematic.place", "params": {"part": "R", "at": {"x": 0, "y": 0}, "value": "1k", "sheet": "$load"}}
 $g2 = call_command {"id": "schematic.place", "params": {"part": "GND", "at": {"x": 0, "y": 5080000}, "sheet": "$load"}}
-call_command {"id": "schematic.connect", "params": {"from": "R2.2", "to": "#PWR2.1"}}
+call_command {"id": "schematic.connect", "params": {"from": "R2.2", "to": "#PWR3.1"}}
 $in = call_command {"id": "schematic.wire", "params": {"path": [{"x": 0, "y": -2540000}, {"x": -5080000, "y": -2540000}], "net_name": "in", "sheet": "$load"}}
 call_command {"id": "net.rename", "params": {"sheet": "$load", "wire": "$in", "name": "in"}}
 call_command {"id": "erc.run"}
@@ -109,7 +119,7 @@ call_command {"id": "project.set_info", "params": {"fields": {"revision": "B", "
 ## Many steps at once
 
 `batch` is all or nothing and a single undo step. The error names the failing step, counted from 0. A step cannot use an
-id made by an earlier step of the same batch.
+id made by an earlier step of the same batch, but it can use the designator you gave there.
 
 ```
 batch {"commands": [{"id": "schematic.place", "params": {"part": "C", "at": {"x": 30480000, "y": 15240000}, "value": "100n"}}, {"id": "schematic.place", "params": {"part": "LED", "at": {"x": 38100000, "y": 15240000}}}]}

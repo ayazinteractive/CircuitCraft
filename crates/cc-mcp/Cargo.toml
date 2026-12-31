@@ -9,8 +9,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cc-geom.workspace = true
 cc-model.workspace = true
 cc-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+resvg = { version = "0.50", default-features = false }

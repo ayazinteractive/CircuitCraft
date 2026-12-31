@@ -1,9 +1,9 @@
 //! What makes the program usable without seeing it: pictures, connecting pins by net name, and names in place of ids.
-use crate::run::{GRID, Res, bad, board, failed, missing, on_wire, params, parse, pins, sheet_mut};
+use crate::run::{GRID, Res, bad, board, failed, missing, on_wire, params, parse, pins};
 use crate::{Access, CommandSpec, Effect};
 use cc_model::*;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const COMMANDS: &[CommandSpec] = &[
@@ -14,6 +14,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: None,
         effect: Effect::Edit,
         input: r#"{"type":"object","description":"Connects pins by name: each gets a short wire with the net's label, or a ground symbol for GND. The quickest way to draw a netlist","properties":{"name":{"type":"string","minLength":1,"description":"Net name; GND or 0 is ground"},"pins":{"type":"array","minItems":1,"items":{"type":"string"},"description":"\"U1.3\" by number or \"U1.VCC\" by name; a name that several pins have connects them all"}},"required":["name","pins"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "schematic.swap",
+        label: "Swap part",
+        icon: "component",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: r#"{"type":"object","description":"Puts another part in place of a symbol: designator and place stay, the wires of the old pins go and the new pins are connected by net name. Then run board.update_from_schematic","properties":{"id":{"type":"string","description":"Symbol id or designator"},"part":{"type":"string","description":"As in schematic.place"},"value":{"type":"string"},"nets":{"type":"object","additionalProperties":{"type":"string"},"description":"Net for each new pin by number or name, such as {\"VO\": \"3V3\"}; a pin left out takes the net of the old pin with the same name"}},"required":["id","part"],"additionalProperties":false}"#,
     },
     CommandSpec {
         id: "view.svg",
@@ -35,12 +43,18 @@ pub enum What {
 }
 params! {
     NetP { name: String, pins: Vec<String> }
+    OpenP { pins: Vec<String> }
+    SwapP { id: SymbolId, part: String, value: Option<String>, #[serde(default)] nets: BTreeMap<String, String> }
     ViewP { what: What, sheet: Option<SheetId>, layers: Option<Vec<LayerId>>, #[serde(default)] back: bool, region: Option<[Pt; 2]>, marks: Option<bool> }
 }
 /// `None` if the command is not one of this module's.
 pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Option<Res<Value>> {
     Some(match id {
         "schematic.net" => parse(v).and_then(|q| net(next, q)),
+        "schematic.no_connect" if v.get("pins").is_some() => {
+            parse(v).and_then(|q| stay_open(next, q))
+        }
+        "schematic.swap" => parse(v).and_then(|q| swap(next, q)),
         "view.svg" => parse(v).and_then(|q| view(next, q, access)),
         _ => return None,
     })
@@ -86,6 +100,18 @@ fn named(p: &Project, name: &str) -> Res<Vec<(SheetId, Pt, Pt)>> {
     }
     Ok(by_number)
 }
+fn stay_open(next: &mut Arc<Project>, q: OpenP) -> Res<Value> {
+    for pin in &q.pins {
+        for (sheet, at, _) in named(next, pin)? {
+            step(
+                next,
+                "schematic.no_connect",
+                json!({"at": at, "sheet": sheet}),
+            )?;
+        }
+    }
+    Ok(json!({}))
+}
 fn net(next: &mut Arc<Project>, q: NetP) -> Res<Value> {
     let name = q.name.trim();
     if name.is_empty() || name.contains('/') {
@@ -102,22 +128,28 @@ fn net(next: &mut Arc<Project>, q: NetP) -> Res<Value> {
                 continue;
             }
             let others = |p: &Project| -> Vec<Pt> {
-                pins(p, sheet).into_iter().map(|x| x.1).filter(|x| *x != at).collect()
+                pins(p, sheet)
+                    .into_iter()
+                    .map(|x| x.1)
+                    .filter(|x| *x != at)
+                    .collect()
             };
             let s = next.sheets.get(&sheet).ok_or_else(|| missing("sheet"))?;
             let touching = s.wires.values().any(|w| on_wire(at, &w.path));
             if touching || others(next).contains(&at) {
                 let own = cc_net::extract(next).0;
                 let own = own.iter().find(|n| {
-                    n.pins.iter().any(|(_, r)| {
-                        pins(next, sheet).iter().any(|x| x.0 == *r && x.1 == at)
-                    })
+                    n.pins
+                        .iter()
+                        .any(|(_, r)| pins(next, sheet).iter().any(|x| x.0 == *r && x.1 == at))
                 });
                 if own.is_some_and(|n| n.name == label) {
                     continue;
                 }
                 let on = own.map_or("another net", |n| n.name.0.as_str());
-                let message = format!("{pin} is already connected to {on}; delete that wire first or use net.rename");
+                let message = format!(
+                    "{pin} is already connected to {on}; delete that wire first or use net.rename"
+                );
                 return Err(bad("pins", message));
             }
             let foreign = others(next);
@@ -131,23 +163,167 @@ fn net(next: &mut Arc<Project>, q: NetP) -> Res<Value> {
                     })
             };
             let end = |n: i64| at + Pt::new(out.x.0 * n, out.y.0 * n);
-            let path = [2, 1, 3, 4, 5, 6].map(|n| [at, end(n)]).into_iter().find(free);
+            let path = [2, 1, 3, 4, 5, 6]
+                .map(|n| [at, end(n)])
+                .into_iter()
+                .find(free);
             let path = path.ok_or_else(|| {
-                bad("pins", format!("There is no room for a wire at {pin}; move the symbols apart"))
+                bad(
+                    "pins",
+                    format!("There is no room for a wire at {pin}; move the symbols apart"),
+                )
             })?;
             let end = path[1];
-            let wire = json!({"path": path, "sheet": sheet, "net_name": if ground { "" } else { name }});
-            crate::run::run("schematic.wire", &wire, next, 0, &Access::default())?;
+            let wire =
+                json!({"path": path, "sheet": sheet, "net_name": if ground { "" } else { name }});
+            step(next, "schematic.wire", wire)?;
+            // It was to stay open; now it does not.
+            if let Some(s) = Arc::make_mut(next).sheets.get_mut(&sheet) {
+                s.no_connects.retain(|x| *x != at);
+            }
             if ground {
                 let part = json!({"part": "GND", "at": end, "sheet": sheet});
-                crate::run::run("schematic.place", &part, next, 0, &Access::default())?;
+                step(next, "schematic.place", part)?;
             }
             added += 1;
         }
     }
     let nets = cc_net::extract(next).0;
-    let count = nets.iter().find(|n| n.name == label).map_or(0, |n| n.pins.len());
+    let count = nets
+        .iter()
+        .find(|n| n.name == label)
+        .map_or(0, |n| n.pins.len());
     Ok(json!({"net": label, "wires_added": added, "pins_on_net": count}))
+}
+
+/// The outcome of a command that is a step of another one.
+fn step(next: &mut Arc<Project>, id: &str, v: Value) -> Res<Value> {
+    crate::run::run(id, &v, next, 0, &Access::default())
+}
+fn swap(next: &mut Arc<Project>, q: SwapP) -> Res<Value> {
+    let sheet = crate::run::sheet_of(next, q.id)?;
+    let old = next.sheets[&sheet].symbols[&q.id].clone();
+    if next.component(q.id).len() > 1 {
+        return Err(bad(
+            "id",
+            format!(
+                "{} has several units on the sheets; swap works for parts in one piece",
+                old.designator
+            ),
+        ));
+    }
+    let part = next
+        .parts
+        .get(&old.part)
+        .ok_or_else(|| missing("part"))?
+        .clone();
+    let all = cc_net::extract(next).0;
+    // Nets that hold on to something else than this symbol, by the name of the pin.
+    let mut nets: BTreeMap<String, String> = BTreeMap::new();
+    for n in &all {
+        let others = n.pins.iter().any(|x| x.1.symbol != q.id);
+        for (_, r) in n.pins.iter().filter(|x| others && x.1.symbol == q.id) {
+            let name = part
+                .pins
+                .iter()
+                .find(|x| x.number == r.pin)
+                .map(|x| x.name.to_lowercase());
+            if let Some(name) = name.filter(|n| !["", "~"].contains(&n.as_str())) {
+                nets.insert(name, n.name.0.clone());
+            }
+        }
+    }
+    // The stubs: wires from a pin of this symbol to a free end or to a ground symbol of their own.
+    let own: Vec<Pt> = pins(next, sheet)
+        .into_iter()
+        .filter(|x| x.0.symbol == q.id)
+        .map(|x| x.1)
+        .collect();
+    let s = &next.sheets[&sheet];
+    let mut gone = vec![Item::Symbol(sheet, q.id)];
+    for (id, w) in &s.wires {
+        let (Some(a), Some(b)) = (w.path.first(), w.path.last()) else {
+            continue;
+        };
+        let far = match (own.contains(a), own.contains(b)) {
+            (true, false) => *b,
+            (false, true) => *a,
+            (true, true) => {
+                gone.push(Item::Wire(sheet, *id));
+                continue;
+            }
+            _ => continue,
+        };
+        let busy = s
+            .wires
+            .iter()
+            .any(|(k, o)| k != id && on_wire(far, &o.path));
+        let there: Vec<PinRef> = pins(next, sheet)
+            .into_iter()
+            .filter(|x| x.1 == far)
+            .map(|x| x.0)
+            .collect();
+        let grounds = there.iter().all(|r| {
+            s.symbols
+                .get(&r.symbol)
+                .is_some_and(|y| y.designator.starts_with("#PWR"))
+        });
+        gone.push(Item::Wire(sheet, *id));
+        if !busy && grounds {
+            gone.extend(there.into_iter().map(|r| Item::Symbol(sheet, r.symbol)));
+        }
+    }
+    step(next, "edit.delete", json!({"items": gone}))?;
+    let place = json!({"part": q.part, "designator": old.designator, "at": old.at, "sheet": sheet, "rot": old.rot, "value": q.value});
+    let mut out = step(next, "schematic.place", place)?;
+    let p = &**next;
+    let new = p
+        .symbols()
+        .find(|x| x.1.designator == old.designator)
+        .and_then(|x| p.parts.get(&x.1.part));
+    let new = new.ok_or_else(|| missing("part"))?.clone();
+    for key in q.nets.keys() {
+        if !new
+            .pins
+            .iter()
+            .any(|n| n.number == *key || n.name.eq_ignore_ascii_case(key))
+        {
+            let has: Vec<String> = new
+                .pins
+                .iter()
+                .take(100)
+                .map(|n| format!("{} {}", n.number, n.name))
+                .collect();
+            return Err(bad(
+                "nets",
+                format!("{} has no pin {key}; it has: {}", new.name, has.join(", ")),
+            ));
+        }
+    }
+    let mut open = Vec::new();
+    let mut joined: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for n in &new.pins {
+        let given = q.nets.iter().find(|(k, _)| **k == n.number);
+        let given = given.or_else(|| q.nets.iter().find(|(k, _)| k.eq_ignore_ascii_case(&n.name)));
+        match given
+            .map(|x| x.1)
+            .or_else(|| nets.get(&n.name.to_lowercase()))
+        {
+            Some(net) => joined
+                .entry(net.clone())
+                .or_default()
+                .push(format!("{}.{}", old.designator, n.number)),
+            None => open.push(format!("{} {}", n.number, n.name)),
+        }
+    }
+    for (name, pins) in &joined {
+        step(next, "schematic.net", json!({"name": name, "pins": pins}))?;
+    }
+    out["nets"] = json!(joined);
+    if !open.is_empty() {
+        out["open_pins"] = json!(open);
+    }
+    Ok(out)
 }
 
 fn view(p: &Arc<Project>, q: ViewP, access: &Access) -> Res<Value> {
@@ -169,7 +345,10 @@ fn view(p: &Arc<Project>, q: ViewP, access: &Access) -> Res<Value> {
                 // A finding says which sheet it is on only through what it is about.
                 findings.retain(|f| {
                     f.subjects.iter().any(|x| match x {
-                        Item::Symbol(s, _) | Item::Wire(s, _) | Item::Shape(s, _) | Item::Sheet(s, _) => *s == sheet,
+                        Item::Symbol(s, _)
+                        | Item::Wire(s, _)
+                        | Item::Shape(s, _)
+                        | Item::Sheet(s, _) => *s == sheet,
                         _ => false,
                     })
                 });
@@ -180,9 +359,15 @@ fn view(p: &Arc<Project>, q: ViewP, access: &Access) -> Res<Value> {
         What::Board => {
             let b = board(p)?;
             let mut p = Project::clone(p);
-            shot.open = cc_net::ratsnest(b).into_iter().map(|x| (x.1, x.2)).collect();
+            shot.open = cc_net::ratsnest(b)
+                .into_iter()
+                .map(|x| (x.1, x.2))
+                .collect();
             if !shot.open.is_empty() {
-                notes.push(format!("{} connections are not routed (magenta lines)", shot.open.len()));
+                notes.push(format!(
+                    "{} connections are not routed (magenta lines)",
+                    shot.open.len()
+                ));
             }
             if wanted {
                 findings = cc_drc::Drc::new(&p).check(&access.cancel);
@@ -190,7 +375,10 @@ fn view(p: &Arc<Project>, q: ViewP, access: &Access) -> Res<Value> {
             let marks = marks(&mut findings, &mut shot, &mut notes);
             let layers = q.layers.unwrap_or_else(|| {
                 let copper = b.layers.iter().filter(|l| l.kind == LayerKind::Copper);
-                copper.map(|l| l.id).chain([if q.back { B_SILK } else { F_SILK }]).collect()
+                copper
+                    .map(|l| l.id)
+                    .chain([if q.back { B_SILK } else { F_SILK }])
+                    .collect()
             });
             for z in p.board.iter_mut().flat_map(|b| b.zones.values_mut()) {
                 if z.filled_at.is_none() && !z.keepout && !z.fill.is_empty() {
@@ -206,19 +394,30 @@ fn view(p: &Arc<Project>, q: ViewP, access: &Access) -> Res<Value> {
     Ok(json!({"svg": svg.map_err(failed)?, "marks": marks, "notes": notes}))
 }
 /// Puts the findings that have a place into the picture and returns the text for each number.
-fn marks(findings: &mut Vec<Finding>, shot: &mut cc_fab::Shot, notes: &mut Vec<String>) -> Vec<String> {
+fn marks(
+    findings: &mut Vec<Finding>,
+    shot: &mut cc_fab::Shot,
+    notes: &mut Vec<String>,
+) -> Vec<String> {
     let inside = |q: Pt| {
         shot.region.is_none_or(|(a, b)| {
-            (a.x.min(b.x)..=a.x.max(b.x)).contains(&q.x) && (a.y.min(b.y)..=a.y.max(b.y)).contains(&q.y)
+            (a.x.min(b.x)..=a.x.max(b.x)).contains(&q.x)
+                && (a.y.min(b.y)..=a.y.max(b.y)).contains(&q.y)
         })
     };
     findings.retain(|f| f.at.is_some_and(inside));
     if findings.len() > MARKS {
-        notes.push(format!("Only the first {MARKS} of {} findings are marked", findings.len()));
+        notes.push(format!(
+            "Only the first {MARKS} of {} findings are marked",
+            findings.len()
+        ));
     }
     findings.truncate(MARKS);
     shot.marks = findings.iter().filter_map(|f| f.at).collect();
-    (1..).zip(&*findings).map(|(i, f)| format!("{i}: {}", f.message)).collect()
+    (1..)
+        .zip(&*findings)
+        .map(|(i, f)| format!("{i}: {}", f.message))
+        .collect()
 }
 
 /// Ids are 32 hex digits. Anything else in their place is taken as a name: a designator for a symbol or a footprint, the
@@ -226,9 +425,14 @@ fn marks(findings: &mut Vec<Finding>, shot: &mut cc_fab::Shot, notes: &mut Vec<S
 pub fn resolve(id: &str, v: &Value, p: &Project) -> Res<Option<Value>> {
     let is_name = |s: &str| s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit());
     let symbol = |field: &str, d: &str, one: bool| -> Res<(SheetId, SymbolId)> {
-        let mut own = p.sheets.iter().flat_map(|(k, s)| s.symbols.iter().map(move |y| (*k, y)));
+        let mut own = p
+            .sheets
+            .iter()
+            .flat_map(|(k, s)| s.symbols.iter().map(move |y| (*k, y)));
         let mut own = own.by_ref().filter(|(_, y)| y.1.designator == d);
-        let first = own.next().ok_or_else(|| bad(field, format!("No symbol is called {d}")))?;
+        let first = own
+            .next()
+            .ok_or_else(|| bad(field, format!("No symbol is called {d}")))?;
         if one && own.next().is_some() {
             let message = format!("{d} has several units; use the id of one, from project.inspect");
             return Err(bad(field, message));
@@ -240,6 +444,12 @@ pub fn resolve(id: &str, v: &Value, p: &Project) -> Res<Option<Value>> {
         let found = all.filter(|x| x.1.designator == d).map(|x| *x.0).next();
         found.ok_or_else(|| bad(field, format!("No footprint is called {d}; run board.update_from_schematic to add new parts to the board")))
     };
+    // Ground is net 0; its symbol says GND.
+    let own = p
+        .board
+        .iter()
+        .flat_map(|b| b.footprints.values().flat_map(|f| f.nets.values()));
+    let ground = !own.clone().any(|n| n.0 == "GND");
     let mut out = v.clone();
     let Some(o) = out.as_object_mut() else {
         return Ok(None);
@@ -249,23 +459,41 @@ pub fn resolve(id: &str, v: &Value, p: &Project) -> Res<Option<Value>> {
         let name = value.as_str().filter(|s| is_name(s)).map(str::to_owned);
         let new = match (key.as_str(), name) {
             ("id", Some(d)) => match id {
-                "schematic.move" | "schematic.rotate" | "schematic.mirror" | "schematic.set_unit" => {
+                "schematic.move" | "schematic.rotate" | "schematic.mirror"
+                | "schematic.set_unit" => {
                     json!(symbol("id", &d, true)?.1)
                 }
-                "schematic.set_field" | "schematic.set_model" => json!(symbol("id", &d, false)?.1),
+                "schematic.set_field" | "schematic.set_model" | "schematic.swap" => {
+                    json!(symbol("id", &d, false)?.1)
+                }
                 "board.move" | "board.rotate" | "board.flip" => json!(footprint("id", &d)?),
-                _ if id.starts_with("variant.") => match p.variants.iter().find(|x| x.1.name == d) {
-                    Some((k, _)) => json!(k),
-                    None => return Err(bad("id", format!("No variant is called {d}"))),
-                },
+                _ if id.starts_with("variant.") => {
+                    match p.variants.iter().find(|x| x.1.name == d) {
+                        Some((k, _)) => json!(k),
+                        None => return Err(bad("id", format!("No variant is called {d}"))),
+                    }
+                }
                 _ => continue,
             },
             ("sheet" | "parent", Some(d)) => match p.sheets.iter().find(|x| x.1.name == d) {
                 Some((k, _)) => json!(k),
                 None => return Err(bad(key, format!("No sheet is called {d}"))),
             },
+            ("net", Some(n)) if n == "GND" && ground => json!("0"),
+            ("nets", None) if ground => {
+                let Some(list) = value.as_array() else {
+                    continue;
+                };
+                json!(
+                    list.iter()
+                        .map(|n| if n == "GND" { json!("0") } else { n.clone() })
+                        .collect::<Vec<_>>()
+                )
+            }
             ("ids" | "symbols", None) => {
-                let Some(list) = value.as_array() else { continue };
+                let Some(list) = value.as_array() else {
+                    continue;
+                };
                 let one = |x: &Value| match x.as_str().filter(|s| is_name(s)) {
                     Some(d) => Ok(json!(symbol(key, d, false)?.1)),
                     None => Ok(x.clone()),
@@ -273,7 +501,9 @@ pub fn resolve(id: &str, v: &Value, p: &Project) -> Res<Option<Value>> {
                 json!(list.iter().map(one).collect::<Res<Vec<_>>>()?)
             }
             ("items", None) => {
-                let Some(list) = value.as_array() else { continue };
+                let Some(list) = value.as_array() else {
+                    continue;
+                };
                 let one = |x: &Value| {
                     let text = |k: &str| x[k].as_str().filter(|s| is_name(s));
                     Ok(match (text("Symbol"), text("Footprint")) {
