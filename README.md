@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-67ac09" alt="Licence: MIT OR Apache-2.0">
 </p>
 
-![PCB workspace with an autorouted board and a ground pour](docs/images/pcb.png)
+![A four-layer USB microcontroller board in the PCB workspace](docs/images/pcb.png)
 
 > [!WARNING]
 > CircuitCraft is an early version. Before you order a board, open its output files in an independent viewer and check
@@ -37,9 +37,9 @@
 
 | Schematic | Simulation |
 |---|---|
-| ![Schematic workspace](docs/images/schematic.png) | ![Transient simulation of a diode clipper](docs/images/simulate.png) |
+| ![Choosing a footprint for a part in the schematic](docs/images/schematic.png) | ![DC sweep of a diode clipper with cursors](docs/images/simulate.png) |
 
-![3D view of the board](docs/images/board3d.png)
+![3D view of the same board with the real bodies of its parts](docs/images/board3d.png)
 
 ## Getting started
 
