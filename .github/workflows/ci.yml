@@ -14,6 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   check:
@@ -39,8 +40,10 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          /c/msys64/usr/bin/pacman.exe -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-ngspice
-          echo 'NGSPICE_PATH=C:\msys64\ucrt64\bin\ngspice_con.exe' >> "$GITHUB_ENV"
+          curl -fsSL --retry 5 --retry-all-errors -o ngspice.7z https://sourceforge.net/projects/ngspice/files/ng-spice-rework/47/ngspice-47_64.7z/download
+          echo '59225971bd68cdd1199443649aa4615a9e6d684933f205ab49006a3942518f5a  ngspice.7z' | sha256sum -c
+          7z x -o/c/ ngspice.7z > /dev/null && rm ngspice.7z
+          echo 'NGSPICE_PATH=C:\Spice64\bin\ngspice_con.exe' >> "$GITHUB_ENV"
       # The channel and the components of rust-toolchain.toml.
       - name: Install the Rust toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy

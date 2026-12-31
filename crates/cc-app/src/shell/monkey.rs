@@ -352,6 +352,7 @@ fn play(seed: u64, steps: usize, home: &std::path::Path, loud: bool) {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "its harmless `open` is made the Unix way")]
 fn random_hands_break_nothing() {
     if let Some(home) = std::env::var_os("CC_MONKEY_HOME") {
         let plan = std::env::var("CC_MONKEY").ok();
