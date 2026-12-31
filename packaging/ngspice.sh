@@ -32,7 +32,10 @@ case $(uname -s) in
     flags="$flags $link"
     ;;
   Linux) link="-static-libgcc -static-libstdc++" ;;
-  *) link=-static ;;
+  *)
+    # As a part of the compiler's name: libtool keeps a -static in LDFLAGS for itself.
+    export CC="gcc -static" CXX="g++ -static"
+    ;;
 esac
 cd "$work/build"
 "$work/ngspice-$version/configure" --without-x --with-readline=no --with-editline=no \
@@ -69,6 +72,16 @@ done
   echo
   cat "$work/ngspice-$version/COPYING"
 } > "$out/LICENSE.txt"
+# Every library it needs must be part of the system.
+case $(uname -s) in
+  Darwin) needs=$(otool -L "$out/bin/ngspice" "$models"/*.cm | grep '^	' | grep -vE '^	/(usr/lib|System)/' || true) ;;
+  Linux) needs=$(ldd "$out/bin/ngspice" "$models"/*.cm | grep '=>' | grep -vE 'lib(c|m|dl|pthread|rt)\.so' || true) ;;
+  *)
+    needs=$(objdump -p "$out/bin/ngspice.exe" "$models"/*.cm | sed -n 's/.*DLL Name: //p' | sort -u |
+      grep -viE '^(api-ms-win-|kernel32|user32|shlwapi|shell32|advapi32|psapi|ws2_32|msvcrt|ucrtbase|gdi32|ngspice)' || true)
+    ;;
+esac
+[ -z "$needs" ] || { echo "ngspice needs more than the system has: $needs" >&2; exit 1; }
 cd "$root"
 rm -r "$work"
 du -sh "$out"
