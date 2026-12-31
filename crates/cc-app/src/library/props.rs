@@ -3,6 +3,7 @@ use super::draft::{self, Array, Order, Sel};
 use super::wizard::{self, Family, Wizard};
 use super::{Library, Panel, Tool, apply, attach, import, read_models};
 use crate::parts_panel::{chooser, field, web};
+use crate::pick::{Pick, browse};
 use crate::state::AppState;
 use cc_look::Tokens;
 use cc_model::*;
@@ -566,6 +567,8 @@ fn import_form(ui: &mut Ui, s: &mut AppState, mut path: String) {
             "Reads the parts of a .kicad_sym file, or one .kicad_mod footprint, into this project.",
         );
         text_row(ui, "Path", &mut path);
+        let kinds = Pick::File("KiCad libraries", &["kicad_sym", "kicad_mod"]);
+        browse(ui, s, kinds, &mut path);
         done = finish(ui, "Import");
     });
     s.library.panel = match done {
@@ -586,6 +589,10 @@ fn models_form(ui: &mut Ui, s: &mut AppState, mut path: String, mut found: Vec<(
             found.clear();
         }
         done = finish(ui, "Read models");
+        if browse(ui, s, crate::pick::SPICE, &mut path) {
+            found.clear();
+            done = Some(true);
+        }
     });
     if !found.is_empty() {
         dock::title(ui, "Models", Some(found.len()));

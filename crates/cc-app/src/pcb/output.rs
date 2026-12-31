@@ -180,7 +180,8 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
         } else {
             form.folder.clone()
         };
-        if forms::text_row(ui, "Folder", &mut text) {
+        let typed = forms::text_row(ui, "Folder", &mut text);
+        if crate::pick::browse(ui, s, crate::pick::Pick::Folder, &mut text) || typed {
             form.folder = if text == own { String::new() } else { text };
             form.problem = None;
         }

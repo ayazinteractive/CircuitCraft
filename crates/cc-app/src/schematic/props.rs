@@ -624,7 +624,9 @@ fn simulation(ui: &mut Ui, s: &mut AppState, c: &mut Props, id: SymbolId, part: 
 }
 /// The file and the models in it. `true` once one is attached.
 fn choose(ui: &mut Ui, s: &mut AppState, m: &mut Models, id: SymbolId) -> bool {
-    if forms::text_row(ui, "SPICE file", &mut m.path) && !m.path.trim().is_empty() {
+    let typed = forms::text_row(ui, "SPICE file", &mut m.path);
+    let chosen = crate::pick::browse(ui, s, crate::pick::SPICE, &mut m.path);
+    if (typed || chosen) && !m.path.trim().is_empty() {
         let v = s.run("library.spice_models", json!({"path": m.path.trim()}));
         let empty = v.as_ref().is_some_and(|v| v["models"] == json!([]));
         m.found = v
@@ -637,7 +639,7 @@ fn choose(ui: &mut Ui, s: &mut AppState, m: &mut Models, id: SymbolId) -> bool {
     if m.found.is_empty() {
         dock::empty(
             ui,
-            "Type the path of a .lib, .mod or .cir file and press Enter.",
+            "Choose a .lib, .mod or .cir file, or type its path and press Enter.",
             None,
         );
     }

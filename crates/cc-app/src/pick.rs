@@ -32,3 +32,24 @@ pub fn native(pick: Pick, start: &Path) -> Option<PathBuf> {
         Pick::File(kind, extensions) => dialog.add_filter(kind, extensions).pick_file(),
     }
 }
+
+/// A button that puts the chosen path into the field above it. Not drawn where there are no dialogs.
+pub fn browse(
+    ui: &mut egui::Ui,
+    s: &crate::state::AppState,
+    pick: Pick,
+    path: &mut String,
+) -> bool {
+    let chosen = (s.picker.is_some() && cc_ui::forms::push_button(ui, "Browse…", false))
+        .then(|| s.pick(pick))
+        .flatten();
+    let done = chosen.is_some();
+    if let Some(p) = chosen {
+        *path = p.to_string_lossy().into_owned();
+    }
+    done
+}
+pub const SPICE: Pick = Pick::File(
+    "SPICE models",
+    &["lib", "mod", "cir", "sub", "sp", "spi", "txt"],
+);
