@@ -1,6 +1,6 @@
 //! ngspice deck, process and results.
 use cc_model::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
@@ -19,8 +19,8 @@ pub struct RunData {
     pub log: Vec<String>,
 }
 
-/// Comment lines in the deck that carry pin names and skipped parts.
-const PINS: &str = "* cc:pins ";
+/// Comment lines in the deck: "<result name> <sign> <our name>" (no name: hide the result) and skipped parts.
+const VECTOR: &str = "* cc:vector ";
 const SKIPPED: &str = "* cc:no-model ";
 
 fn program() -> OsString {
@@ -54,10 +54,23 @@ fn finding(code: &str, message: String, at: Option<Pt>, subjects: Vec<Item>) -> 
 
 /// Can it be written as one word without breaking ngspice syntax?
 fn is_word(s: &str) -> bool {
+    // ngspice turns every other character into "_".
     !s.is_empty()
+        && s.is_ascii()
         && !s
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || "()=,;$'\"{}[]".contains(c))
+}
+
+/// Net name as a node name; "." is left out because ngspice uses it for nodes inside subcircuits.
+fn node_name(net: &str) -> String {
+    net.chars()
+        .map(|c| match c {
+            '+' | '-' => c,
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '_',
+        })
+        .collect()
 }
 
 /// R/C/L value: in ngspice M means milli and "4k7" reads as 4k; both are fixed here.
@@ -92,31 +105,40 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
     let (nets, _) = cc_net::extract(p);
     let mut errors = Vec::new();
     let mut node_of: BTreeMap<(SheetId, PinRef), String> = BTreeMap::new();
-    let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    for net in &nets {
-        let raw = &net.name.0;
-        let name = if net.is_ground { "0" } else { raw.as_str() };
-        let lower = name.to_lowercase();
-        // ngspice ignores case and treats "gnd" as ground: this would be a silent short.
-        let clash = seen
-            .insert(lower.clone(), name.into())
-            .is_some_and(|o| o != name);
-        if !is_word(name) || clash || (!net.is_ground && (lower == "gnd" || lower == "0")) {
-            errors.push(finding(
-                "spice.net_name",
-                format!(
-                    "Net name \"{raw}\" cannot be used in simulation or clashes with another net; rename it"
-                ),
-                None,
-                vec![Item::Net(net.name.clone())],
-            ));
-        }
+    let mut lines = Vec::new();
+    // ngspice ignores case and treats "gnd" as ground: this would be a silent short.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut taken: HashSet<String> = ["0".to_string(), "gnd".to_string()].into();
+    // Names ngspice can take as they are go first, so nothing else takes them.
+    let mut order: Vec<_> = nets.iter().collect();
+    order.sort_by_key(|n| node_name(&n.name.0) != n.name.0);
+    for net in order {
+        let raw = net.name.0.replace(char::is_control, " ");
+        let lower = raw.to_lowercase();
+        let node = if net.is_ground {
+            "0".to_string()
+        } else {
+            if raw.trim().is_empty() || lower == "gnd" || lower == "0" || !seen.insert(lower) {
+                errors.push(finding(
+                    "spice.net_name",
+                    format!(
+                        "Net name \"{raw}\" cannot be used in simulation or clashes with another net; rename it"
+                    ),
+                    None,
+                    vec![Item::Net(net.name.clone())],
+                ));
+            }
+            let node = cc_net::unique_name(&node_name(&raw), &mut taken);
+            if node != raw {
+                lines.push(format!("{VECTOR}v({node}) + v({raw})"));
+            }
+            node
+        };
         for pin in &net.pins {
-            node_of.insert(pin.clone(), name.into());
+            node_of.insert(pin.clone(), node.clone());
         }
     }
 
-    let mut lines = Vec::new();
     let mut cards = BTreeSet::new();
     let mut names = BTreeSet::new();
     for (sid, sheet) in &p.sheets {
@@ -147,42 +169,56 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                 Some(c) if c.eq_ignore_ascii_case(&el) => d.clone(),
                 _ => format!("{el}{d}"),
             };
-            if !is_word(d) || !el.is_ascii_alphabetic() || !names.insert(name.to_lowercase()) {
+            let lower = name.to_lowercase();
+            // "vpin." is ours: the 0 V sources that measure pin currents.
+            if !is_word(d)
+                || !el.is_ascii_alphabetic()
+                || lower.starts_with("vpin.")
+                || !names.insert(lower.clone())
+            {
                 fail(
                     "spice.designator",
                     format!("\"{d}\": designator is invalid or used twice"),
                 );
                 continue;
             }
+            // (pin number, net, node of the part)
+            let mut pins: Vec<(String, String, String)> = Vec::new();
             let mut line = name.clone();
-            let mut pins = Vec::new();
             for n in &model.nodes {
-                let want = n.strip_prefix('@').unwrap_or(n);
-                let node = if n == "0" {
-                    Some("0")
-                } else {
-                    let pin = part
-                        .pins
-                        .iter()
-                        .find(|p| p.number == want)
-                        .or_else(|| part.pins.iter().find(|p| p.name == want));
-                    let number = pin.map_or(want, |p| &p.number).to_string();
-                    node_of
-                        .get(&(
-                            *sid,
-                            PinRef {
-                                symbol: *id,
-                                pin: number,
-                            },
-                        ))
-                        .map(String::as_str)
-                };
-                let Some(node) = node else {
-                    fail("spice.pin", format!("{d}: pin {want} is not connected"));
+                if n == "0" {
+                    line += " 0";
                     continue;
+                }
+                let want = n.strip_prefix('@').unwrap_or(n);
+                let pin = part
+                    .pins
+                    .iter()
+                    .find(|p| p.number == want)
+                    .or_else(|| part.pins.iter().find(|p| p.name == want));
+                let pin = pin.map_or(want, |p| &p.number).to_string();
+                let node = match pins.iter().find(|p| p.0 == pin) {
+                    Some(p) => p.2.clone(),
+                    None => {
+                        let at = PinRef {
+                            symbol: *id,
+                            pin: pin.clone(),
+                        };
+                        let Some(net) = node_of.get(&(*sid, at)) else {
+                            fail("spice.pin", format!("{d}: pin {want} is not connected"));
+                            continue;
+                        };
+                        // The second pin of a two-pin part needs no meter: its current is the opposite one.
+                        let node = if pins.len() == 1 && model.nodes.len() == 2 {
+                            net.clone()
+                        } else {
+                            format!("pin.{lower}.{}", pins.len())
+                        };
+                        pins.push((pin, net.clone(), node.clone()));
+                        node
+                    }
                 };
                 line = format!("{line} {node}");
-                pins.push(want.to_string());
             }
             let card = model
                 .card
@@ -213,8 +249,18 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                 }
             };
             lines.push(format!("{line} {value}"));
-            if pins.iter().all(|p| is_word(p)) {
-                lines.push(format!("{PINS}{name} {d} {}", pins.join(" ")));
+            // A 0 V source in series with a pin measures the current into it. Device currents of ngspice are not
+            // usable: they are zero in AC, inverted for PMOS and missing for subcircuits.
+            lines.push(format!("{VECTOR}i({lower}) +"));
+            for (i, (pin, net, node)) in pins.iter().enumerate() {
+                let pin = pin.replace(char::is_control, " ");
+                if net == node {
+                    lines.push(format!("{VECTOR}i(vpin.{lower}.0) - i({d}.{pin})"));
+                } else {
+                    lines.push(format!("Vpin.{lower}.{i} {net} {node} 0"));
+                    lines.push(format!("{VECTOR}i(vpin.{lower}.{i}) + i({d}.{pin})"));
+                    lines.push(format!("{VECTOR}v({node}) +"));
+                }
             }
         }
     }
@@ -247,7 +293,12 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
             to,
             step,
         } => {
-            if !names.contains(&source.to_lowercase()) {
+            // "SUP1" with a V model is called "VSUP1" in the deck.
+            let source = source.trim().to_lowercase();
+            let found = [source.clone(), format!("v{source}"), format!("i{source}")]
+                .into_iter()
+                .find(|n| names.contains(n));
+            if found.is_none() {
                 errors.push(finding(
                     "spice.source",
                     format!("Source \"{source}\" is not in the schematic"),
@@ -255,7 +306,17 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
                     vec![],
                 ));
             }
-            format!(".dc {source} {from:e} {to:e} {step:e}")
+            if ![*from, *to, *step].iter().all(|v| v.is_finite()) || *step == 0.0 {
+                errors.push(finding(
+                    "spice.sweep",
+                    "DC sweep needs a start, an end and a step other than 0".into(),
+                    None,
+                    vec![],
+                ));
+            }
+            // A step with the wrong sign gives no points at all.
+            let step = step.abs().copysign(to - from);
+            format!(".dc {} {from:e} {to:e} {step:e}", found.unwrap_or(source))
         }
     };
     if !errors.is_empty() {
@@ -264,7 +325,7 @@ pub fn deck(p: &Project, a: &Analysis) -> Result<String, Vec<Finding>> {
     let mut out = vec!["* CircuitCraft".to_string()];
     out.extend(lines);
     out.extend(cards);
-    out.extend([".options savecurrents".into(), analysis, ".end".into()]);
+    out.extend([analysis, ".end".into()]);
     let out = out.join("\n") + "\n";
     match forbidden(&out) {
         Some(l) => Err(vec![finding(
@@ -308,17 +369,19 @@ pub fn run(deck: &str, cancel: &Cancel) -> Result<RunData, String> {
 fn run_in(dir: &Path, deck: &str, cancel: &Cancel) -> Result<RunData, String> {
     let io = |e: std::io::Error| format!("Simulation file: {e}");
     let mut text = String::new();
-    let mut pins = BTreeMap::new();
+    let mut names: raw::Names = BTreeMap::new();
     let mut log = Vec::new();
     for line in deck.lines() {
         let word = line.trim().to_ascii_lowercase();
         if word == ".end" || word.starts_with(".print") || word.starts_with(".plot") {
             continue;
         }
-        if let Some(rest) = line.strip_prefix(PINS) {
-            let mut w = rest.split(' ').map(String::from);
-            if let (Some(el), Some(part)) = (w.next(), w.next()) {
-                pins.insert(el.to_lowercase(), (part, w.collect::<Vec<_>>()));
+        if let Some(rest) = line.strip_prefix(VECTOR) {
+            let mut w = rest.splitn(3, ' ');
+            if let (Some(vector), Some(sign)) = (w.next(), w.next()) {
+                let shown = names.entry(vector.to_lowercase()).or_default();
+                let sign = if sign == "-" { -1.0 } else { 1.0 };
+                shown.extend(w.next().map(|n| (n.to_lowercase(), sign)));
             }
         } else if let Some(d) = line.strip_prefix(SKIPPED) {
             log.push(format!("warning: {d} has no simulation model, skipped"));
@@ -361,7 +424,7 @@ fn run_in(dir: &Path, deck: &str, cancel: &Cancel) -> Result<RunData, String> {
     }
     let bytes =
         fs::read(dir.join("out.raw")).map_err(|_| failed("ngspice produced no result".into()))?;
-    let mut data = raw::parse(&bytes, &pins).map_err(failed)?;
+    let mut data = raw::parse(&bytes, &names).map_err(failed)?;
     data.log = log;
     Ok(data)
 }
@@ -374,9 +437,12 @@ mod tests {
     }
     #[test]
     fn divider_op() {
-        let d = "t\nV1 in 0 5\nR1 in out 1k\n* cc:pins R1 R1 1 2\nR2 out 0 1k\n.options savecurrents\n.op\n.end\n";
+        let d = "t\nV1 in 0 5\nVm in a 0\nR1 a b_c 1k\nR2 b_c 0 1k\n\
+                 * cc:vector i(vm) + i(R1.1)\n* cc:vector i(vm) - i(R1.2)\n* cc:vector v(b_c) + v(B/c)\n\
+                 * cc:vector v(a) +\n.op\n.end\n";
         let r = run(d, &Cancel::default()).unwrap();
-        near(r.vectors["v(out)"][0], 2.5, 1e-6);
+        near(r.vectors["v(b/c)"][0], 2.5, 1e-6);
+        assert!(!r.vectors.contains_key("v(a)"));
         near(r.vectors["i(r1.1)"][0], 2.5e-3, 1e-8);
         near(r.vectors["i(r1.2)"][0], -2.5e-3, 1e-8);
         assert_eq!((r.axis.as_str(), r.x.len()), ("op", 1));
@@ -462,5 +528,224 @@ mod tests {
         let r = run(&d, &Cancel::default()).unwrap();
         println!("{d}\n{:?}", r.vectors);
         assert!(r.vectors.keys().any(|k| k.starts_with("i(r1.")));
+    }
+
+    type Row<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+    /// Every pin gets a short labelled wire. Row: part, designator, value, (pin, net).
+    fn circuit(rows: &[Row]) -> Project {
+        let mut sheet = Sheet::default();
+        let mut p = Project {
+            root: SheetId(1),
+            ..Project::default()
+        };
+        for (i, (part, designator, value, nets)) in rows.iter().enumerate() {
+            let mut lib = samples::parts()
+                .into_iter()
+                .find(|x| x.name == part.replace("PMOS", "NMOS"))
+                .unwrap();
+            if *part == "PMOS" {
+                let card = ".model PM PMOS(LEVEL=1 VTO=-2 KP=0.02)";
+                lib.spice.as_mut().unwrap().card = Some(card.into());
+            }
+            let at = Pt::mm(100.0 * i as f64, 0.0);
+            for (pin, net) in *nets {
+                let q = at + lib.pins.iter().find(|x| x.number == *pin).unwrap().at;
+                let wire = Wire {
+                    path: vec![q, q + Pt::new(7, 7)],
+                    from: None,
+                    to: None,
+                    net_name: Some(net.to_string()),
+                };
+                sheet.wires.insert(WireId(sheet.wires.len() as u128), wire);
+            }
+            let symbol = Symbol {
+                part: samples::part_id(part),
+                designator: designator.to_string(),
+                at,
+                rot: Angle(0),
+                mirror: false,
+                fields: BTreeMap::from([("value".into(), value.to_string())]),
+                spice_override: None,
+            };
+            sheet.symbols.insert(SymbolId(i as u128), symbol);
+            p.parts.insert(samples::part_id(part), lib);
+        }
+        p.sheets.insert(SheetId(1), sheet);
+        p
+    }
+    fn solve(p: &Project, a: &Analysis) -> RunData {
+        let d = deck(p, a).unwrap();
+        run(&d, &Cancel::default()).unwrap_or_else(|e| panic!("{e}\n{d}"))
+    }
+
+    #[test]
+    fn transistor_and_subcircuit_currents() {
+        let p = circuit(&[
+            ("V", "V1", "5", &[("1", "vcc"), ("2", "0")]),
+            ("V", "V2", "3", &[("1", "g"), ("2", "0")]),
+            ("R", "R1", "100k", &[("1", "vcc"), ("2", "b")]),
+            ("R", "R2", "1k", &[("1", "vcc"), ("2", "c")]),
+            ("2N3904", "Q1", "", &[("1", "b"), ("2", "0"), ("3", "c")]),
+            (
+                "2N3906",
+                "Q2",
+                "",
+                &[("1", "pb"), ("2", "vcc"), ("3", "pc")],
+            ),
+            ("R", "R3", "100k", &[("1", "pb"), ("2", "0")]),
+            ("R", "R4", "100", &[("1", "pc"), ("2", "0")]),
+            ("NMOS", "M1", "", &[("1", "g"), ("2", "0"), ("3", "d")]),
+            ("R", "R5", "1k", &[("1", "vcc"), ("2", "d")]),
+            ("PMOS", "M2", "", &[("1", "0"), ("2", "vcc"), ("3", "pd")]),
+            ("R", "R6", "1k", &[("1", "pd"), ("2", "0")]),
+            (
+                "OPAMP",
+                "U1",
+                "",
+                &[("3", "g"), ("2", "o"), ("7", "vcc"), ("4", "0"), ("6", "o")],
+            ),
+            ("R", "R7", "1k", &[("1", "o"), ("2", "0")]),
+            ("I", "I1", "1m", &[("1", "0"), ("2", "i")]),
+            ("R", "R8", "1k", &[("1", "i"), ("2", "0")]),
+        ]);
+        let r = solve(&p, &Analysis::Op);
+        let i = |k: &str| r.vectors[&format!("i({k})")][0];
+        // The resistor on the same net gives the expected value and sign: the currents of a net add up to zero.
+        for (pin, resistor) in [
+            ("q1.1", "r1.2"),
+            ("q1.3", "r2.2"),
+            ("q2.1", "r3.1"),
+            ("q2.3", "r4.1"),
+            ("m1.3", "r5.2"),
+            ("m2.3", "r6.1"),
+            ("i1.2", "r8.1"),
+        ] {
+            assert!(i(resistor).abs() > 1e-5, "{resistor} carries no current");
+            near(i(pin), -i(resistor), 1e-8);
+        }
+        for (d, positive) in [("q1", "3"), ("q2", "2"), ("m1", "3"), ("m2", "2")] {
+            near(
+                i(&format!("{d}.1")) + i(&format!("{d}.2")) + i(&format!("{d}.3")),
+                0.0,
+                1e-9,
+            );
+            assert!(
+                i(&format!("{d}.{positive}")) > 1e-4,
+                "{d} conducts from {positive}"
+            );
+        }
+        near(i("r8.1"), 1e-3, 1e-9);
+        near(i("u1.6") + i("u1.2"), -i("r7.1"), 1e-9);
+        assert!(i("u1.6") < -2e-3, "the output delivers current");
+        assert!(
+            r.vectors.keys().all(|k| !k.contains("pin.")),
+            "{:?}",
+            r.vectors.keys()
+        );
+    }
+    #[test]
+    fn dc_sweep_and_signs() {
+        let p = circuit(&[
+            ("V", "V1", "5", &[("1", "vcc"), ("2", "0")]),
+            ("V", "SUP", "0", &[("1", "g"), ("2", "0")]),
+            ("NMOS", "M1", "", &[("1", "g"), ("2", "0"), ("3", "d")]),
+            ("R", "R1", "1", &[("1", "vcc"), ("2", "d")]),
+        ]);
+        let sweep = |source: &str, step| Analysis::DcSweep {
+            source: source.into(),
+            from: 0.0,
+            to: 3.0,
+            step,
+        };
+        let r = solve(&p, &sweep("SUP", 0.5));
+        assert_eq!(r.x, [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]);
+        near(r.vectors["v(g)"][5], 2.5, 1e-9);
+        // Level 1 in saturation: KP/2 (Vgs - VTO)^2 (1 + LAMBDA Vds).
+        for (n, vgs) in [(0, 0.0), (5, 2.5), (6, 3.0f64)] {
+            let vds = r.vectors["v(d)"][n];
+            let id = 0.1 * (vgs - 2.1).max(0.0).powi(2) * (1.0 + 0.01 * vds);
+            near(r.vectors["i(m1.3)"][n], id, 1e-6);
+            near(r.vectors["i(m1.2)"][n], -id, 1e-6);
+        }
+        assert_eq!(solve(&p, &sweep("vsup", -0.5)).x.len(), 7);
+        for (a, code) in [
+            (sweep("SUP", 0.0), "spice.sweep"),
+            (sweep("V9", 1.0), "spice.source"),
+        ] {
+            assert_eq!(deck(&p, &a).unwrap_err()[0].code, code);
+        }
+    }
+    #[test]
+    fn ac_currents() {
+        let mut p = circuit(&[
+            ("V", "V1", "0", &[("1", "in"), ("2", "0")]),
+            ("R", "R1", "1k", &[("1", "in"), ("2", "out")]),
+            ("C", "C1", "1u", &[("1", "out"), ("2", "0")]),
+        ]);
+        let s = p.sheets.get_mut(&SheetId(1)).unwrap();
+        s.symbols.get_mut(&SymbolId(0)).unwrap().spice_override = Some("0 AC 1".into());
+        let f = 1.0 / (2.0 * std::f64::consts::PI * 1e-3);
+        let a = Analysis::Ac {
+            points_per_decade: 1,
+            from_hz: f,
+            to_hz: f,
+        };
+        let r = solve(&p, &a);
+        near(r.vectors["i(r1.1)"][0], 1e-3 * 0.5f64.sqrt(), 1e-9);
+        near(r.phase["i(r1.1)"][0], 45.0, 1e-3);
+        near(r.phase["i(c1.2)"][0], -135.0, 1e-3);
+    }
+    #[test]
+    fn odd_net_names_survive() {
+        let nets = [
+            "Amp/out",
+            "Amp_out",
+            "Amp.out",
+            "+5V",
+            "my net",
+            "çıkış",
+            "xu1.y",
+            "a=b",
+        ];
+        let mut rows: Vec<Row> = vec![];
+        let names: Vec<_> = (0..nets.len()).map(|i| format!("R{i}")).collect();
+        let pins: Vec<_> = (0..nets.len())
+            .map(|i| {
+                [
+                    ("1", nets[i]),
+                    ("2", nets.get(i + 1).copied().unwrap_or("0")),
+                ]
+            })
+            .collect();
+        for i in 0..nets.len() {
+            rows.push(("R", &names[i], "1k", &pins[i]));
+        }
+        rows.push(("V", "V1", "8", &[("1", "Amp/out"), ("2", "0")]));
+        let p = circuit(&rows);
+        let r = solve(&p, &Analysis::Op);
+        for (i, n) in nets.iter().enumerate() {
+            near(
+                r.vectors[&format!("v({})", n.to_lowercase())][0],
+                8.0 - i as f64,
+                1e-6,
+            );
+        }
+        assert_eq!(
+            r.vectors.keys().filter(|k| k.starts_with("v(")).count(),
+            nets.len()
+        );
+        let d = deck(&p, &Analysis::Op).unwrap();
+        assert!(
+            d.contains("Vpin.r1.0 Amp_out ") && d.contains("Vpin.r0.0 Amp_out_2 "),
+            "{d}"
+        );
+        // Names that differ only in case would share one result.
+        let p = circuit(&[("V", "V1", "5", &[("1", "Out"), ("2", "out")])]);
+        assert!(
+            deck(&p, &Analysis::Op)
+                .unwrap_err()
+                .iter()
+                .any(|f| f.code == "spice.net_name")
+        );
     }
 }

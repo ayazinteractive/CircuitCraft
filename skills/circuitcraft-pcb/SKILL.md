@@ -1,0 +1,70 @@
+---
+name: circuitcraft-pcb
+description: Lay out a board in CircuitCraft over MCP - placement, rules, routing, copper pours and export.
+---
+# Laying out a board
+
+Each line in a code block is one tool call: the tool, then its arguments. `$name = ` keeps the `id` from the reply;
+replace `"$name"` with that id in later calls. The examples use the sample project, whose ids are fixed.
+
+Lengths are integers in nm (1 mm = 1000000) and y points **down**. Layers: `0` is the front copper, `31` the back copper.
+
+## Transfer and placement
+
+`board.update_from_schematic` adds, removes and renames footprints to match the schematic. New footprints land to the right of
+the board; move them inside the outline. Run it again after every schematic change and read `changes`.
+
+```
+call_command {"id": "project.sample"}
+call_command {"id": "board.update_from_schematic"}
+call_command {"id": "board.outline", "params": {"width": 50000000, "height": 30000000}}
+inspect_project {"limit": 20}
+call_command {"id": "board.move", "params": {"id": "00000000000000000000000000000004", "to": {"x": 38000000, "y": 15000000}}}
+call_command {"id": "board.rotate", "params": {"id": "00000000000000000000000000000004"}}
+```
+
+## Rules before copper
+
+`rule.set` limits all nets, an area, a net or a pair; `class.set` limits a list of nets. Priority: pair, net, class, area,
+all, built-in default. `width` is `[min, preferred, max]`, `via` is `[size, drill]`. Call them again with `id` to change one.
+
+```
+$power = call_command {"id": "class.set", "params": {"name": "Power", "nets": ["in"], "limits": {"width": [300000, 400000, 1000000]}}}
+$all = call_command {"id": "rule.set", "params": {"name": "Spacing", "scope": "All", "limits": {"clearance": 200000}}}
+call_command {"id": "class.set", "params": {"id": "$power", "name": "Power", "nets": ["in", "0"], "limits": {"width": [300000, 400000, 1000000]}}}
+```
+
+## Routing
+
+Route by hand what matters, then let `autoroute` do the rest. Read `failed` in its reply: it lists the nets it could not finish.
+
+```
+autoroute {"seed": 1}
+call_command {"id": "route.via", "params": {"at": {"x": 3000000, "y": 26000000}, "net": "0"}}
+```
+
+| Command | Parameters | Use |
+|---|---|---|
+| `route.track` | `layer, net, path, width?` | Lay copper exactly as given, without checking the rules |
+| `route.push` | `layer, net, path, width?` | Lay a track and shove unlocked tracks and vias away |
+| `route.pair` | `a, b, layer, path` | Two nets side by side along a centre line |
+| `route.tune` | `net, length` | Lengthen a routed net with meanders |
+| `route.unroute` | none | Remove all unlocked tracks and vias |
+
+`route.push`, `route.pair` and `route.tune` change nothing when they cannot keep the rules; they fail with `no_route`.
+
+## Pour, check, export
+
+A pour covers the whole board. Any copper edit makes the fills stale, so fill last, then check.
+
+```
+$ground = call_command {"id": "pour.create", "params": {"net": "0", "layer": 31}}
+call_command {"id": "pour.fill"}
+call_command {"id": "drc.run"}
+call_command {"id": "export.bom"}
+call_command {"id": "export.gerber", "params": {"path": "out/gerber"}}
+call_command {"id": "export.kicad_pcb", "params": {"path": "out/board.kicad_pcb"}}
+call_command {"id": "project.save", "params": {"path": "out/project"}}
+```
+
+Writing over existing files fails with `exists`; pass `"overwrite": true` only when the user wants that.

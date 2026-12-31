@@ -28,11 +28,18 @@ pub struct AppState {
     pub board: cc_canvas::board::State,
     pub sim: crate::simulate::Sim,
     pub chat: crate::chat::Chat,
+    pub board3d: cc_canvas::board3d::State,
+    pub library: crate::library::Library,
+    pub prefs: crate::prefs::Prefs,
     pub notice: Option<String>,
     pub work: Option<Work>,
     /// The folder the project is saved in; none if it was never saved.
     pub path: Option<std::path::PathBuf>,
     pub saved_revision: u64,
+    /// The assistant's changes since the last prompt: undo depth before them, revision after them.
+    turn: Option<(usize, u64)>,
+    /// What the user was last warned about losing: the action, the revision and the part drafts.
+    warned: Option<(&'static str, u64, Vec<cc_model::Part>)>,
 }
 impl Work {
     pub fn done(&self) -> &Done {
@@ -41,24 +48,46 @@ impl Work {
 }
 impl AppState {
     pub fn new(session: Session) -> Self {
-        let mut board = cc_canvas::board::State::default();
-        board.tool = "select".into();
-        let mut schematic = cc_canvas::schematic::State::default();
-        schematic.tool = "select".into();
-        AppState {
+        let mut s = AppState {
             path: None,
             saved_revision: session.revision(),
             session,
-            schematic,
-            board,
+            schematic: Default::default(),
+            board: Default::default(),
             sim: Default::default(),
             chat: Default::default(),
+            board3d: Default::default(),
+            library: Default::default(),
+            prefs: Default::default(),
             notice: None,
             work: None,
+            turn: None,
+            warned: None,
+        };
+        s.schematic.tool = "select".into();
+        s.board.tool = "select".into();
+        s
+    }
+    /// Merges the assistant's changes so far into one undo step. If the user changed the project
+    /// since then, the steps are no longer on top and stay as they are.
+    fn squash_turn(&mut self) {
+        if let Some((depth, revision)) = self.turn
+            && revision == self.session.revision()
+            && self.session.undo_depth() > depth + 1
+        {
+            self.session.squash(depth);
         }
+    }
+    /// The assistant finished answering; its next change starts a new undo step.
+    pub fn end_turn(&mut self) {
+        self.squash_turn();
+        self.turn = None;
     }
     /// Runs a command; an error becomes a notice.
     pub fn run(&mut self, id: &str, params: serde_json::Value) -> Option<serde_json::Value> {
+        if !matches!(cc_engine::effect(id, &params), Some(Effect::Read)) {
+            self.squash_turn();
+        }
         match self.session.execute(id, &params) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -66,6 +95,19 @@ impl AppState {
                 None
             }
         }
+    }
+    /// Runs several commands as one undo step; an error becomes a notice and changes nothing.
+    pub fn batch(&mut self, cmds: &[(String, Value)]) -> Option<Vec<Value>> {
+        if cmds
+            .iter()
+            .any(|(id, p)| !matches!(cc_engine::effect(id, p), Some(Effect::Read)))
+        {
+            self.squash_turn();
+        }
+        self.session
+            .batch(cmds)
+            .map_err(|e| self.notice = Some(e.message))
+            .ok()
     }
     /// Starts a job in the background; `poll_work` collects the result.
     pub fn start(
@@ -80,6 +122,9 @@ impl AppState {
             self.notice =
                 Some("Another job is running. Wait for it to finish or cancel it.".into());
             return;
+        }
+        if !matches!(done, Done::Agent(_)) {
+            self.squash_turn();
         }
         let cancel = Cancel::default();
         access.cancel = cancel.clone();
@@ -131,6 +176,15 @@ impl AppState {
                     ))
                 } else {
                     if changed {
+                        if matches!(w.done, Done::Agent(_)) {
+                            let depth = match self.turn {
+                                Some((d, revision)) if revision == self.session.revision() => d,
+                                _ => self.session.undo_depth(),
+                            };
+                            // The assistant may have undone steps older than its own.
+                            let depth = depth.min(session.undo_depth());
+                            self.turn = Some((depth, session.revision()));
+                        }
                         self.session = session;
                     }
                     if r.is_ok() {
@@ -167,6 +221,9 @@ impl AppState {
                 "project.new" | "project.sample" => self.path = None,
                 "project.open" | "project.save" => {
                     self.path = p["path"].as_str().map(Into::into);
+                    if let Some(path) = &self.path {
+                        self.prefs.remember(path);
+                    }
                 }
                 _ => {
                     if !matches!(cc_engine::effect(id, p), Some(Effect::Read | Effect::File)) {
@@ -200,9 +257,58 @@ impl AppState {
         if self.run("project.save", params).is_some() {
             self.saved_revision = self.session.revision();
             self.notice = Some(format!("Saved: {}", path.display()));
+            self.prefs.remember(&path);
             self.path = Some(path);
         }
     }
+    /// `true` if the same action was already refused once for exactly the same unsaved work.
+    pub fn warned(&mut self, action: &'static str) -> bool {
+        let now = (
+            action,
+            self.session.revision(),
+            crate::library::unsaved(self),
+        );
+        self.warned.replace(now.clone()) == Some(now)
+    }
+    /// Replaces the project (`project.new`, `project.sample`, `project.open`) unless it has unsaved changes.
+    pub fn replace(&mut self, id: &str, params: Value) -> bool {
+        if self.dirty() {
+            self.notice = Some("Save the project first (Cmd+S).".into());
+            return false;
+        }
+        if !crate::library::unsaved(self).is_empty() && !self.warned("replace") {
+            self.notice = Some(
+                "A part in the Library has unsaved changes. Save it there; trying again discards it."
+                    .into(),
+            );
+            return false;
+        }
+        let path = params["path"].as_str().map(std::path::PathBuf::from);
+        if self.run(id, params).is_none() {
+            return false;
+        }
+        if let Some(path) = &path {
+            self.prefs.remember(path);
+        }
+        self.path = path;
+        self.saved_revision = self.session.revision();
+        self.library = Default::default();
+        self.schematic.selected.clear();
+        self.schematic.fitted = false;
+        self.board.selected.clear();
+        self.board.fitted = false;
+        true
+    }
+}
+/// Project folders in `dir`, sorted by name.
+pub fn projects_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut out: Vec<_> = entries
+        .map(|e| e.path())
+        .filter(|p| p.join("project.ccraft").is_file())
+        .collect();
+    out.sort();
+    out
 }
 pub fn projects_dir() -> Option<std::path::PathBuf> {
     Some(std::env::home_dir()?.join("Documents/CircuitCraft"))
@@ -264,6 +370,30 @@ mod tests {
         assert!(tracks(&s) > 0 && s.dirty());
         s.run("edit.undo", json!({}));
         assert_eq!(tracks(&s), 0);
+    }
+    #[test]
+    fn open_replaces_only_a_saved_project() {
+        let dir = std::env::temp_dir().join(format!("cc-app-open-{}", std::process::id()));
+        let (path, missing) = (dir.join("demo"), dir.join("missing"));
+        let mut s = AppState::new(Session::new(cc_model::samples::divider()));
+        s.path = Some(path.clone());
+        s.save();
+        std::fs::create_dir_all(dir.join("not a project")).unwrap();
+        assert_eq!(projects_in(&dir), std::slice::from_ref(&path));
+        assert!(!s.replace("project.open", json!({"path": missing})));
+        assert_eq!((s.path.clone(), s.dirty()), (Some(path.clone()), false));
+        assert!(s.replace("project.new", json!({})) && s.path.is_none());
+        s.schematic.fitted = true;
+        assert!(s.replace("project.open", json!({"path": path})));
+        assert_eq!((s.path.clone(), s.dirty()), (Some(path.clone()), false));
+        assert!(!s.schematic.fitted);
+        assert_eq!(s.prefs.recent, [path.to_string_lossy()]);
+        s.run(
+            "board.outline",
+            json!({"width": 60_000_000, "height": 50_000_000}),
+        );
+        assert!(!s.replace("project.new", json!({})) && s.dirty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn free_path_stays_inside_and_never_reuses() {

@@ -186,6 +186,8 @@ pub struct Finding { pub code: &'static str, pub severity: Severity, pub message
 pub enum Item {
     Symbol(SheetId, SymbolId), Wire(SheetId, WireId), Net(NetName), Footprint(FootprintId),
     Pad(FootprintId, String), Track(TrackId), Via(ViaId), Zone(ZoneId),
+    /// (parent, child)
+    Sheet(SheetId, SheetId),
 }
 ```
 
@@ -264,23 +266,9 @@ pub enum Effect { Read, Edit, File, Destructive }
 - The agent in the application connects to the open project with `circuitcraft-cli mcp --connect ADDRESS`. The key is in the
   `CIRCUITCRAFT_TOKEN` environment variable; every call goes through the application's permission gate.
 
-### Command namespaces
+### Commands
 
-| Namespace | Commands | Implemented by |
-|---|---|---|
-| `project` | `new open save save_as inspect` | WP-7 |
-| `edit` | `undo redo delete copy paste move rotate mirror align select` | WP-7 |
-| `schematic` | `place wire junction no_connect label power_port bus sheet set_field annotate shape text` | WP-7 |
-| `net` | `rename class_create class_assign list` | WP-7 |
-| `erc` | `run` | WP-7 |
-| `board` | `update_from_schematic outline stackup place via keepout hole track_add rule_set flip lock` | WP-7 |
-| `route` | `interactive_commit pair_commit tune auto unroute import_ses` | WP-7 |
-| `pour` | `create fill clear` | WP-7 |
-| `drc` | `run measure` | WP-7 |
-| `sim` | `analysis_set run cancel probe results` | WP-7 |
-| `library` | `search import_kicad part_save` | WP-7 |
-| `export` | `gerber drill bom pick_place pdf kicad_pcb dsn netlist` | WP-7 |
-| `view` | `fit zoom pan layer_show layer_active highlight workspace` | WP-10 (UI state only) |
+The table in `STATUS.md` lists every command with its parameters; `crates/cc-engine/src/table.rs` is the source.
 
 ## 5. Files
 

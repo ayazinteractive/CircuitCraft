@@ -1,5 +1,7 @@
 //! KiCad formats; written only from published documentation.
+/// Shared source, not a copy: neither crate depends on the other.
 mod sexp;
+use cc_fab::common;
 use cc_model::*;
 use sexp::S;
 use std::collections::{BTreeMap, BTreeSet};
@@ -354,11 +356,16 @@ fn drawing(d: &Drawing, pre: &str, layer: LayerId, turn: i32) -> Result<String, 
             xy(*mid),
             xy(*b)
         ),
-        DrawingKind::Circle { c, r } => format!(
-            "({pre}_circle (center {}) (end {}) {tail} (fill none))\n",
-            xy(*c),
-            xy(*c + Pt { x: *r, y: Nm(0) })
-        ),
+        DrawingKind::Circle { c, r } => {
+            // Without a pen width a circle is a disc, as in the Gerber output.
+            let disc = d.width.0 <= 0 && layer != EDGE;
+            format!(
+                "({pre}_circle (center {}) (end {}) {tail} (fill {}))\n",
+                xy(*c),
+                xy(*c + Pt { x: *r, y: Nm(0) }),
+                if disc { "solid" } else { "none" }
+            )
+        }
         DrawingKind::Poly(p) => {
             // The board edge is not a fill; holes are separate closed rings.
             let fill = if layer == EDGE { "none" } else { "solid" };
@@ -467,8 +474,10 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
     for (n, i) in &nets {
         let _ = writeln!(o, "(net {i} {})", q(n));
     }
-    for f in b.footprints.values() {
-        footprint(&mut o, f, &nets)?;
+    for (id, at) in common::designators(b) {
+        if let Some(f) = b.footprints.get(&id) {
+            footprint(&mut o, f, at, &nets)?;
+        }
     }
     for d in &b.outline {
         o += &drawing(d, "gr", EDGE, 0)?;
@@ -544,7 +553,12 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
     Ok(o)
 }
 
-fn footprint(o: &mut String, f: &Placed, nets: &BTreeMap<&str, usize>) -> Result<(), String> {
+fn footprint(
+    o: &mut String,
+    f: &Placed,
+    label: Pt,
+    nets: &BTreeMap<&str, usize>,
+) -> Result<(), String> {
     // In the file, items on the back are already mirrored; the pad angle is absolute.
     let side = |l: LayerId| if f.back { flip(l) } else { l };
     let local = |p: Pt| if f.back { Pt::new(-p.x.0, p.y.0) } else { p };
@@ -560,18 +574,23 @@ fn footprint(o: &mut String, f: &Placed, nets: &BTreeMap<&str, usize>) -> Result
         deg(f.rot.0)
     );
     let top = f.footprint.pads.iter().map(|p| p.at.y.0 - p.size.y.0 / 2);
-    let y = Nm(top.min().unwrap_or(0) - 1_000_000).to_mm();
-    for (key, val, layer) in [
-        ("Reference", &f.designator, F_SILK),
-        ("Value", &f.footprint.name, LayerId(49)),
+    let above = Pt::new(0, top.min().unwrap_or(0) - 1_000_000);
+    // Positions are relative to the turned part, text angles are absolute.
+    let label = cc_geom::place(label - f.at, Pt::default(), Angle(-f.rot.0), false);
+    let size = common::HEIGHT.to_mm();
+    for (key, val, layer, at, turn) in [
+        ("Reference", &f.designator, F_SILK, label, 0),
+        ("Value", &f.footprint.name, LayerId(49), above, f.rot.0),
     ] {
         let _ = writeln!(
             o,
-            "(property {} {} (at 0 {y} {}) (layer {}) (effects (font (size 1 1) (thickness 0.15)){mirror}))",
+            "(property {} {} (at {} {}) (layer {}) (effects (font (size {size} {size}) (thickness {})){mirror}))",
             q(key),
             q(val),
-            deg(f.rot.0),
-            q(&layer_name(side(layer))?)
+            xy(at),
+            deg(turn),
+            q(&layer_name(side(layer))?),
+            size * 0.15
         );
     }
     let tht = f.footprint.pads.iter().any(|p| p.drill.is_some());
@@ -620,11 +639,11 @@ fn footprint(o: &mut String, f: &Placed, nets: &BTreeMap<&str, usize>) -> Result
             }
         });
         let mut layers = Vec::new();
-        for l in &p.layers {
+        for l in common::pad_layers(p) {
             layers.push(match l.0 {
                 // A pad with a hole also passes through the inner layers.
                 0..=31 if p.drill.is_some() => q("*.Cu"),
-                _ => q(&layer_name(side(*l))?),
+                _ => q(&layer_name(side(l))?),
             });
         }
         layers.sort();

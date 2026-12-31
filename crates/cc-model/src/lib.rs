@@ -96,6 +96,7 @@ pub struct Wire {
 
 // --- Library ---
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Part {
     pub name: String,
     pub prefix: String,
@@ -117,6 +118,7 @@ pub enum PinKind {
     NoConnect,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pin {
     pub number: String,
     pub name: String,
@@ -125,6 +127,7 @@ pub struct Pin {
     pub kind: PinKind,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpiceModel {
     pub element: char,
     /// Pin order of the simulator. "0" is fixed ground, "@S" means the net of pin S.
@@ -132,6 +135,7 @@ pub struct SpiceModel {
     pub card: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Footprint {
     pub name: String,
     pub pads: Vec<Pad>,
@@ -139,6 +143,7 @@ pub struct Footprint {
     pub height: Nm,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PadShape {
     Round,
     Rect,
@@ -147,6 +152,7 @@ pub enum PadShape {
     Polygon(Vec<Pt>),
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Pad {
     pub number: String,
     pub at: Pt,
@@ -157,6 +163,7 @@ pub struct Pad {
     pub layers: Vec<LayerId>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Drill {
     pub size: Pt,
     pub plated: bool,
@@ -237,12 +244,14 @@ pub struct Zone {
     pub filled_at: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Drawing {
     pub layer: LayerId,
     pub width: Nm,
     pub kind: DrawingKind,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DrawingKind {
     Seg(Seg),
     Circle {
@@ -266,6 +275,7 @@ pub struct NetClass {
     pub limits: Limits,
 }
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     pub clearance: Option<Nm>,
     pub width: Option<(Nm, Nm, Nm)>,
@@ -325,6 +335,8 @@ pub struct Finding {
 }
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum Item {
+    /// A child sheet's box: the parent, then the child.
+    Sheet(SheetId, SheetId),
     Symbol(SheetId, SymbolId),
     Wire(SheetId, WireId),
     Net(NetName),

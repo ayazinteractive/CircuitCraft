@@ -11,5 +11,6 @@ workspace = true
 [dependencies]
 cc-geom.workspace = true
 cc-model.workspace = true
+cc-fab.workspace = true
 serde.workspace = true
 serde_json.workspace = true

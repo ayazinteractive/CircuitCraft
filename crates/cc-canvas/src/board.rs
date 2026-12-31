@@ -3,12 +3,15 @@ use cc_geom::{dist, dist_pt_seg, in_ring, place};
 use cc_look::{EdaTokens, Tokens};
 use cc_model::*;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 const SNAP: i64 = 100_000;
-type Rats = Arc<Vec<(NetName, Pt, Pt)>>;
+/// Above this many copper items the caller must supply `State::rats`.
+const SMALL: usize = 1000;
+pub type Rats = Arc<Vec<(NetName, Pt, Pt)>>;
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub view: View,
@@ -19,6 +22,11 @@ pub struct State {
     pub draft: Vec<Pt>,
     pub findings: Vec<Finding>,
     pub fitted: bool,
+    /// The ratsnest of the shown board. `None`: a small board computes its own, a large one draws none.
+    pub rats: Option<Rats>,
+    /// The nets picked for the "pair" tool.
+    pub nets: Vec<NetName>,
+    pub hide_grid: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -30,6 +38,13 @@ pub enum Event {
     TrackDone {
         layer: LayerId,
         net: Option<NetName>,
+        path: Vec<Pt>,
+    },
+    /// `path` is the centre line.
+    PairDone {
+        a: NetName,
+        b: NetName,
+        layer: LayerId,
         path: Vec<Pt>,
     },
     Via(Pt),
@@ -53,8 +68,11 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
         .interact_pointer_pos()
         .or(resp.hover_pos())
         .map(|q| s.view.to_world(r, q));
-    if s.tool != "track" {
+    if s.tool != "track" && s.tool != "pair" {
         s.draft.clear();
+    }
+    if s.tool != "pair" {
+        s.nets.clear();
     }
 
     let drag_id = resp.id.with("drag");
@@ -62,6 +80,14 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
     let mut moved = None;
     match s.tool.as_str() {
         "track" => track_tool(ui, &resp, b, s, cursor, tol, &mut out),
+        "pair" => pair_tool(ui, &resp, b, s, cursor, tol, &mut out),
+        "tune" => {
+            if let (true, Some(c)) = (resp.clicked(), cursor)
+                && let Some((_, Some(n))) = copper_at(b, c, s.active, tol)
+            {
+                select(s, Some(Item::Net(n)), &mut out);
+            }
+        }
         "via" => {
             if let (true, Some(c)) = (resp.clicked(), cursor) {
                 out.push(Event::Via(snap(c)));
@@ -99,7 +125,7 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
             }
         }
     }
-    if s.tool == "track" || s.tool == "via" {
+    if ["track", "via", "pair", "tune"].contains(&s.tool.as_str()) {
         drag = None;
     }
     ui.data_mut(|d| match drag {
@@ -109,7 +135,11 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
         None => d.remove::<(FootprintId, Pt)>(drag_id),
     });
 
-    let rats = rats(ui, resp.id.with("rats"), b);
+    let rats = match &s.rats {
+        Some(v) => v.clone(),
+        None if small(b) => rats(ui, resp.id.with("rats"), b),
+        None => Rats::default(),
+    };
     let d = Draw {
         p: painter,
         r,
@@ -120,11 +150,12 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
     d.board(b, s, moved, &rats);
     if let (Some(&last), Some(c)) = (s.draft.last(), cursor) {
         let mut path = s.draft.clone();
-        path.extend(
-            path45(last, snap_copper(b, c, s.active, tol))
-                .into_iter()
-                .skip(1),
-        );
+        let to = if s.tool == "pair" {
+            snap(c)
+        } else {
+            snap_copper(b, c, s.active, tol)
+        };
+        path.extend(path45(last, to).into_iter().skip(1));
         d.path(&path, 200_000, d.copper(s.active));
     }
     out
@@ -175,6 +206,75 @@ fn track_tool(
             net,
             path: std::mem::take(&mut s.draft),
         });
+    }
+}
+
+/// Two clicks on copper pick the nets, further clicks draw the centre line, a double click ends it.
+fn pair_tool(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    b: &Board,
+    s: &mut State,
+    cursor: Option<Pt>,
+    tol: f64,
+    out: &mut Vec<Event>,
+) {
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        s.draft.clear();
+    }
+    let (true, Some(c)) = (resp.clicked(), cursor) else {
+        return;
+    };
+    let [a, z] = s.nets.as_slice() else {
+        if let Some((_, Some(n))) = copper_at(b, c, s.active, tol)
+            && !s.nets.contains(&n)
+        {
+            s.nets.push(n);
+        }
+        return;
+    };
+    let (a, z) = (a.clone(), z.clone());
+    // The centre line runs between the two tracks, so it does not snap to copper.
+    let to = snap(c);
+    match s.draft.last() {
+        Some(&last) => s.draft.extend(path45(last, to).into_iter().skip(1)),
+        None if !resp.double_clicked() => s.draft.push(to),
+        None => {}
+    }
+    if resp.double_clicked() && s.draft.len() > 1 {
+        out.push(Event::PairDone {
+            a,
+            b: z,
+            layer: s.active,
+            path: std::mem::take(&mut s.draft),
+        });
+    }
+}
+
+/// Where an item is, to centre the view on it.
+pub fn locate(b: &Board, item: &Item) -> Option<Pt> {
+    match item {
+        Item::Footprint(id) => b.footprints.get(id).map(|f| f.at),
+        Item::Pad(id, n) => {
+            let f = b.footprints.get(id)?;
+            let pad = f.footprint.pads.iter().find(|q| q.number == *n)?;
+            Some(to_board(f, pad.at))
+        }
+        Item::Track(id) => {
+            let v = seg_pts(&b.tracks.get(id)?.seg);
+            v.get(v.len() / 2).copied()
+        }
+        Item::Via(id) => b.vias.get(id).map(|v| v.at),
+        Item::Zone(id) => b.zones.get(id)?.outline.first().copied(),
+        Item::Net(n) => b.footprints.values().find_map(|f| {
+            let pad = f
+                .footprint
+                .pads
+                .iter()
+                .find(|q| f.nets.get(&q.number) == Some(n))?;
+            Some(to_board(f, pad.at))
+        }),
+        _ => None,
     }
 }
 
@@ -231,6 +331,16 @@ fn ring(size: Pt, radius: i64) -> Vec<Pt> {
     }
     v.dedup();
     v
+}
+/// Text angle on the board; a half turn is added where it would be upside down, as in the Gerber output.
+fn text_rot(f: &Placed, rot: Angle) -> i32 {
+    let turn = i64::from(rot.0) * if f.back { -1 } else { 1 };
+    let r = (i64::from(f.rot.0) + turn).rem_euclid(360_000) as i32;
+    if (90_001..=270_000).contains(&r) {
+        r - 180_000
+    } else {
+        r
+    }
 }
 fn pad_ring(f: &Placed, pad: &Pad) -> Vec<Pt> {
     let v = match &pad.shape {
@@ -357,6 +467,9 @@ fn copper_at(b: &Board, p: Pt, l: LayerId, tol: f64) -> Option<(Pt, Option<NetNa
         end.map(|q| (q, t.net.clone()))
     })
 }
+fn closed(v: &[Pt]) -> Vec<Pt> {
+    v.iter().chain(v.first()).copied().collect()
+}
 fn spans(v: &Via, l: LayerId) -> bool {
     v.from.min(v.to) <= l && l <= v.from.max(v.to)
 }
@@ -393,12 +506,24 @@ fn hit(b: &Board, p: Pt, tol: f64, active: LayerId, hidden: &BTreeSet<LayerId>) 
     if let Some((id, _)) = track {
         return Some(Item::Track(*id));
     }
+    let zone = b.zones.iter().find(|(_, z)| {
+        z.layers.iter().any(|l| !hidden.contains(l)) && near_path(p, &closed(&z.outline), tol)
+    });
+    if let Some((id, _)) = zone {
+        return Some(Item::Zone(*id));
+    }
     b.footprints
         .iter()
         .map(|(id, f)| (id, fp_bounds(f)))
         .filter(|(_, (lo, hi))| p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y)
         .min_by_key(|(_, (lo, hi))| i128::from(hi.x.0 - lo.x.0) * i128::from(hi.y.0 - lo.y.0))
         .map(|(id, _)| Item::Footprint(*id))
+}
+fn small(b: &Board) -> bool {
+    let pads = b.footprints.values().map(|f| f.footprint.pads.len());
+    let fills = b.zones.values().flat_map(|z| z.fill.values().flatten());
+    let corners = fills.map(|p| p.outer.len() + p.holes.iter().map(Vec::len).sum::<usize>());
+    b.tracks.len() + b.vias.len() + pads.chain(corners).sum::<usize>() <= SMALL
 }
 /// Returns the cached result until the hash of the copper-related fields changes.
 fn rats(ui: &egui::Ui, id: egui::Id, b: &Board) -> Rats {
@@ -482,7 +607,7 @@ impl Draw {
         for (i, x) in xs.iter_mut().enumerate() {
             x.sort_by(f32::total_cmp);
             let y = top + i as f32;
-            for s in x.chunks_exact(2) {
+            for s in x.as_chunks::<2>().0 {
                 let (l, r) = (s[0].max(self.r.left()), s[1].min(self.r.right()));
                 if l < r {
                     let q = Rect::from_min_max(Pos2::new(l, y), Pos2::new(r, y + 1.0));
@@ -519,12 +644,17 @@ impl Draw {
                 .hline(self.r.x_range(), y, Stroke::new(1.0, color(i)));
         }
     }
-    // shortcut: text is not rotated, use TextShape::with_angle when rotated silkscreen text is needed
-    fn text(&self, at: Pt, s: &str, height: i64, c: Color32) {
+    /// `rot` is counterclockwise, like everywhere in the model.
+    fn text(&self, at: Pt, s: &str, height: i64, rot: i32, c: Color32) {
         let (q, h) = (self.at(at), self.px(height).min(200.0));
         if h >= 4.0 && self.r.expand(h * s.len() as f32).contains(q) {
+            let font = FontId::proportional(h);
+            let galley = self.p.layout_no_wrap(s.to_owned(), font, c);
+            let pos = q - galley.rect.center().to_vec2();
+            let turn = -(rot as f32 / 1000.0).to_radians();
+            let shape = egui::epaint::TextShape::new(pos, galley, c);
             self.p
-                .text(q, Align2::CENTER_CENTER, s, FontId::proportional(h), c);
+                .add(shape.with_angle_and_anchor(turn, Align2::CENTER_CENTER));
         }
     }
     fn drawing(&self, d: &Drawing, l: LayerId, f: Option<&Placed>) {
@@ -542,10 +672,14 @@ impl Draw {
             self.path(&v, d.width.0, c);
         }
         if let DrawingKind::Text {
-            at, text, height, ..
+            at,
+            text,
+            height,
+            rot,
         } = &d.kind
         {
-            self.text(map(*at), text, height.0, c);
+            let rot = f.map_or(rot.0, |f| text_rot(f, *rot));
+            self.text(map(*at), text, height.0, rot, c);
         }
     }
     fn pad(&self, f: &Placed, pad: &Pad, c: Color32) {
@@ -565,14 +699,16 @@ impl Draw {
         let vis = |l: LayerId| !s.hidden.contains(&l);
         let edge: Vec<_> = b.outline.iter().flat_map(|d| lines(&d.kind)).collect();
         self.fill(&edge, self.e.board);
-        self.grid();
-        let fps: Vec<(FootprintId, Placed)> = b
+        if !s.hide_grid {
+            self.grid();
+        }
+        let fps: Vec<(FootprintId, Cow<Placed>)> = b
             .footprints
             .iter()
             .map(|(id, f)| {
-                let mut f = f.clone();
+                let mut f = Cow::Borrowed(f);
                 if let Some((_, to)) = moved.filter(|m| m.0 == *id) {
-                    f.at = to;
+                    f.to_mut().at = to;
                 }
                 (*id, f)
             })
@@ -645,7 +781,7 @@ impl Draw {
             if vis(if f.back { B_SILK } else { F_SILK }) {
                 let (lo, hi) = fp_bounds(f);
                 let at = Pt::new((lo.x.0 + hi.x.0) / 2, lo.y.0 - 800_000);
-                self.text(at, &f.designator, 1_000_000, self.e.silk);
+                self.text(at, &f.designator, 1_000_000, 0, self.e.silk);
             }
         }
         for d in b.drawings.values().filter(|d| vis(d.layer)) {
@@ -677,7 +813,7 @@ impl Draw {
             }
         }
     }
-    fn selection(&self, b: &Board, fps: &[(FootprintId, Placed)], item: &Item) {
+    fn selection(&self, b: &Board, fps: &[(FootprintId, Cow<Placed>)], item: &Item) {
         let c = self.e.selection;
         let st = Stroke::new(2.0, c);
         match item {
@@ -702,6 +838,12 @@ impl Draw {
             Item::Net(n) => {
                 for t in b.tracks.values().filter(|t| t.net.as_ref() == Some(n)) {
                     self.path(&seg_pts(&t.seg), t.width.0, c);
+                }
+            }
+            Item::Zone(id) => {
+                if let Some(z) = b.zones.get(id) {
+                    let px = (3.0 / self.v.scale) as i64;
+                    self.path(&closed(&z.outline), px, c);
                 }
             }
             _ => {}
@@ -795,6 +937,69 @@ mod tests {
         full.textures_delta.clear();
         out
     }
+    #[test]
+    fn zone_outline_is_hit_but_not_its_inside() {
+        let mut b = board(false);
+        let c = |x, y| Pt::mm(x, y);
+        let zone = Zone {
+            net: None,
+            layers: vec![B_CU],
+            outline: vec![c(20., 0.), c(40., 0.), c(40., 20.), c(20., 20.)],
+            priority: 0,
+            keepout: false,
+            fill: Default::default(),
+            filled_at: None,
+        };
+        b.zones.insert(ZoneId(9), zone);
+        let at = |x, y, h: &BTreeSet<_>| hit(&b, Pt::mm(x, y), 50_000.0, F_CU, h);
+        // The closing edge counts too.
+        assert_eq!(at(20.0, 10.0, &[].into()), Some(Item::Zone(ZoneId(9))));
+        assert_eq!(at(30.0, 10.0, &[].into()), None);
+        assert_eq!(at(20.0, 10.0, &[B_CU].into()), None);
+        assert!(locate(&b, &Item::Zone(ZoneId(9))).is_some());
+        assert_eq!(
+            locate(&b, &Item::Net(NetName("A".into()))),
+            Some(c(12., 10.))
+        );
+    }
+    #[test]
+    fn text_turns_with_its_part_and_stays_readable() {
+        let mut f = board(false).footprints[&FootprintId(1)].clone();
+        f.rot = Angle(90_000);
+        assert_eq!(text_rot(&f, Angle(0)), 90_000);
+        assert_eq!(text_rot(&f, Angle(90_000)), 0);
+        f.back = true;
+        assert_eq!(text_rot(&f, Angle(45_000)), 45_000);
+    }
+    #[test]
+    fn rotated_text_is_drawn_rotated() {
+        let mut b = board(false);
+        let kind = DrawingKind::Text {
+            at: Pt::mm(5.0, 5.0),
+            text: "REV".into(),
+            height: Nm::mm(2.0),
+            rot: Angle(90_000),
+        };
+        let text = Drawing {
+            layer: F_SILK,
+            width: Nm(0),
+            kind,
+        };
+        b.drawings.insert(ShapeId(1), text);
+        let p = Project {
+            board: Some(b),
+            ..Default::default()
+        };
+        let (ctx, mut s) = (egui::Context::default(), State::default());
+        frame(&ctx, &p, &mut s, vec![]);
+        let mut out = ctx.run_ui(Default::default(), |ui| drop(show(ui, &p, &mut s)));
+        out.textures_delta.clear();
+        let angle = out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "REV" => Some(t.angle),
+            _ => None,
+        });
+        assert_eq!(angle, Some(-std::f32::consts::FRAC_PI_2));
+    }
     fn button(pos: Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton {
             pos,
@@ -859,5 +1064,108 @@ mod tests {
                 path: vec![Pt::mm(12.0, 10.0), Pt::mm(12.0, 16.0)],
             }]
         );
+    }
+    #[test]
+    fn pair_picks_two_nets_then_draws_the_centre_line() {
+        let mut b = board(false);
+        let mut f = b.footprints[&FootprintId(1)].clone();
+        f.at = Pt::mm(10.0, 16.0);
+        f.nets.insert("1".into(), NetName("B".into()));
+        b.footprints.insert(FootprintId(3), f);
+        let p = Project {
+            board: Some(b),
+            ..Default::default()
+        };
+        let (ctx, mut s) = (egui::Context::default(), State::default());
+        frame(&ctx, &p, &mut s, vec![]);
+        s.tool = "pair".into();
+        let r = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut got = Vec::new();
+        let line = [Pt::mm(12.0, 13.0), Pt::mm(6.0, 13.0)];
+        for (at, clicks) in [
+            (Pt::mm(12.0, 10.0), 1),
+            (Pt::mm(12.0, 16.0), 1),
+            (line[0], 1),
+            (line[1], 2),
+        ] {
+            let q = s.view.to_screen(r, at);
+            // Long enough that clicks on different points do not count as one double click.
+            for _ in 0..30 {
+                got.extend(frame(&ctx, &p, &mut s, vec![egui::Event::PointerMoved(q)]));
+            }
+            for _ in 0..clicks {
+                got.extend(frame(&ctx, &p, &mut s, vec![button(q, true)]));
+                got.extend(frame(&ctx, &p, &mut s, vec![button(q, false)]));
+            }
+        }
+        let [Event::PairDone { a, b, layer, path }] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert_eq!((a.0.as_str(), b.0.as_str(), *layer), ("A", "B", F_CU));
+        assert_eq!(path, &line);
+    }
+    /// Run with `--release -- --ignored --nocapture`; prints ms per frame, tessellation included.
+    #[test]
+    #[ignore = "timing"]
+    fn frame_time_with_20000_tracks() {
+        let p = big();
+        let (ctx, mut s) = (egui::Context::default(), State::default());
+        for (name, zoom) in [("whole board", 1.0), ("zoom 4", 4.0), ("zoom 20", 20.0)] {
+            s.fitted = false;
+            s.rats = Some(Rats::default());
+            let run = |s: &mut State| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 900.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| drop(show(ui, &p, s)));
+                out.textures_delta.clear();
+                ctx.tessellate(out.shapes, out.pixels_per_point).len()
+            };
+            run(&mut s);
+            s.view.scale *= zoom;
+            run(&mut s);
+            let t = std::time::Instant::now();
+            for _ in 0..50 {
+                run(&mut s);
+            }
+            println!("{name}: {:.2} ms", t.elapsed().as_secs_f64() * 20.0);
+        }
+    }
+    /// 20,000 track segments on two layers and 500 footprints of 8 pads.
+    fn big() -> Project {
+        let mut b = board(false);
+        let mut part = b.footprints[&FootprintId(1)].clone();
+        let pad = part.footprint.pads[0].clone();
+        part.footprint.pads = (0..8)
+            .map(|i| Pad {
+                number: i.to_string(),
+                at: Pt::mm(f64::from(i % 4), f64::from(i / 4) * 3.0),
+                ..pad.clone()
+            })
+            .collect();
+        for i in 0..500_u32 {
+            part.at = Pt::mm(f64::from(i % 25) * 8.0, f64::from(i / 25) * 10.0);
+            b.footprints
+                .insert(FootprintId(u128::from(i)), part.clone());
+        }
+        for i in 0..20_000_u32 {
+            let a = Pt::mm(f64::from(i % 200), f64::from(i / 200) * 2.0);
+            let t = Track {
+                net: Some(NetName(format!("N{}", i / 20))),
+                layer: if i % 2 == 0 { F_CU } else { B_CU },
+                width: Nm::mm(0.2),
+                seg: Seg::Line {
+                    a,
+                    b: a + Pt::mm(0.9, 0.5),
+                },
+                locked: false,
+            };
+            b.tracks.insert(TrackId(u128::from(i)), t);
+        }
+        Project {
+            board: Some(b),
+            ..Default::default()
+        }
     }
 }

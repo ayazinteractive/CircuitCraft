@@ -7,6 +7,22 @@ use std::io::{self, BufRead, Read, Write};
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
+/// The guides in `skills/`, compiled in.
+const SKILLS: [(&str, &str); 3] = [
+    (
+        "schematic",
+        include_str!("../../../skills/circuitcraft-schematic/SKILL.md"),
+    ),
+    (
+        "pcb",
+        include_str!("../../../skills/circuitcraft-pcb/SKILL.md"),
+    ),
+    (
+        "checking",
+        include_str!("../../../skills/circuitcraft-checking/SKILL.md"),
+    ),
+];
+
 type Outcome<T> = Result<T, CommandError>;
 /// Where commands run: the session in this process or the running app.
 pub trait Host {
@@ -102,7 +118,7 @@ pub fn handle(s: &mut impl Host, line: &str) -> Option<String> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "circuitcraft", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Lengths are integers in nm and y points down. Find a command with find_commands first, then run it with call_command."
+                "instructions": "Lengths are integers in nm and y points down. Read skill_reference (schematic, pcb or checking) before you start. Find a command with find_commands first, then run it with call_command."
             })
         }
         "ping" => json!({}),
@@ -172,8 +188,8 @@ fn tools() -> Value {
         ),
         tool(
             "inspect_project",
-            "Get a full summary of the project",
-            json!({}),
+            "Get the project. summary: true gives counts only; limit and offset page through symbols, wires, nets and board items (page.totals and page.more tell what is left, pour fills are left out). Use them on large projects",
+            json!({"summary": {"type": "boolean"}, "limit": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0}}),
             json!([])
         ),
         tool("check", "Run ERC and DRC", json!({}), json!([])),
@@ -194,6 +210,12 @@ fn tools() -> Value {
             "Search the part library",
             json!({"query": text}),
             json!(["query"])
+        ),
+        tool(
+            "skill_reference",
+            "Read a short guide with working examples",
+            json!({"skill": {"enum": SKILLS.map(|s| s.0)}}),
+            json!(["skill"])
         ),
     ])
 }
@@ -220,6 +242,99 @@ fn step(v: &Value) -> Result<(String, Value), CommandError> {
         id.into(),
         v.get("params").cloned().unwrap_or_else(|| json!({})),
     ))
+}
+
+/// Which part of the project `inspect_project` shows.
+struct View {
+    summary: bool,
+    offset: usize,
+    limit: usize,
+}
+impl View {
+    /// `None`: nothing was asked for, show everything.
+    fn parse(args: &Value) -> Outcome<Option<View>> {
+        let mut view = View {
+            summary: false,
+            offset: 0,
+            limit: usize::MAX,
+        };
+        let args = args.as_object().into_iter().flatten();
+        let mut any = false;
+        for (k, v) in args {
+            let number = v.as_u64().and_then(|n| usize::try_from(n).ok());
+            match (k.as_str(), v.as_bool(), number) {
+                ("summary", Some(b), _) => view.summary = b,
+                ("offset", _, Some(n)) => view.offset = n,
+                ("limit", _, Some(n)) if n > 0 => view.limit = n,
+                _ => {
+                    return Err(invalid(
+                        k,
+                        "Use summary (true or false), limit (1 or more) and offset (0 or more)",
+                    ));
+                }
+            }
+            any |= v != &json!(false);
+        }
+        Ok(any.then_some(view))
+    }
+    fn apply(&self, mut v: Value) -> Value {
+        let mut totals = serde_json::Map::new();
+        let mut more = false;
+        let mut cut = |owner: &mut Value, prefix: &str, keys: &[&str]| {
+            for key in keys {
+                let Some(list) = owner.get_mut(key) else {
+                    continue;
+                };
+                let total = match list {
+                    Value::Array(a) => a.len(),
+                    Value::Object(o) => o.len(),
+                    _ => continue,
+                };
+                if self.summary {
+                    *list = json!(total);
+                    continue;
+                }
+                totals.insert(format!("{prefix}{key}"), json!(total));
+                more |= self.offset.saturating_add(self.limit) < total;
+                *list = match list.take() {
+                    Value::Array(a) => a.into_iter().skip(self.offset).take(self.limit).collect(),
+                    Value::Object(o) => {
+                        Value::Object(o.into_iter().skip(self.offset).take(self.limit).collect())
+                    }
+                    other => other,
+                };
+            }
+        };
+        for sheet in v["sheets"].as_array_mut().into_iter().flatten() {
+            let prefix = format!("{}.", sheet["name"].as_str().unwrap_or_default());
+            cut(
+                sheet,
+                &prefix,
+                &["symbols", "wires", "junctions", "no_connects"],
+            );
+        }
+        cut(&mut v, "", &["nets", "classes", "rules", "analyses"]);
+        if let Some(board) = v.get_mut("board") {
+            for z in board["zones"].as_object_mut().into_iter().flatten() {
+                if let Some(z) = z.1.as_object_mut() {
+                    z.remove("fill");
+                }
+            }
+            let items = [
+                "footprints",
+                "tracks",
+                "vias",
+                "zones",
+                "drawings",
+                "outline",
+            ];
+            cut(board, "board.", &items);
+        }
+        if !self.summary {
+            v["page"] = json!({"offset": self.offset, "totals": totals, "more": more});
+        }
+        v
+    }
 }
 
 /// `None`: no such tool.
@@ -256,7 +371,22 @@ fn call_tool(s: &mut impl Host, name: &str, args: &Value) -> Option<Result<Value
             .and_then(|a| a.iter().map(step).collect::<Result<Vec<_>, _>>())
             .and_then(|steps| s.batch(&steps))
             .map(|results| json!({"results": results})),
-        "inspect_project" => s.execute("project.inspect", args),
+        "inspect_project" => View::parse(args).and_then(|view| {
+            let v = s.execute("project.inspect", &json!({}))?;
+            Ok(match view {
+                Some(view) => view.apply(v),
+                None => v,
+            })
+        }),
+        "skill_reference" => {
+            let asked = args["skill"].as_str().unwrap_or_default();
+            let asked = asked.strip_prefix("circuitcraft-").unwrap_or(asked);
+            SKILLS
+                .iter()
+                .find(|x| x.0 == asked)
+                .map(|x| json!({"skill": x.0, "text": x.1}))
+                .ok_or_else(|| invalid("skill", "Use schematic, pcb or checking"))
+        }
         "check" => s.execute("erc.run", args).and_then(|erc| {
             let drc = s.execute("drc.run", args)?;
             Ok(json!({"erc": erc, "drc": drc}))
@@ -315,7 +445,7 @@ mod tests {
             &mut s,
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         );
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 10);
     }
 
     #[test]
@@ -359,5 +489,89 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["error"]["code"], -32600);
         assert_eq!(lines[1]["id"], 7);
+    }
+
+    fn answer(r: &Value) -> Value {
+        serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    /// Runs every example line of a guide in order: `[$name = ]tool {arguments}`.
+    #[test]
+    fn every_guide_example_works() {
+        let dir = std::env::temp_dir().join(format!("cc-mcp-{}", uuid::Uuid::new_v4()));
+        for (skill, _) in SKILLS {
+            let mut s = session();
+            let r = call(&mut s, "skill_reference", json!({"skill": skill}));
+            let text = answer(&r)["text"].as_str().unwrap().to_owned();
+            assert!(text.starts_with(&format!("---\nname: circuitcraft-{skill}\n")));
+            let mut ids: Vec<(String, String)> = Vec::new();
+            let mut ran = 0;
+            for line in text.split("```").skip(1).step_by(2).flat_map(str::lines) {
+                if line.is_empty() {
+                    continue;
+                }
+                let (name, rest) = match line.split_once(" = ").filter(|_| line.starts_with('$')) {
+                    Some((n, rest)) => (Some(n), rest),
+                    None => (None, line),
+                };
+                let (tool, args) = rest.split_once(' ').unwrap();
+                let mut args = args.replace("\"out/", &format!("\"{}/", dir.display()));
+                for (n, id) in &ids {
+                    args = args.replace(&format!("\"{n}\""), &format!("\"{id}\""));
+                }
+                assert!(!args.contains("\"$"), "unknown id: {line}");
+                std::fs::create_dir_all(&dir).unwrap();
+                let r = call(&mut s, tool, serde_json::from_str(&args).unwrap());
+                let out = answer(&r);
+                let no_engine = out["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("Cannot start ngspice"));
+                assert!(
+                    r["result"]["isError"] == false || no_engine,
+                    "{skill}: {line}\n{out}"
+                );
+                if let Some(n) = name {
+                    ids.push((n.into(), out["id"].as_str().unwrap().into()));
+                }
+                ran += 1;
+            }
+            assert!(ran >= 10, "{skill}: {ran} examples");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let r = call(&mut session(), "skill_reference", json!({"skill": "x"}));
+        assert_eq!(answer(&r)["field"], "skill");
+    }
+    #[test]
+    fn inspect_project_can_be_read_in_parts() {
+        let mut s = session();
+        call(&mut s, "call_command", json!({"id": "project.sample"}));
+        let pour = json!({"id": "pour.create", "params": {"net": "0", "layer": 31}});
+        call(&mut s, "call_command", pour);
+        call(&mut s, "call_command", json!({"id": "pour.fill"}));
+        let mut get = |args| answer(&call(&mut s, "inspect_project", args));
+        let full = get(json!({}));
+        let sum = get(json!({"summary": true}));
+        assert_eq!(sum["sheets"][0]["symbols"], 5);
+        assert_eq!(
+            (&sum["nets"], &sum["board"]["footprints"]),
+            (&json!(3), &json!(4))
+        );
+        assert!(sum.to_string().len() * 10 < full.to_string().len());
+        let mut seen = Vec::new();
+        for offset in [0, 2, 4] {
+            let v = get(json!({"limit": 2, "offset": offset}));
+            assert_eq!(v["page"]["totals"]["Main.symbols"], 5);
+            assert_eq!(v["page"]["more"], offset < 4);
+            assert!(!v.to_string().contains("\"fill\""));
+            seen.extend(v["sheets"][0]["symbols"].as_array().unwrap().clone());
+        }
+        assert_eq!(json!(seen), full["sheets"][0]["symbols"]);
+        for (bad, field) in [
+            (json!({"limit": 0}), "limit"),
+            (json!({"offset": -1}), "offset"),
+            (json!({"summary": 1}), "summary"),
+            (json!({"bogus": 1}), "bogus"),
+        ] {
+            assert_eq!(get(bad)["field"], field);
+        }
     }
 }

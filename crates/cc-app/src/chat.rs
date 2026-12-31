@@ -5,11 +5,12 @@ use cc_engine::Access;
 use cc_mcp::bridge::{Request, Server, TOKEN_ENV};
 use cc_ui::chat::{Event, Item};
 use std::path::Path;
-const MODES: [(&str, Mode); 3] = [
+pub const MODES: [(&str, Mode); 3] = [
     ("Ask first", Mode::AskFirst),
     ("Make edits", Mode::MakeEdits),
     ("Do everything", Mode::DoEverything),
 ];
+#[derive(Default)]
 pub struct Chat {
     pub open: bool,
     pub draft: String,
@@ -24,29 +25,9 @@ pub struct Chat {
     server: Option<Server>,
     /// The tool call waiting for the user's approval.
     asking: Option<Request>,
-    mode: usize,
     planning: bool,
     /// The folder the agent's file commands can access.
     root: Option<std::path::PathBuf>,
-}
-impl Default for Chat {
-    fn default() -> Self {
-        Chat {
-            open: false,
-            draft: String::new(),
-            entries: Vec::new(),
-            agents: None,
-            client: None,
-            ready: false,
-            busy: false,
-            permissions: Vec::new(),
-            server: None,
-            asking: None,
-            mode: 1,
-            planning: false,
-            root: None,
-        }
-    }
 }
 /// A batch gets the verdict of its strictest step. An unknown command does not run anyway.
 fn verdict(mode: Mode, planning: bool, cmds: &[(String, serde_json::Value)]) -> Verdict {
@@ -154,6 +135,10 @@ impl Chat {
 /// Called every frame, even while the panel is closed.
 pub fn poll(ctx: &egui::Context, s: &mut AppState) {
     tools(s);
+    // A tool call that is still running belongs to the turn that started it.
+    if !s.chat.busy && s.work.is_none() {
+        s.end_turn();
+    }
     let chat = &mut s.chat;
     let Some(client) = &mut chat.client else {
         return;
@@ -194,7 +179,11 @@ fn tools(s: &mut AppState) {
     let Some(request) = s.chat.server.as_ref().and_then(Server::try_recv) else {
         return;
     };
-    match verdict(MODES[s.chat.mode].1, s.chat.planning, &request.commands) {
+    // A bad value in the preferences file gets the strictest mode.
+    let mode = MODES
+        .get(s.prefs.permission)
+        .map_or(Mode::AskFirst, |m| m.1);
+    match verdict(mode, s.chat.planning, &request.commands) {
         Verdict::Allow => launch(s, request),
         Verdict::Refuse => {
             request.refuse("The project cannot be changed in plan mode. Leave plan mode first.")
@@ -273,7 +262,7 @@ fn permission(ui: &mut egui::Ui, chat: &mut Chat) {
 }
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let names = MODES.map(|m| m.0);
-    cc_ui::forms::choice_row(ui, "Permissions", &names, &mut s.chat.mode);
+    cc_ui::forms::choice_row(ui, "Permissions", &names, &mut s.prefs.permission);
     if s.work.is_none() {
         ask(ui, s);
     }
@@ -294,7 +283,10 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
                 .chat
                 .note("Could not connect: no home folder was found. Set HOME and try again."),
         },
-        Some(Event::Send(text)) => chat.send(text),
+        Some(Event::Send(text)) => {
+            s.end_turn();
+            s.chat.send(text);
+        }
         Some(Event::Stop) => {
             chat.asking = None;
             if let Some(w) = s
@@ -370,6 +362,90 @@ mod tests {
         let over = json!({"path": "x", "overwrite": true});
         let over = verdict(Mode::MakeEdits, false, &[("export.gerber".into(), over)]);
         assert_eq!(over, Verdict::Ask);
+    }
+    /// Runs tool calls like an agent does and waits for them.
+    fn agent(s: &mut AppState, calls: &[(&str, serde_json::Value)]) {
+        let server = Server::start(|| {}).unwrap();
+        let (addr, token) = (server.addr().to_string(), server.token().to_owned());
+        s.chat.server = Some(server);
+        s.chat.busy = true;
+        let calls: Vec<_> = calls
+            .iter()
+            .map(|(id, p)| ((*id).to_owned(), p.clone()))
+            .collect();
+        let thread = std::thread::spawn(move || {
+            let mut r = cc_mcp::bridge::Remote::connect(&addr, &token).unwrap();
+            for (id, p) in calls {
+                r.execute(&id, &p).unwrap();
+            }
+        });
+        let ctx = egui::Context::default();
+        while !thread.is_finished() {
+            s.poll_work();
+            poll(&ctx, s);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        thread.join().unwrap();
+    }
+    fn outline(width: i64) -> (&'static str, serde_json::Value) {
+        let mm = 1_000_000;
+        (
+            "board.outline",
+            json!({"width": width * mm, "height": 50 * mm}),
+        )
+    }
+    #[test]
+    fn one_message_is_one_undo_step() {
+        let mut s = AppState::new(cc_engine::Session::new(cc_model::samples::divider()));
+        let start = s.session.project().clone();
+        agent(&mut s, &[outline(61), outline(62)]);
+        // The agent can still undo a single step of its own.
+        agent(&mut s, &[outline(63), ("edit.undo", json!({}))]);
+        agent(&mut s, &[("erc.run", json!({})), outline(64)]);
+        let first = s.session.project().clone();
+        s.chat.busy = false;
+        poll(&egui::Context::default(), &mut s);
+        assert_eq!(s.session.undo_depth(), 1);
+        // The next message is a step of its own.
+        agent(&mut s, &[outline(65), outline(66)]);
+        s.end_turn();
+        assert_eq!(s.session.undo_depth(), 2);
+        s.run("edit.undo", json!({}));
+        assert_eq!(*s.session.project(), first);
+        s.run("edit.undo", json!({}));
+        assert_eq!(*s.session.project(), start);
+    }
+    #[test]
+    fn edits_by_hand_stay_separate_from_the_agents_step() {
+        let mut s = AppState::new(cc_engine::Session::new(cc_model::samples::divider()));
+        let mut seen = vec![s.session.project().clone()];
+        let hand = |s: &mut AppState, w| {
+            let (id, p) = outline(w);
+            s.run(id, p).unwrap();
+        };
+        hand(&mut s, 51);
+        seen.push(s.session.project().clone());
+        agent(&mut s, &[outline(61), outline(62)]);
+        seen.push(s.session.project().clone());
+        hand(&mut s, 71);
+        hand(&mut s, 72);
+        seen.push(s.session.project().clone());
+        agent(&mut s, &[outline(63), outline(64)]);
+        s.end_turn();
+        assert_eq!(s.session.undo_depth(), 5);
+        s.run("edit.undo", json!({}));
+        assert_eq!(*s.session.project(), seen[3]);
+        s.run("edit.undo", json!({}));
+        s.run("edit.undo", json!({}));
+        assert_eq!(*s.session.project(), seen[2]);
+        s.run("edit.undo", json!({}));
+        assert_eq!(*s.session.project(), seen[1]);
+        s.run("edit.undo", json!({}));
+        assert_eq!(*s.session.project(), seen[0]);
+        // An undo in the middle of a turn takes back the whole turn so far.
+        agent(&mut s, &[outline(65), outline(66)]);
+        s.run("edit.undo", json!({}));
+        assert_eq!(*s.session.project(), seen[0]);
     }
     #[test]
     fn chunks_and_tool_updates_merge() {

@@ -200,3 +200,447 @@ fn cancel_leaves_project_alone() {
     }
     assert_eq!(s.revision(), 0);
 }
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e:?}"))
+}
+/// The command fails with this code and field, and the project stays as it was.
+fn refuse(s: &mut Session, id: &str, p: Value, code: &str, field: Option<&str>) {
+    let (before, rev) = (s.project().clone(), s.revision());
+    let e = s.execute(id, &p).expect_err(&format!("{id} {p}"));
+    assert_eq!((e.code.as_str(), e.field.as_deref()), (code, field), "{p}");
+    assert!(
+        Arc::ptr_eq(&before, s.project()) && rev == s.revision(),
+        "{id}"
+    );
+}
+const BAD: &str = "invalid_params";
+const NONE: &str = "00000000000000000000000000000999";
+fn pt(x: i64, y: i64) -> Value {
+    json!({"x": x, "y": y})
+}
+fn net_of<'a>(nets: &'a Value, pin: &str) -> &'a Value {
+    let has = |n: &&Value| n["pins"].as_array().unwrap().contains(&json!(pin));
+    let all = nets["nets"].as_array().unwrap();
+    all.iter().find(has).unwrap()
+}
+fn update(p: &mut Value, key: &str, v: Value) -> Value {
+    p[key] = v;
+    p.clone()
+}
+
+#[test]
+fn child_sheets_ports_and_no_connects() {
+    let mut s = Session::new(samples::divider());
+    let root = String::from(s.project().root);
+    for (p, field) in [
+        (json!({"name": " ", "at": pt(0, 0)}), "name"),
+        (json!({"name": "Main", "at": pt(0, 0)}), "name"),
+        (json!({"name": "a/b", "at": pt(0, 0)}), "name"),
+        (
+            json!({"name": "A", "at": pt(0, 0), "size": pt(0, 5)}),
+            "size",
+        ),
+    ] {
+        refuse(&mut s, "schematic.sheet_add", p, BAD, Some(field));
+    }
+    let far = json!({"name": "A", "at": pt(2_000_000_000, 0)});
+    refuse(&mut s, "schematic.sheet_add", far, BAD, None);
+    let lost = json!({"name": "A", "at": pt(0, 0), "parent": NONE});
+    refuse(&mut s, "schematic.sheet_add", lost, "not_found", None);
+
+    let add = json!({"name": "Amp", "at": pt(0, 0), "size": pt(100, 50)});
+    let a = run(&mut s, "schematic.sheet_add", add)["id"].clone();
+    let deep = json!({"name": "Deep", "at": pt(0, 0), "parent": a});
+    let b = run(&mut s, "schematic.sheet_add", deep)["id"].clone();
+    let port =
+        |sheet: &Value, name: &str, x, y| json!({"sheet": sheet, "name": name, "at": pt(x, y)});
+    run(&mut s, "schematic.sheet_port", port(&a, "in", 0, 20));
+    run(&mut s, "schematic.sheet_port", port(&a, "out", 100, 50));
+    for (p, code, field) in [
+        (port(&a, "in", 100, 0), BAD, Some("name")),
+        (port(&a, "", 100, 0), BAD, Some("name")),
+        (port(&a, "x/y", 100, 0), BAD, Some("name")),
+        (port(&a, "mid", 50, 20), BAD, Some("at")),
+        (port(&a, "off", 0, 51), BAD, Some("at")),
+        (port(&a, "same", 0, 20), BAD, Some("at")),
+        (port(&json!(root), "in", 0, 0), "not_found", None),
+        (port(&json!(NONE), "in", 0, 0), "not_found", None),
+    ] {
+        refuse(&mut s, "schematic.sheet_port", p, code, field);
+    }
+    for c in ["schematic.no_connect", "schematic.junction"] {
+        run(&mut s, c, json!({"at": pt(7, 7), "sheet": a}));
+        let rev = s.revision();
+        run(&mut s, c, json!({"at": pt(7, 7), "sheet": a}));
+        assert_eq!(rev, s.revision(), "the same mark twice is no change");
+        let lost = json!({"at": pt(7, 7), "sheet": NONE});
+        refuse(&mut s, c, lost, "not_found", None);
+    }
+    let seen = run(&mut s, "project.inspect", json!({}));
+    let sheets = seen["sheets"].as_array().unwrap();
+    let find = |id: &Value| sheets.iter().find(|x| x["id"] == *id).unwrap();
+    assert_eq!(find(&a)["no_connects"], json!([pt(7, 7)]));
+    assert_eq!(find(&json!(root))["children"][0]["ports"][0][0], "in");
+
+    // Deleting the box takes the whole subtree; undo brings it back.
+    let wrong = json!({"items": [{"Sheet": [root, b]}]});
+    refuse(&mut s, "edit.delete", wrong, "not_found", Some("items"));
+    run(
+        &mut s,
+        "edit.delete",
+        json!({"items": [{"Sheet": [root, a]}]}),
+    );
+    let p = s.project();
+    assert!(p.sheets.len() == 1 && p.sheets[&p.root].children.is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project().sheets.len(), 3);
+}
+
+/// Root: V1 and ground. Child "Load": R2 to ground, on the port "in".
+#[test]
+fn two_level_project_reaches_the_board() {
+    let mut s = Session::new(Project::default());
+    let g = |x: i64, y: i64| pt(x * 1_270_000, y * 1_270_000);
+    run(&mut s, "project.new", json!({}));
+    let add = json!({"name": "Load", "at": g(10, -10), "size": g(10, 10)});
+    let load = run(&mut s, "schematic.sheet_add", add)["id"].clone();
+    run(
+        &mut s,
+        "schematic.sheet_port",
+        json!({"sheet": load, "name": "in", "at": g(10, -4)}),
+    );
+    let place = |part: &str, d: &str, at: Value, sheet: Option<&Value>| {
+        let mut p = json!({"part": part, "designator": d, "at": at});
+        if let Some(x) = sheet {
+            p["sheet"] = x.clone();
+        }
+        p
+    };
+    for p in [
+        place("V", "V1", g(0, 0), None),
+        place("GND", "#PWR1", g(0, 4), None),
+        place("R", "R1", g(0, 0), Some(&load)),
+        place("R", "R2", g(0, 10), Some(&load)),
+        place("GND", "#PWR2", g(0, 14), Some(&load)),
+    ] {
+        run(&mut s, "schematic.place", p);
+    }
+    for (a, b) in [("V1.2", "#PWR1.1"), ("R1.2", "R2.1"), ("R2.2", "#PWR2.1")] {
+        run(&mut s, "schematic.connect", json!({"from": a, "to": b}));
+    }
+    let up = json!({"path": [g(0, -2), g(0, -4), g(10, -4)], "net_name": "vin"});
+    run(&mut s, "schematic.wire", up);
+    let down = json!({"path": [g(0, -2), g(0, -4)], "net_name": "in", "sheet": load});
+    let port_wire = run(&mut s, "schematic.wire", down)["id"].clone();
+    let mid = json!({"path": [g(0, 5), g(4, 5)], "net_name": "mid", "sheet": load});
+    run(&mut s, "schematic.wire", mid);
+
+    run(&mut s, "board.update_from_schematic", json!({}));
+    let nets = run(&mut s, "net.list", json!({}));
+    let vin = net_of(&nets, "V1.1");
+    assert_eq!(vin["name"], "vin");
+    assert!(vin["pins"].as_array().unwrap().contains(&json!("R1.1")));
+    assert_eq!(net_of(&nets, "R2.1")["name"], "Load/mid");
+    let b = s.project().board.clone().unwrap();
+    let on = |d: &str, pin: &str| {
+        let f = b.footprints.values().find(|f| f.designator == d).unwrap();
+        f.nets[pin].0.clone()
+    };
+    assert_eq!((on("V1", "1"), on("R1", "1")), ("vin".into(), "vin".into()));
+    assert_eq!(on("R1", "2"), "Load/mid");
+    assert_eq!((on("V1", "2"), on("R2", "2")), ("0".into(), "0".into()));
+
+    // A rename that would cut the port is refused; clearing first is the way to say so.
+    let rename = |n: &str| json!({"sheet": load, "wire": port_wire, "name": n});
+    refuse(&mut s, "net.rename", rename("other"), BAD, Some("name"));
+    run(&mut s, "net.rename", rename(""));
+    run(&mut s, "net.rename", rename("other"));
+    let nets = run(&mut s, "net.list", json!({}));
+    assert_eq!(net_of(&nets, "R1.1")["name"], "Load/other");
+}
+
+#[test]
+fn net_rename_changes_every_label_of_the_net() {
+    let mut s = Session::new(samples::divider());
+    let root = s.project().root;
+    let wire = |n: u128| String::from(WireId(n));
+    let q = |w: String, n: &str| json!({"sheet": root, "wire": w, "name": n});
+    // Wire 3 has no label of its own; the net's label sits on wire 2.
+    run(&mut s, "net.rename", q(wire(3), " mid "));
+    let label = |s: &Session, n| {
+        let w = &s.project().sheets[&root].wires[&WireId(n)];
+        w.net_name.clone().unwrap_or_default()
+    };
+    assert_eq!(
+        (label(&s, 2), label(&s, 3)),
+        ("mid".to_string(), "mid".to_string())
+    );
+    assert_eq!(label(&s, 1), "in");
+    run(&mut s, "net.rename", q(wire(3), ""));
+    assert_eq!(
+        (label(&s, 2), label(&s, 3)),
+        ("mid".to_string(), String::new())
+    );
+    refuse(&mut s, "net.rename", q(wire(1), "a\nb"), BAD, Some("name"));
+    refuse(&mut s, "net.rename", q(wire(99), "a"), "not_found", None);
+    let lost = json!({"sheet": NONE, "wire": wire(1), "name": "a"});
+    refuse(&mut s, "net.rename", lost, "not_found", None);
+}
+
+#[test]
+fn rules_and_classes_are_checked() {
+    let mut s = Session::new(samples::divider());
+    let limits = json!({"clearance": 200_000, "width": [100, 200, 300], "via": [600, 300],
+        "annular": 0, "pair_gap": 150, "length": [5, 5]});
+    let bad_limits = [
+        ("clearance", json!(-1)),
+        ("width", json!([200, 100, 300])),
+        ("width", json!([100, 300, 200])),
+        ("width", json!([0, 100, 200])),
+        ("via", json!([300, 300])),
+        ("via", json!([300, 0])),
+        ("annular", json!(-1)),
+        ("pair_gap", json!(0)),
+        ("length", json!([6, 5])),
+        ("length", json!([-1, 5])),
+    ];
+    let rule = json!({"name": "Pair", "scope": {"Pair": ["in", "out"]}, "limits": limits});
+    let class = json!({"name": "Power", "nets": ["in"], "limits": limits});
+    for (kind, good, field, wrong) in [
+        (
+            "rule",
+            rule,
+            "scope",
+            vec![
+                json!({"Pair": ["in", "in"]}),
+                json!({"Net": " "}),
+                json!({"Area": [pt(0, 0), pt(1, 1), pt(0, 0)]}),
+            ],
+        ),
+        ("class", class, "nets", vec![json!(["a", "a"]), json!([""])]),
+    ] {
+        let (set, del) = (format!("{kind}.set"), format!("{kind}.delete"));
+        let id = run(&mut s, &set, good.clone())["id"].clone();
+        assert_ne!(id, json!("0".repeat(32)));
+        refuse(&mut s, &set, good.clone(), BAD, Some("name"));
+        let own = update(&mut good.clone(), "id", id.clone());
+        assert_eq!(run(&mut s, &set, own)["id"], id);
+        let lost = update(&mut good.clone(), "id", json!(NONE));
+        refuse(&mut s, &set, lost, "not_found", None);
+        let mut other = update(&mut good.clone(), "name", json!(""));
+        refuse(&mut s, &set, other.clone(), BAD, Some("name"));
+        other["name"] = json!("Other");
+        for w in wrong {
+            let p = update(&mut other.clone(), field, w);
+            refuse(&mut s, &set, p, BAD, Some(field));
+        }
+        for (key, v) in &bad_limits {
+            let mut p = other.clone();
+            p["limits"][key] = v.clone();
+            refuse(&mut s, &set, p, BAD, Some(&format!("limits.{key}")));
+        }
+        let mut typo = other.clone();
+        typo["limits"]["clearence"] = json!(1);
+        refuse(&mut s, &set, typo, BAD, Some("clearence"));
+        run(&mut s, &del, json!({"id": id}));
+        refuse(&mut s, &del, json!({"id": id}), "not_found", None);
+    }
+    assert!(s.project().rules.is_empty() && s.project().classes.is_empty());
+}
+
+#[test]
+fn hand_routing_checks_its_input() {
+    let mut s = Session::new(samples::divider());
+    let path = json!([pt(17_000_000, 20_000_000), pt(25_000_000, 20_000_000)]);
+    let push = |net: &str, layer: u16| json!({"layer": layer, "net": net, "path": path});
+    refuse(&mut s, "route.push", push("nope", 0), BAD, Some("net"));
+    refuse(&mut s, "route.push", push("in", 44), BAD, Some("layer"));
+    let thin = update(&mut push("in", 0), "width", json!(0));
+    refuse(&mut s, "route.push", thin, BAD, Some("width"));
+    let dot = json!({"layer": 0, "path": [pt(1, 1), pt(1, 1)]});
+    refuse(&mut s, "route.push", dot, BAD, Some("path"));
+    let pair = |a: &str, b: &str| json!({"a": a, "b": b, "layer": 0, "path": path});
+    refuse(&mut s, "route.pair", pair("in", "in"), BAD, Some("b"));
+    refuse(&mut s, "route.pair", pair("nope", "in"), BAD, Some("a"));
+    refuse(&mut s, "route.pair", pair("in", "nope"), BAD, Some("b"));
+    let tune = |net: &str, l: i64| json!({"net": net, "length": l});
+    refuse(&mut s, "route.tune", tune("in", 0), BAD, Some("length"));
+    refuse(&mut s, "route.tune", tune("nope", 5), BAD, Some("net"));
+    // Nothing is routed yet, so there is nothing to lengthen.
+    let e = s
+        .execute("route.tune", &tune("in", 90_000_000))
+        .unwrap_err();
+    assert_eq!(e.code, "no_route");
+}
+#[test]
+fn hand_routing_applies_the_edit_in_one_step() {
+    let mut s = Session::new(samples::divider());
+    let path = json!([pt(5_000_000, 22_000_000), pt(30_000_000, 22_000_000)]);
+    let count = |s: &Session| s.project().board.as_ref().unwrap().tracks.len();
+    let out = run(&mut s, "route.push", json!({"layer": 0, "path": path}));
+    assert_eq!(out["ids"].as_array().unwrap().len(), count(&s));
+    assert_eq!(out["moved"], 0);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(count(&s) == 0 && !s.can_undo());
+    let pair = json!({"a": "in", "b": "out", "layer": 31, "path": path});
+    let out = run(&mut s, "route.pair", pair);
+    assert_eq!(out["ids"].as_array().unwrap().len(), count(&s));
+    assert!(count(&s) >= 2);
+    let want = 40_000_000;
+    let out = run(&mut s, "route.tune", json!({"net": "in", "length": want}));
+    let got = out["length"].as_i64().unwrap();
+    assert!((got - want).abs() <= 100_000, "{got}");
+}
+
+#[test]
+fn saving_a_part_moves_its_wires_but_not_the_board() {
+    let mut s = Session::new(samples::divider());
+    let old = s.project().clone();
+    let id = samples::part_id("R");
+    let mut part = serde_json::to_value(&old.parts[&id]).unwrap();
+    let save = |part: &Value| json!({"id": id, "part": part});
+    for (key, v, field) in [
+        ("name", json!(""), "part.name"),
+        ("name", json!("GND"), "part.name"),
+        ("prefix", json!(" "), "part.prefix"),
+        (
+            "pins",
+            json!([part["pins"][0], part["pins"][0]]),
+            "part.pins",
+        ),
+    ] {
+        let p = save(&update(&mut part.clone(), key, v));
+        refuse(&mut s, "library.part_save", p, BAD, Some(field));
+    }
+    let mut flat = part.clone();
+    flat["footprint"]["pads"][0]["size"] = pt(0, 5);
+    refuse(
+        &mut s,
+        "library.part_save",
+        save(&flat),
+        BAD,
+        Some("part.footprint"),
+    );
+    let lost = json!({"id": NONE, "part": part});
+    refuse(&mut s, "library.part_save", lost, "not_found", None);
+    let copy = json!({"part": part});
+    refuse(&mut s, "library.part_save", copy, BAD, Some("part.name"));
+
+    // R2 sits at (14, 0) grid units without rotation: pin 1 moves from y -2 to y -3.
+    let g = 1_270_000;
+    part["pins"][0]["at"] = pt(0, -3 * g);
+    part["footprint"]["name"] = json!("R_big");
+    run(&mut s, "library.part_save", save(&part));
+    let p = s.project();
+    assert_eq!(p.board, old.board);
+    assert_eq!(
+        p.sheets[&p.root].symbols, old.sheets[&old.root].symbols,
+        "symbols stay as they were"
+    );
+    let w = &p.sheets[&p.root].wires[&WireId(2)];
+    assert_eq!(w.path.last(), Some(&Pt::new(14 * g, -3 * g)));
+    let (a, b) = (cc_net::extract(&old).0, cc_net::extract(p).0);
+    assert_eq!(a, b, "the same pins stay connected");
+    run(&mut s, "board.update_from_schematic", json!({}));
+    let board = s.project().board.clone().unwrap();
+    assert_ne!(Some(&board), old.board.as_ref());
+
+    // A pin that is gone lets its wire go.
+    part["pins"].as_array_mut().unwrap().remove(0);
+    run(&mut s, "library.part_save", save(&part));
+    let p = s.project();
+    assert_eq!(p.sheets[&p.root].wires[&WireId(2)].to, None);
+    part["name"] = json!("R copy");
+    let new = run(&mut s, "library.part_save", json!({"part": part}));
+    let place = json!({"part": new["id"], "at": pt(0, 0)});
+    run(&mut s, "schematic.place", place);
+}
+
+#[test]
+fn moving_a_symbol_keeps_every_connection() {
+    let old = samples::divider();
+    let pins =
+        |p: &Project| -> Vec<_> { cc_net::extract(p).0.into_iter().map(|n| n.pins).collect() };
+    for (id, symbol) in &old.sheets[&old.root].symbols {
+        for (dx, dy) in [(1, 0), (0, 1), (3, 0), (0, -1), (-1, 2)] {
+            let mut s = Session::new(old.clone());
+            let to = symbol.at + Pt::new(dx * 1_270_000, dy * 1_270_000);
+            run(&mut s, "schematic.move", json!({"id": id, "to": to}));
+            let name = &symbol.designator;
+            assert_eq!(pins(&old), pins(s.project()), "{name} by {dx}, {dy}");
+        }
+    }
+}
+
+#[test]
+fn sheet_boxes_move_with_their_ports() {
+    let mut s = Session::new(samples::divider());
+    let pt = |x: i64, y: i64| json!({"x": x, "y": y});
+    let add = json!({"name": "Amp", "at": pt(0, 0), "size": pt(100, 50)});
+    let id = run(&mut s, "schematic.sheet_add", add)["id"].clone();
+    for (name, x, y) in [("in", 0, 20), ("out", 100, 30)] {
+        run(
+            &mut s,
+            "schematic.sheet_port",
+            json!({"sheet": id, "name": name, "at": pt(x, y)}),
+        );
+    }
+    let edit = json!({"sheet": id, "name": "Gain", "at": pt(10, 10), "size": pt(200, 40)});
+    run(&mut s, "schematic.sheet_set", edit);
+    let boxed = |s: &Session| s.project().sheets[&s.project().root].children[0].clone();
+    let r = boxed(&s);
+    let ports: Vec<_> = r
+        .ports
+        .iter()
+        .map(|(n, p)| (n.as_str(), p.x.0, p.y.0))
+        .collect();
+    assert_eq!(ports, [("in", 10, 30), ("out", 210, 40)]);
+    assert_eq!(s.project().sheets[&r.sheet].name, "Gain");
+    let small = json!({"sheet": id, "size": pt(200, 25)});
+    refuse(&mut s, "schematic.sheet_set", small, BAD, Some("size"));
+    run(
+        &mut s,
+        "schematic.port_delete",
+        json!({"sheet": id, "name": "in"}),
+    );
+    assert_eq!(boxed(&s).ports.len(), 1);
+    let gone = json!({"sheet": id, "name": "in"});
+    refuse(&mut s, "schematic.port_delete", gone, "not_found", None);
+    run(&mut s, "schematic.no_connect", json!({"at": pt(7, 7)}));
+    run(&mut s, "schematic.unmark", json!({"at": pt(7, 7)}));
+    refuse(
+        &mut s,
+        "schematic.unmark",
+        json!({"at": pt(7, 7)}),
+        "not_found",
+        None,
+    );
+}
+
+#[test]
+fn connect_never_joins_a_third_net() {
+    // A tall wall of pins between the two parts leaves no clear path.
+    let mut s = session();
+    let g = 1_270_000;
+    place(&mut s, 0, 0);
+    place(&mut s, 60 * g, 0);
+    run(
+        &mut s,
+        "schematic.connect",
+        json!({"from": "R1.2", "to": "R2.1"}),
+    );
+    run(&mut s, "edit.undo", json!({}));
+    place(&mut s, 30 * g, 30 * g);
+    let wall = json!([{"x": 28 * g, "y": -30 * g}, {"x": 28 * g, "y": 30 * g}]);
+    run(&mut s, "schematic.wire", json!({"path": wall}));
+    let marks: Vec<_> = (-30..30).collect();
+    for y in marks {
+        run(
+            &mut s,
+            "schematic.junction",
+            json!({"at": {"x": 28 * g, "y": y * g}}),
+        );
+    }
+    let ask = json!({"from": "R1.2", "to": "R2.1"});
+    refuse(&mut s, "schematic.connect", ask, "blocked", None);
+}

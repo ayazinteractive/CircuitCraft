@@ -1,5 +1,11 @@
 //! Command table: the UI, MCP and the agent read the same list.
 use crate::{CommandSpec, Effect};
+/// Schema pieces used by several commands.
+macro_rules! schema {
+    (pt) => { r#"{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}"# };
+    (limits) => { concat!(r#"{"type":"object","description":"Lengths in nm; leave out what you do not limit","properties":{"clearance":{"type":"integer","minimum":0},"width":{"type":"array","description":"[min, preferred, max]","items":{"type":"integer","minimum":1},"minItems":3,"maxItems":3},"via":{"type":"array","description":"[size, drill]","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2},"annular":{"type":"integer","minimum":0},"pair_gap":{"type":"integer","minimum":1},"length":{"type":"array","description":"[min, max]","items":{"type":"integer","minimum":0},"minItems":2,"maxItems":2}},"additionalProperties":false}"#) };
+    (drawings) => { concat!(r#"{"type":"array","items":{"type":"object","properties":{"layer":{"type":"integer","minimum":0,"maximum":65535},"width":{"type":"integer"},"kind":{"oneOf":[{"type":"object","properties":{"Seg":{"oneOf":[{"type":"object","properties":{"Line":{"type":"object","properties":{"a":"#, schema!(pt), r#","b":"#, schema!(pt), r#"},"required":["a","b"]}},"required":["Line"]},{"type":"object","properties":{"Arc":{"type":"object","properties":{"a":"#, schema!(pt), r#","mid":"#, schema!(pt), r#","b":"#, schema!(pt), r#"},"required":["a","mid","b"]}},"required":["Arc"]}]}},"required":["Seg"]},{"type":"object","properties":{"Circle":{"type":"object","properties":{"c":"#, schema!(pt), r#","r":{"type":"integer"}},"required":["c","r"]}},"required":["Circle"]},{"type":"object","properties":{"Poly":{"type":"object","properties":{"outer":{"type":"array","items":"#, schema!(pt), r#"},"holes":{"type":"array","items":{"type":"array","items":"#, schema!(pt), r#"}}},"required":["outer","holes"]}},"required":["Poly"]},{"type":"object","properties":{"Text":{"type":"object","properties":{"at":"#, schema!(pt), r#","text":{"type":"string"},"height":{"type":"integer"},"rot":{"type":"integer"}},"required":["at","text","height","rot"]}},"required":["Text"]}]}},"required":["layer","width","kind"],"additionalProperties":false}}"#) };
+}
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "project.new",
@@ -63,7 +69,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         icon: "delete",
         shortcut: Some("Delete"),
         effect: Effect::Destructive,
-        input: r#"{"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"oneOf":[{"type":"object","properties":{"Symbol":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Symbol"],"additionalProperties":false},{"type":"object","properties":{"Wire":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Wire"],"additionalProperties":false},{"type":"object","properties":{"Footprint":{"type":"string"}},"required":["Footprint"],"additionalProperties":false},{"type":"object","properties":{"Track":{"type":"string"}},"required":["Track"],"additionalProperties":false},{"type":"object","properties":{"Via":{"type":"string"}},"required":["Via"],"additionalProperties":false},{"type":"object","properties":{"Zone":{"type":"string"}},"required":["Zone"],"additionalProperties":false}]}}},"required":["items"],"additionalProperties":false}"#,
+        input: r#"{"type":"object","properties":{"items":{"type":"array","minItems":1,"items":{"oneOf":[{"type":"object","properties":{"Symbol":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Symbol"],"additionalProperties":false},{"type":"object","description":"[parent sheet, child sheet]: the box and everything on the child","properties":{"Sheet":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Sheet"],"additionalProperties":false},{"type":"object","properties":{"Wire":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Wire"],"additionalProperties":false},{"type":"object","properties":{"Footprint":{"type":"string"}},"required":["Footprint"],"additionalProperties":false},{"type":"object","properties":{"Track":{"type":"string"}},"required":["Track"],"additionalProperties":false},{"type":"object","properties":{"Via":{"type":"string"}},"required":["Via"],"additionalProperties":false},{"type":"object","properties":{"Zone":{"type":"string"}},"required":["Zone"],"additionalProperties":false}]}}},"required":["items"],"additionalProperties":false}"#,
     },
     CommandSpec {
         id: "schematic.place",
@@ -127,7 +133,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         icon: "junction",
         shortcut: Some("J"),
         effect: Effect::Edit,
-        input: r#"{"type":"object","properties":{"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false}},"required":["at"],"additionalProperties":false}"#,
+        input: r#"{"type":"object","properties":{"at":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},"sheet":{"type":"string"}},"required":["at"],"additionalProperties":false}"#,
     },
     CommandSpec {
         id: "net.list",
@@ -181,7 +187,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         id: "board.rotate",
         label: "Rotate footprint",
         icon: "rotate",
-        shortcut: None,
+        shortcut: Some("R"),
         effect: Effect::Edit,
         input: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
     },
@@ -296,5 +302,183 @@ pub const COMMANDS: &[CommandSpec] = &[
         shortcut: None,
         effect: Effect::Read,
         input: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "schematic.no_connect",
+        label: "Add no connect",
+        icon: "no_connect",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"at":"#,
+            schema!(pt),
+            r#","sheet":{"type":"string"}},"required":["at"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "schematic.sheet_add",
+        label: "Add child sheet",
+        icon: "sheet",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"name":{"type":"string"},"at":"#,
+            schema!(pt),
+            r#","size":"#,
+            schema!(pt),
+            r#","parent":{"type":"string"}},"required":["name","at"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "schematic.sheet_port",
+        label: "Add sheet port",
+        icon: "port",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"sheet":{"type":"string"},"name":{"type":"string"},"at":"#,
+            schema!(pt),
+            r#"},"required":["sheet","name","at"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "schematic.sheet_set",
+        label: "Edit child sheet",
+        icon: "sheet",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"sheet":{"type":"string"},"name":{"type":"string"},"at":"#,
+            schema!(pt),
+            r#","size":"#,
+            schema!(pt),
+            r#"},"required":["sheet"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "schematic.port_delete",
+        label: "Delete sheet port",
+        icon: "port",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: r#"{"type":"object","properties":{"sheet":{"type":"string"},"name":{"type":"string"}},"required":["sheet","name"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "schematic.unmark",
+        label: "Remove junction or no connect",
+        icon: "delete",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"at":"#,
+            schema!(pt),
+            r#","sheet":{"type":"string"}},"required":["at"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "net.rename",
+        label: "Rename net",
+        icon: "label",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: r#"{"type":"object","properties":{"sheet":{"type":"string"},"wire":{"type":"string"},"name":{"type":"string"}},"required":["sheet","wire","name"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "rule.set",
+        label: "Set design rule",
+        icon: "rule",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"scope":{"oneOf":[{"const":"All"},{"type":"object","properties":{"Area":{"type":"array","items":"#,
+            schema!(pt),
+            r#","minItems":3}},"required":["Area"],"additionalProperties":false},{"type":"object","properties":{"Net":{"type":"string"}},"required":["Net"],"additionalProperties":false},{"type":"object","properties":{"Pair":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"required":["Pair"],"additionalProperties":false}]},"limits":"#,
+            schema!(limits),
+            r#"},"required":["name","scope","limits"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "rule.delete",
+        label: "Delete design rule",
+        icon: "delete",
+        shortcut: None,
+        effect: Effect::Destructive,
+        input: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "class.set",
+        label: "Set net class",
+        icon: "netlist",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"nets":{"type":"array","items":{"type":"string"}},"limits":"#,
+            schema!(limits),
+            r#"},"required":["name","nets","limits"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "class.delete",
+        label: "Delete net class",
+        icon: "delete",
+        shortcut: None,
+        effect: Effect::Destructive,
+        input: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "route.push",
+        label: "Push route",
+        icon: "push",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"layer":{"type":"integer","minimum":0,"maximum":65535},"net":{"type":"string"},"path":{"type":"array","items":"#,
+            schema!(pt),
+            r#","minItems":2},"width":{"type":"integer","minimum":1}},"required":["layer","path"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "route.pair",
+        label: "Route pair",
+        icon: "pair",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"},"layer":{"type":"integer","minimum":0,"maximum":65535},"path":{"type":"array","items":"#,
+            schema!(pt),
+            r#","minItems":2}},"required":["a","b","layer","path"],"additionalProperties":false}"#
+        ),
+    },
+    CommandSpec {
+        id: "route.tune",
+        label: "Tune length",
+        icon: "tune",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: r#"{"type":"object","properties":{"net":{"type":"string"},"length":{"type":"integer","minimum":1}},"required":["net","length"],"additionalProperties":false}"#,
+    },
+    CommandSpec {
+        id: "library.part_save",
+        label: "Save part",
+        icon: "save",
+        shortcut: None,
+        effect: Effect::Edit,
+        input: concat!(
+            r#"{"type":"object","properties":{"id":{"type":"string"},"part":{"type":"object","properties":{"name":{"type":"string"},"prefix":{"type":"string"},"pins":{"type":"array","items":{"type":"object","properties":{"number":{"type":"string"},"name":{"type":"string"},"at":"#,
+            schema!(pt),
+            r#","dir":{"type":"integer"},"kind":{"enum":["Input","Output","Bidirectional","Passive","PowerIn","PowerOut","OpenCollector","NoConnect"]}},"required":["number","name","at","dir","kind"],"additionalProperties":false}},"drawings":"#,
+            schema!(drawings),
+            r#","footprint":{"type":["object","null"],"properties":{"name":{"type":"string"},"pads":{"type":"array","items":{"type":"object","properties":{"number":{"type":"string"},"at":"#,
+            schema!(pt),
+            r#","rot":{"type":"integer"},"size":"#,
+            schema!(pt),
+            r#","shape":{"oneOf":[{"enum":["Round","Rect","Oval"]},{"type":"object","properties":{"RoundRect":{"type":"object","properties":{"radius":{"type":"integer"}},"required":["radius"]}},"required":["RoundRect"]},{"type":"object","properties":{"Polygon":{"type":"array","items":"#,
+            schema!(pt),
+            r#"}},"required":["Polygon"]}]},"drill":{"type":["object","null"],"properties":{"size":"#,
+            schema!(pt),
+            r#","plated":{"type":"boolean"}},"required":["size","plated"]},"layers":{"type":"array","items":{"type":"integer"}}},"required":["number","at","rot","size","shape","layers"],"additionalProperties":false}},"drawings":"#,
+            schema!(drawings),
+            r#","height":{"type":"integer"}},"required":["name","pads","drawings","height"],"additionalProperties":false},"spice":{"type":["object","null"],"properties":{"element":{"type":"string","minLength":1,"maxLength":1},"nodes":{"type":"array","items":{"type":"string"}},"card":{"type":["string","null"]}},"required":["element","nodes"],"additionalProperties":false},"fields":{"type":"object","additionalProperties":{"type":"string"}}},"required":["name","prefix","pins","drawings","fields"],"additionalProperties":false}},"required":["part"],"additionalProperties":false}"#
+        ),
     },
 ];

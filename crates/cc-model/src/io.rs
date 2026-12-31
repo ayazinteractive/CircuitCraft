@@ -7,6 +7,10 @@ use std::{fs, io::Write, path::Path};
 /// The format this version writes, and the newest one it can read.
 pub const FORMAT: u32 = 1;
 const MANIFEST: &str = "project.ccraft";
+/// While this file exists the `.tmp` files are complete and are the project; see `save`.
+const COMMITTED: &str = "save.commit";
+/// 1 km in nm: file coordinates beyond this could overflow the geometry math.
+const MAX_POINT: i64 = 1_000_000_000_000;
 
 /// The file list lives here: stale files left in the folder are not loaded.
 #[derive(Serialize, Deserialize)]
@@ -33,18 +37,48 @@ fn check_format(format: u64) -> Result<(), String> {
     }
     Ok(())
 }
-fn write<T: Serialize>(dir: &Path, name: &str, v: &T) -> Result<(), String> {
-    let path = dir.join(name);
-    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+/// Is every `x` and `y` within ±`limit`?
+pub fn points_within(v: &Value, limit: i64) -> bool {
+    match v {
+        Value::Object(o) => o.iter().all(|(k, v)| match v {
+            Value::Number(n) if k == "x" || k == "y" => {
+                n.as_i64().is_some_and(|n| (-limit..=limit).contains(&n))
+            }
+            _ => points_within(v, limit),
+        }),
+        Value::Array(a) => a.iter().all(|v| points_within(v, limit)),
+        _ => true,
+    }
+}
+fn tmp(name: &str) -> String {
+    format!("{name}.tmp")
+}
+fn fault(path: &Path, e: impl std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
+}
+/// Writes `<name>.tmp`; `publish` gives it its real name.
+fn stage<T: Serialize>(dir: &Path, name: &str, v: &T) -> Result<(), String> {
+    let path = dir.join(tmp(name));
     // Goes through Value so that keys are sorted.
-    let value = serde_json::to_value(v).map_err(|e| err(&e))?;
-    let mut text = serde_json::to_string_pretty(&value).map_err(|e| err(&e))?;
+    let value = serde_json::to_value(v).map_err(|e| fault(&path, e))?;
+    let mut text = serde_json::to_string_pretty(&value).map_err(|e| fault(&path, e))?;
     text.push('\n');
-    let tmp = dir.join(format!("{name}.tmp"));
-    let mut f = fs::File::create(&tmp).map_err(|e| err(&e))?;
-    f.write_all(text.as_bytes()).map_err(|e| err(&e))?;
-    f.sync_all().map_err(|e| err(&e))?;
-    fs::rename(&tmp, &path).map_err(|e| err(&e))
+    let mut f = fs::File::create(&path).map_err(|e| fault(&path, e))?;
+    f.write_all(text.as_bytes()).map_err(|e| fault(&path, e))?;
+    f.sync_all().map_err(|e| fault(&path, e))
+}
+fn publish(dir: &Path, name: &str) -> Result<(), String> {
+    let path = dir.join(name);
+    match fs::rename(dir.join(tmp(name)), &path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(fault(&path, e)),
+        _ => Ok(()),
+    }
+}
+/// Makes renames durable. Not every platform can sync a folder, so failure is ignored.
+fn sync(dir: &Path) {
+    for d in [dir.to_path_buf(), dir.join("sheets"), dir.join("parts")] {
+        let _ = fs::File::open(d).and_then(|f| f.sync_all());
+    }
 }
 /// The first field that is in the file but not in the model.
 fn unknown(file: &Value, model: &Value) -> Option<String> {
@@ -58,8 +92,11 @@ fn unknown(file: &Value, model: &Value) -> Option<String> {
     }
 }
 fn read<T: Serialize + DeserializeOwned>(dir: &Path, name: &str) -> Result<T, String> {
-    let path = dir.join(name);
-    let err = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let mut path = dir.join(name);
+    if dir.join(COMMITTED).exists() && dir.join(tmp(name)).exists() {
+        path = dir.join(tmp(name));
+    }
+    let err = |e: &dyn std::fmt::Display| fault(&path, e);
     let text = fs::read_to_string(&path).map_err(|e| err(&e))?;
     let value: Value = serde_json::from_str(&text).map_err(|e| err(&e))?;
     if name == MANIFEST {
@@ -69,6 +106,9 @@ fn read<T: Serialize + DeserializeOwned>(dir: &Path, name: &str) -> Result<T, St
                 .ok_or_else(|| err(&"missing \"format\""))?,
         )?;
     }
+    if !points_within(&value, MAX_POINT) {
+        return Err(err(&"a coordinate is out of range"));
+    }
     let out = T::deserialize(&value).map_err(|e| err(&e))?;
     let model = serde_json::to_value(&out).map_err(|e| err(&e))?;
     match unknown(&value, &model) {
@@ -77,16 +117,86 @@ fn read<T: Serialize + DeserializeOwned>(dir: &Path, name: &str) -> Result<T, St
     }
 }
 
+impl Manifest {
+    fn files(&self) -> Vec<String> {
+        let sheets = self.sheets.iter().map(|id| file("sheets", id.0));
+        let parts = self.parts.iter().map(|id| file("parts", id.0));
+        let board = self.board.then(|| "board.json".to_string());
+        sheets.chain(parts).chain(board).collect()
+    }
+}
+/// Saves in two steps: every file is written next to the old one, then `save.commit` makes them the project.
+/// A crash before that leaves the old project, a crash after it the new one; the next save tidies up.
 pub fn save(p: &Project, dir: &Path) -> Result<(), String> {
     check_format(p.format.into())?;
+    // Without a manifest the files in the folder are not known to be this project's.
+    let ours = dir.join(MANIFEST).exists();
+    finish(dir)?;
+    stage_all(p, dir)?;
+    sync(dir);
+    commit(dir)?;
+    finish(dir)?;
+    if ours {
+        remove_stale(p, dir);
+    }
+    Ok(())
+}
+fn commit(dir: &Path) -> Result<(), String> {
+    let path = dir.join(COMMITTED);
+    fs::File::create(&path).map_err(|e| fault(&path, e))?;
+    sync(dir);
+    Ok(())
+}
+/// Completes a committed save, also one that another run left half done.
+fn finish(dir: &Path) -> Result<(), String> {
+    let mark = dir.join(COMMITTED);
+    if !mark.exists() {
+        return Ok(());
+    }
+    let m: Manifest = read(dir, MANIFEST)?;
+    for name in m.files() {
+        publish(dir, &name)?;
+    }
+    publish(dir, MANIFEST)?;
+    sync(dir);
+    fs::remove_file(&mark).map_err(|e| fault(&mark, e))?;
+    sync(dir);
+    Ok(())
+}
+/// Deletes sheets and parts that are no longer in the project. The save is already complete, so a file that
+/// cannot be deleted is left behind; loading ignores it.
+fn remove_stale(p: &Project, dir: &Path) {
+    let sheets: Vec<u128> = p.sheets.keys().map(|k| k.0).collect();
+    let parts: Vec<u128> = p.parts.keys().map(|k| k.0).collect();
+    for (kind, keep) in [("sheets", sheets), ("parts", parts)] {
+        for f in fs::read_dir(dir.join(kind)).into_iter().flatten().flatten() {
+            let name = f.file_name();
+            let id = name.to_str().and_then(own_id);
+            if id.is_some_and(|id| !keep.contains(&id)) && f.file_type().is_ok_and(|t| t.is_file())
+            {
+                let _ = fs::remove_file(f.path());
+            }
+        }
+    }
+}
+/// The id in a file name that `file` made, with or without `.tmp`.
+fn own_id(name: &str) -> Option<u128> {
+    let hex = name
+        .strip_suffix(".tmp")
+        .unwrap_or(name)
+        .strip_suffix(".json")?;
+    let id = u128::from_str_radix(hex, 16).ok()?;
+    (format!("{id:032x}") == hex).then_some(id)
+}
+fn stage_all(p: &Project, dir: &Path) -> Result<(), String> {
     for sub in ["sheets", "parts"] {
         fs::create_dir_all(dir.join(sub)).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     for (id, s) in &p.sheets {
-        write(dir, &file("sheets", id.0), s)?;
+        stage(dir, &file("sheets", id.0), s)?;
     }
     for (id, s) in &p.parts {
-        write(dir, &file("parts", id.0), s)?;
+        stage(dir, &file("parts", id.0), s)?;
     }
     if let Some(board) = &p.board {
         let mut board = board.clone();
@@ -94,7 +204,7 @@ pub fn save(p: &Project, dir: &Path) -> Result<(), String> {
             z.fill.clear();
             z.filled_at = None;
         }
-        write(dir, "board.json", &board)?;
+        stage(dir, "board.json", &board)?;
     }
     let manifest = Manifest {
         format: p.format,
@@ -107,13 +217,35 @@ pub fn save(p: &Project, dir: &Path) -> Result<(), String> {
         rules: p.rules.clone(),
         analyses: p.analyses.clone(),
     };
-    write(dir, MANIFEST, &manifest)
+    stage(dir, MANIFEST, &manifest)
+}
+/// Every child sheet exists, is used once and does not contain itself.
+fn check_tree(p: &Project) -> Result<(), String> {
+    let mut parent = BTreeMap::new();
+    for (id, s) in &p.sheets {
+        for c in &s.children {
+            if !p.sheets.contains_key(&c.sheet) {
+                return Err(format!("sheet {}: a child sheet is missing", s.name));
+            }
+            if c.sheet == p.root || parent.insert(c.sheet, *id).is_some() {
+                return Err(format!("sheet {}: a child sheet is used twice", s.name));
+            }
+        }
+    }
+    for start in p.sheets.keys() {
+        // A chain of parents longer than the number of sheets is a loop.
+        let mut chain = std::iter::successors(parent.get(start), |up| parent.get(up));
+        if chain.nth(p.sheets.len()).is_some() {
+            return Err("a sheet contains itself".into());
+        }
+    }
+    Ok(())
 }
 pub fn load(dir: &Path) -> Result<Project, String> {
     let m: Manifest = read(dir, MANIFEST)?;
     let sheets = m.sheets.into_iter();
     let parts = m.parts.into_iter();
-    Ok(Project {
+    let p = Project {
         format: m.format,
         name: m.name,
         root: m.root,
@@ -127,7 +259,9 @@ pub fn load(dir: &Path) -> Result<Project, String> {
         classes: m.classes,
         rules: m.rules,
         analyses: m.analyses,
-    })
+    };
+    check_tree(&p)?;
+    Ok(p)
 }
 
 #[cfg(test)]
@@ -162,5 +296,119 @@ mod tests {
         edit("board.json", "{", "");
         assert!(load(&a).is_ok());
         fs::remove_dir_all(base).unwrap();
+    }
+    fn temp() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ccraft-{:032x}", SheetId::new().0))
+    }
+    /// Adds a child sheet and drops a part, so both lists change.
+    fn changed(p: &Project) -> Project {
+        let mut q = p.clone();
+        let id = SheetId::new();
+        q.name = "changed".into();
+        q.sheets.insert(id, Sheet::default());
+        q.sheets.get_mut(&p.root).unwrap().children.push(SheetRef {
+            sheet: id,
+            at: Pt::default(),
+            size: Pt::new(1, 1),
+            ports: vec![],
+        });
+        q.parts.pop_first();
+        q
+    }
+    #[test]
+    fn a_crash_while_saving_leaves_a_whole_project() {
+        let old = samples::divider();
+        let new = changed(&old);
+        let mut files: Vec<String> = new.sheets.keys().map(|k| file("sheets", k.0)).collect();
+        files.extend(new.parts.keys().map(|k| file("parts", k.0)));
+        files.extend(["board.json".into(), MANIFEST.into()]);
+        // Crash before the commit: some or all of the new files are written.
+        let dir = temp();
+        save(&old, &dir).unwrap();
+        stage_all(&new, &dir).unwrap();
+        assert_eq!(load(&dir).unwrap(), old);
+        for f in &files {
+            fs::write(dir.join(tmp(f)), "{ half").unwrap();
+            assert_eq!(load(&dir).unwrap(), old);
+        }
+        save(&new, &dir).unwrap();
+        assert_eq!(load(&dir).unwrap(), new);
+        fs::remove_dir_all(&dir).unwrap();
+        // Crash after the commit, with the first `n` files renamed.
+        for n in 0..=files.len() {
+            let dir = temp();
+            save(&old, &dir).unwrap();
+            stage_all(&new, &dir).unwrap();
+            commit(&dir).unwrap();
+            for f in &files[..n] {
+                publish(&dir, f).unwrap();
+            }
+            assert_eq!(load(&dir).unwrap(), new, "{n}");
+            save(&old, &dir).unwrap();
+            assert_eq!(load(&dir).unwrap(), old, "{n}");
+            assert!(!dir.join(COMMITTED).exists());
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+    #[test]
+    fn saving_removes_only_its_own_stale_files() {
+        let dir = temp();
+        let new = samples::divider();
+        let old = changed(&new);
+        let gone = file("sheets", old.sheets.keys().last().unwrap().0);
+        let alien = [
+            "sheets/notes.json",
+            "sheets/0000000000000000000000000000000A.json",
+            "sheets/00000000000000000000000000000077.txt",
+            "parts/77.json",
+            "00000000000000000000000000000077.json",
+        ];
+        let orphan = file("parts", 0x77);
+        save(&old, &dir).unwrap();
+        for f in alien {
+            fs::write(dir.join(f), "mine").unwrap();
+        }
+        fs::create_dir(dir.join(file("sheets", 0x78))).unwrap();
+        fs::write(dir.join(&orphan), "{}").unwrap();
+        save(&new, &dir).unwrap();
+        assert!(!dir.join(&gone).exists() && !dir.join(&orphan).exists());
+        assert!(alien.iter().all(|f| dir.join(f).exists()));
+        assert!(dir.join(file("sheets", 0x78)).is_dir());
+        assert_eq!(load(&dir).unwrap(), new);
+        // A folder that lost its manifest keeps everything.
+        fs::remove_file(dir.join(MANIFEST)).unwrap();
+        fs::write(dir.join(&orphan), "{}").unwrap();
+        save(&new, &dir).unwrap();
+        assert!(dir.join(&orphan).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_broken_sheet_tree_is_rejected() {
+        let p = changed(&samples::divider());
+        let child = p.sheets[&p.root].children[0].clone();
+        assert!(check_tree(&p).is_ok());
+        let with = |parent: SheetId, sheet: SheetId| {
+            let mut q = p.clone();
+            let c = SheetRef {
+                sheet,
+                ..child.clone()
+            };
+            q.sheets.get_mut(&parent).unwrap().children.push(c);
+            check_tree(&q).is_err()
+        };
+        assert!(with(p.root, child.sheet), "used twice");
+        assert!(with(child.sheet, p.root), "root as a child");
+        assert!(with(p.root, SheetId(9)), "missing");
+        let mut q = p.clone();
+        q.root = SheetId(9);
+        q.sheets
+            .get_mut(&child.sheet)
+            .unwrap()
+            .children
+            .push(SheetRef {
+                sheet: p.root,
+                ..child.clone()
+            });
+        assert!(check_tree(&q).is_err(), "a loop");
     }
 }

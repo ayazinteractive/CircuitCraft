@@ -1,7 +1,11 @@
 //! Session and commands. `Session::execute` is the only way to change the project.
 mod access;
+mod library;
+mod rules;
 mod run;
+mod sheets;
 mod table;
+mod tracks;
 pub use access::{Access, effect};
 use cc_model::Project;
 use serde_json::Value;
@@ -50,6 +54,14 @@ impl Session {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+    /// Number of undo steps; pair with `squash`.
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+    /// Merges every step made since `undo_depth()` returned `depth` into one.
+    pub fn squash(&mut self, depth: usize) {
+        self.undo.truncate(depth + 1);
     }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()

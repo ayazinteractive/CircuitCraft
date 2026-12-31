@@ -1,17 +1,17 @@
-//! Command bodies. `next` changes only through `Arc::make_mut`; on error the caller discards it.
-use crate::{Access, CommandError};
+//! Command dispatch and shared helpers. `next` changes only through `Arc::make_mut`; on error the caller discards it.
+use crate::{Access, CommandError, library, rules, sheets, tracks};
 use cc_model::*;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-type Res<T> = Result<T, CommandError>;
-const GRID: i64 = 1_270_000;
-/// 1 km; keeps geometry math from overflowing.
+pub(crate) type Res<T> = Result<T, CommandError>;
+pub(crate) const GRID: i64 = 1_270_000;
+/// 1 km; keeps geometry math from overflowing. Points are held to 1 m.
 const MAX_COORD: f64 = 1e12;
+pub(crate) const MAX_POINT: i64 = 1_000_000_000;
 
 pub fn err(code: &str, message: impl Into<String>) -> CommandError {
     CommandError {
@@ -20,16 +20,16 @@ pub fn err(code: &str, message: impl Into<String>) -> CommandError {
         field: None,
     }
 }
-fn bad(field: &str, message: impl Into<String>) -> CommandError {
+pub(crate) fn bad(field: &str, message: impl Into<String>) -> CommandError {
     CommandError {
         field: Some(field.into()),
         ..err("invalid_params", message)
     }
 }
-fn failed(e: impl std::fmt::Display) -> CommandError {
+pub(crate) fn failed(e: impl std::fmt::Display) -> CommandError {
     err("failed", e.to_string())
 }
-fn missing(what: &str) -> CommandError {
+pub(crate) fn missing(what: &str) -> CommandError {
     err(
         "not_found",
         format!("Not found: {what}. Look it up with project.inspect or library.search"),
@@ -75,6 +75,12 @@ pub fn parse<T: DeserializeOwned>(v: &Value) -> Res<T> {
             "A number is out of range; the limit is 1e12 in either direction",
         ));
     }
+    if !io::points_within(&v, MAX_POINT) {
+        return Err(err(
+            "invalid_params",
+            "A coordinate is out of range; the limit is 1 m (1000000000 nm) in either direction",
+        ));
+    }
     serde_json::from_value(v).map_err(|e| {
         let message = e.to_string();
         CommandError {
@@ -85,10 +91,11 @@ pub fn parse<T: DeserializeOwned>(v: &Value) -> Res<T> {
     })
 }
 macro_rules! params { ($($n:ident { $($(#[$m:meta])* $f:ident: $t:ty),* })*) => { $(
-    #[derive(Deserialize)]
+    #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
-    pub struct $n { $($(#[$m])* $f: $t),* }
+    pub struct $n { $($(#[$m])* pub $f: $t),* }
 )* } }
+pub(crate) use params;
 params! {
     Empty {}
     PathP { path: PathBuf }
@@ -100,7 +107,7 @@ params! {
     WireP { path: Vec<Pt>, net_name: Option<String>, sheet: Option<SheetId> }
     Connect { from: String, to: String }
     SetField { id: SymbolId, key: String, value: String }
-    At { at: Pt }
+    At { at: Pt, sheet: Option<SheetId> }
     Outline { width: Nm, height: Nm }
     MoveFootprint { id: FootprintId, to: Pt }
     FootprintP { id: FootprintId }
@@ -148,7 +155,7 @@ fn ensure_board(p: &mut Project) -> &mut Board {
         }
     })
 }
-fn board(p: &Project) -> Res<&Board> {
+pub(crate) fn board(p: &Project) -> Res<&Board> {
     p.board.as_ref().ok_or_else(|| {
         err(
             "no_board",
@@ -156,7 +163,7 @@ fn board(p: &Project) -> Res<&Board> {
         )
     })
 }
-fn board_mut(p: &mut Arc<Project>) -> Res<&mut Board> {
+pub(crate) fn board_mut(p: &mut Arc<Project>) -> Res<&mut Board> {
     board(p)?;
     Ok(ensure_board(Arc::make_mut(p)))
 }
@@ -173,7 +180,7 @@ fn footprint(p: &mut Arc<Project>, id: FootprintId) -> Res<&mut Placed> {
     }
     Ok(f)
 }
-fn copper(p: &Project, layer: LayerId) -> Res<()> {
+pub(crate) fn copper(p: &Project, layer: LayerId) -> Res<()> {
     let ok = board(p)?
         .layers
         .iter()
@@ -192,14 +199,14 @@ fn sheet_of(p: &Project, id: SymbolId) -> Res<SheetId> {
         .map(|(k, _)| *k)
         .ok_or_else(|| missing("symbol"))
 }
-fn sheet_mut(p: &mut Project, id: Option<SheetId>) -> Res<(SheetId, &mut Sheet)> {
+pub(crate) fn sheet_mut(p: &mut Project, id: Option<SheetId>) -> Res<(SheetId, &mut Sheet)> {
     ensure_root(p);
     let id = id.unwrap_or(p.root);
     let s = p.sheets.get_mut(&id).ok_or_else(|| missing("sheet"))?;
     Ok((id, s))
 }
 /// Every pin on the sheet with its world position.
-fn pins(p: &Project, sheet: SheetId) -> Vec<(PinRef, Pt)> {
+pub(crate) fn pins(p: &Project, sheet: SheetId) -> Vec<(PinRef, Pt)> {
     let Some(s) = p.sheets.get(&sheet) else {
         return Vec::new();
     };
@@ -221,8 +228,9 @@ fn on_wire(p: Pt, path: &[Pt]) -> bool {
             .windows(2)
             .any(|w| cc_geom::strictly_inside(p, w[0], w[1]))
 }
-/// Orthogonal wire from a to b; the candidate touching the fewest foreign pins and wires (L first, then Z).
-fn elbow(p: &Project, sheet: SheetId, a: Pt, b: Pt, skip: Option<WireId>) -> Vec<Pt> {
+/// Orthogonal wire from a to b (L first, then Z). The best candidate touches no foreign pin or wire and, when it
+/// replaces `old`, loses nothing that touched the old path; the last resort extends the old path.
+fn elbow(p: &Project, sheet: SheetId, a: Pt, b: Pt, old: Option<(WireId, &[Pt])>) -> Vec<Pt> {
     let pt = |x, y| Pt { x, y };
     let mut c = vec![vec![a, pt(b.x, a.y), b], vec![a, pt(a.x, b.y), b]];
     for i in 1..=8 {
@@ -232,43 +240,51 @@ fn elbow(p: &Project, sheet: SheetId, a: Pt, b: Pt, skip: Option<WireId>) -> Vec
             c.push(vec![a, pt(a.x, y), pt(b.x, y), b]);
         }
     }
+    let was: &[Pt] = old.map_or(&[], |o| o.1);
+    let mut ends = vec![a, b];
+    if let [first, .., last] = was {
+        ends.extend([*first, *last]);
+        let mut path = vec![a, pt(a.x, first.y)];
+        path.extend(was);
+        path.extend([pt(b.x, last.y), b]);
+        c.push(path);
+    }
     for path in &mut c {
         path.dedup();
     }
-    let foreign: Vec<Pt> = pins(p, sheet)
-        .into_iter()
-        .map(|x| x.1)
-        .filter(|q| *q != a && *q != b)
-        .collect();
-    let wires: Vec<&Vec<Pt>> = p
-        .sheets
-        .get(&sheet)
+    let s = p.sheets.get(&sheet);
+    let wires: Vec<&Vec<Pt>> = s
         .iter()
         .flat_map(|s| &s.wires)
-        .filter(|(k, _)| Some(**k) != skip)
+        .filter(|(k, _)| Some(**k) != old.map(|o| o.0))
         .map(|(_, w)| &w.path)
         .collect();
-    let hits = |path: &Vec<Pt>| {
-        foreign.iter().filter(|q| on_wire(**q, path)).count()
-            + wires
-                .iter()
-                .map(|w| {
-                    w.iter()
-                        .filter(|q| **q != a && **q != b && on_wire(**q, path))
-                        .count()
-                        + path
-                            .iter()
-                            .filter(|q| **q != a && **q != b && on_wire(**q, w))
-                            .count()
-                })
-                .sum::<usize>()
+    let mut foreign: Vec<Pt> = pins(p, sheet).into_iter().map(|x| x.1).collect();
+    foreign.extend(s.iter().flat_map(|s| &s.junctions));
+    foreign.extend(wires.iter().copied().flatten());
+    foreign.retain(|q| !ends.contains(q));
+    // Corners of one path that touch another wire, but only where the other path does not pass.
+    let corners = |path: &[Pt], other: &[Pt]| {
+        path.iter()
+            .filter(|q| !ends.contains(q) && !on_wire(**q, other))
+            .map(|q| wires.iter().filter(|w| on_wire(*q, w)).count())
+            .sum::<usize>()
     };
-    c.into_iter().min_by_key(hits).unwrap_or_default()
+    let changes = |path: &Vec<Pt>| {
+        foreign
+            .iter()
+            .filter(|q| on_wire(**q, path) != on_wire(**q, was))
+            .count()
+            + corners(path, was)
+            + corners(was, path)
+    };
+    c.into_iter().min_by_key(changes).unwrap_or_default()
 }
 /// Edits the symbol and pulls the wires attached to it to the new pin positions.
 fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol)) -> Res<Value> {
     let sheet = sheet_of(next, id)?;
     let p = Arc::make_mut(next);
+    let before = pins(p, sheet);
     if let Some(s) = p
         .sheets
         .get_mut(&sheet)
@@ -276,12 +292,44 @@ fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol
     {
         f(s);
     }
+    follow(p, sheet, before, |r| r.symbol == id);
+    Ok(json!({}))
+}
+/// Pulls wire ends from where the `moved` pins were (`before`) to where they are now. An end whose pin is gone
+/// stays put.
+pub(crate) fn follow(
+    p: &mut Project,
+    sheet: SheetId,
+    before: Vec<(PinRef, Pt)>,
+    moved: impl Fn(&PinRef) -> bool,
+) {
     let at: BTreeMap<PinRef, Pt> = pins(p, sheet).into_iter().collect();
+    let (gone, still): (Vec<_>, Vec<_>) = before.into_iter().partition(|(r, _)| moved(r));
+    for w in p
+        .sheets
+        .get_mut(&sheet)
+        .into_iter()
+        .flat_map(|s| s.wires.values_mut())
+    {
+        let ends = [w.path.first().copied(), w.path.last().copied()];
+        for (end, q) in [&mut w.from, &mut w.to].into_iter().zip(ends) {
+            // An end drawn before the pin was there touches it without knowing it.
+            if end.is_none() && !still.iter().any(|x| Some(x.1) == q) {
+                *end = gone.iter().find(|x| Some(x.1) == q).map(|x| x.0.clone());
+            }
+            if end
+                .as_ref()
+                .is_some_and(|r| moved(r) && !at.contains_key(r))
+            {
+                *end = None;
+            }
+        }
+    }
     let mut redo = Vec::new();
     for (wid, w) in p.sheets.get(&sheet).iter().flat_map(|s| &s.wires) {
         let end = |r: &Option<PinRef>, old: Option<&Pt>| {
             r.as_ref()
-                .filter(|r| r.symbol == id)
+                .filter(|r| moved(r))
                 .and_then(|r| at.get(r))
                 .or(old)
                 .copied()
@@ -289,11 +337,11 @@ fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol
         if let (Some(a), Some(b)) = (end(&w.from, w.path.first()), end(&w.to, w.path.last()))
             && (Some(&a) != w.path.first() || Some(&b) != w.path.last())
         {
-            redo.push((*wid, a, b));
+            redo.push((*wid, w.path.clone(), a, b));
         }
     }
-    for (wid, a, b) in redo {
-        let path = elbow(p, sheet, a, b, Some(wid));
+    for (wid, old, a, b) in redo {
+        let path = elbow(p, sheet, a, b, Some((wid, &old)));
         if let Some(s) = p.sheets.get_mut(&sheet) {
             if path.len() < 2 {
                 s.wires.remove(&wid);
@@ -302,7 +350,6 @@ fn edit_symbol(next: &mut Arc<Project>, id: SymbolId, f: impl FnOnce(&mut Symbol
             }
         }
     }
-    Ok(json!({}))
 }
 fn find_pin(p: &Project, name: &str, field: &str) -> Res<(SheetId, PinRef, Pt)> {
     let (des, pin) = name
@@ -349,7 +396,7 @@ fn check_designator(p: &Project, d: &str, field: &str) -> Res<()> {
     }
     Ok(())
 }
-fn path_ok(path: &mut Vec<Pt>) -> Res<()> {
+pub(crate) fn path_ok(path: &mut Vec<Pt>) -> Res<()> {
     path.dedup();
     if path.len() < 2 {
         return Err(bad("path", "Path needs at least two different points"));
@@ -423,6 +470,7 @@ fn delete(next: &mut Arc<Project>, items: Vec<Item>) -> Res<Value> {
                 .sheets
                 .get_mut(s)
                 .is_some_and(|s| s.wires.remove(id).is_some()),
+            Item::Sheet(parent, child) => sheets::remove(p, *parent, *child),
             Item::Net(_) | Item::Pad(..) => {
                 return Err(bad(
                     "items",
@@ -523,41 +571,13 @@ fn inspect(p: &Project) -> Value {
                         "mirror": y.mirror, "fields": y.fields, "pins": pins})
                 })
                 .collect();
-            json!({"id": id, "name": s.name, "symbols": symbols, "wires": s.wires, "junctions": s.junctions})
+            json!({"id": id, "name": s.name, "symbols": symbols, "wires": s.wires, "junctions": s.junctions,
+                "no_connects": s.no_connects, "children": s.children})
         })
         .collect();
     json!({"name": p.name, "root": p.root, "sheets": sheets, "nets": nets(p),
         "board": p.board, "classes": p.classes, "rules": p.rules, "analyses": p.analyses})
 }
-fn import_kicad(next: &mut Arc<Project>, path: PathBuf) -> Res<Value> {
-    let text = std::fs::read_to_string(&path).map_err(failed)?;
-    let parts = if path.extension().is_some_and(|e| e == "kicad_mod") {
-        let f = cc_kicad::parse_footprint(&text).map_err(failed)?;
-        vec![Part {
-            name: f.name.clone(),
-            prefix: "U".into(),
-            footprint: Some(f),
-            ..Default::default()
-        }]
-    } else {
-        cc_kicad::parse_symbols(&text).map_err(failed)?
-    };
-    let p = Arc::make_mut(next);
-    let mut out = Vec::new();
-    for part in parts {
-        if p.parts.values().any(|x| x.name == part.name) {
-            return Err(err(
-                "exists",
-                format!("Part already exists: {}. Nothing was imported", part.name),
-            ));
-        }
-        let id = PartId::new();
-        out.push(json!({"id": id, "name": part.name, "pins": part.pins.len()}));
-        p.parts.insert(id, part);
-    }
-    Ok(json!({"parts": out}))
-}
-
 /// `rev`: the revision the session gets if this command succeeds.
 pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Access) -> Res<Value> {
     let cancel = &access.cancel;
@@ -640,6 +660,8 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                     "The pins are at the same point; move one symbol or choose another pin",
                 ));
             }
+            let nets = cc_net::extract(next).0;
+            let own = [(sa, ra.clone()), (sb, rb.clone())];
             let w = Wire {
                 path: elbow(next, sa, a, b, None),
                 from: Some(ra),
@@ -651,6 +673,24 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
                 .1
                 .wires
                 .insert(id, w);
+            // The route is ours, so it must not join a net nobody asked for.
+            let net_of = |nets: &[cc_net::Net], pin| nets.iter().position(|n| n.pins.contains(pin));
+            let after = cc_net::extract(next).0;
+            let allowed = own.each_ref().map(|p| net_of(&nets, p));
+            let joined = net_of(&after, &own[0]).map_or(&[][..], |i| &after[i].pins);
+            if let Some(i) = joined
+                .iter()
+                .map(|p| net_of(&nets, p))
+                .find(|n| !allowed.contains(n))
+            {
+                let other = i.map_or("another net", |i| nets[i].name.0.as_str());
+                return Err(err(
+                    "blocked",
+                    format!(
+                        "No clear path: the wire would also join {other}. Draw it with schematic.wire"
+                    ),
+                ));
+            }
             out = json!({"id": id});
         }
         "schematic.set_field" => {
@@ -674,10 +714,44 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         }
         "schematic.junction" => {
             let q: At = parse(v)?;
-            let s = sheet_mut(Arc::make_mut(next), None)?.1;
+            let s = sheet_mut(Arc::make_mut(next), q.sheet)?.1;
             if !s.junctions.contains(&q.at) {
                 s.junctions.push(q.at);
             }
+        }
+        "schematic.no_connect" => {
+            let q: At = parse(v)?;
+            let s = sheet_mut(Arc::make_mut(next), q.sheet)?.1;
+            if !s.no_connects.contains(&q.at) {
+                s.no_connects.push(q.at);
+            }
+        }
+        "schematic.sheet_add" => out = sheets::add(next, parse(v)?)?,
+        "schematic.sheet_port" => out = sheets::port(next, parse(v)?)?,
+        "schematic.sheet_set" => out = sheets::set(next, parse(v)?)?,
+        "schematic.port_delete" => out = sheets::delete_port(next, parse(v)?)?,
+        "schematic.unmark" => {
+            let q: At = parse(v)?;
+            let s = sheet_mut(Arc::make_mut(next), q.sheet)?.1;
+            let before = s.junctions.len() + s.no_connects.len();
+            s.junctions.retain(|p| *p != q.at);
+            s.no_connects.retain(|p| *p != q.at);
+            if s.junctions.len() + s.no_connects.len() == before {
+                return Err(missing("junction or no-connect mark at this point"));
+            }
+        }
+        "net.rename" => out = sheets::rename_net(next, parse(v)?)?,
+        "rule.set" => out = rules::set_rule(next, parse(v)?)?,
+        "rule.delete" => {
+            let q: rules::RuleP = parse(v)?;
+            let gone = Arc::make_mut(next).rules.remove(&q.id);
+            gone.ok_or_else(|| missing("rule"))?;
+        }
+        "class.set" => out = rules::set_class(next, parse(v)?)?,
+        "class.delete" => {
+            let q: rules::ClassP = parse(v)?;
+            let gone = Arc::make_mut(next).classes.remove(&q.id);
+            gone.ok_or_else(|| missing("net class"))?;
         }
         "net.list" => {
             none()?;
@@ -700,8 +774,12 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
         }
         "board.outline" => {
             let q: Outline = parse(v)?;
-            if q.width.0 <= 0 || q.height.0 <= 0 {
-                return Err(bad("width", "Width and height must be greater than zero"));
+            let ok = 1..=MAX_POINT;
+            if !ok.contains(&q.width.0) || !ok.contains(&q.height.0) {
+                return Err(bad(
+                    "width",
+                    "Width and height must be greater than zero and at most 1 m",
+                ));
             }
             let (w, h) = (q.width.0, q.height.0);
             let c = [Pt::new(0, 0), Pt::new(w, 0), Pt::new(w, h), Pt::new(0, h)];
@@ -732,15 +810,7 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             let mut q: TrackP = parse(v)?;
             path_ok(&mut q.path)?;
             copper(next, q.layer)?;
-            let width = q.width.unwrap_or_else(|| {
-                cc_drc::Drc::new(next)
-                    .limits_for(q.net.as_ref(), q.layer, q.path[0])
-                    .width
-                    .map_or(Nm(250_000), |w| w.1)
-            });
-            if width.0 <= 0 {
-                return Err(bad("width", "Width must be greater than zero"));
-            }
+            let width = tracks::width(next, &q)?;
             let b = board_mut(next)?;
             let mut ids = Vec::new();
             for w in q.path.windows(2) {
@@ -779,6 +849,9 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             board_mut(next)?.vias.insert(id, via);
             out = json!({"id": id});
         }
+        "route.push" => out = tracks::push(next, parse(v)?)?,
+        "route.pair" => out = tracks::pair(next, parse(v)?)?,
+        "route.tune" => out = tracks::tune(next, parse(v)?)?,
         "route.auto" => {
             let q: Auto = parse(v)?;
             board(next)?;
@@ -875,8 +948,9 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, rev: u64, access: &Acce
             }
             out = json!({"parts": found.into_values().collect::<Vec<_>>()});
         }
+        "library.part_save" => out = library::part_save(next, parse(v)?)?,
         "library.import_kicad" => {
-            out = import_kicad(next, access.check(&parse::<PathP>(v)?.path)?)?
+            out = library::import_kicad(next, access.check(&parse::<PathP>(v)?.path)?)?
         }
         "export.gerber" => {
             let q: WriteP = parse(v)?;

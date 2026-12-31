@@ -64,15 +64,22 @@ pub fn browser(ui: &mut Ui, title: &str, rows: &[Row]) -> Option<Event> {
     card(&tk).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         header(ui, &tk, None, title);
-        ScrollArea::vertical()
-            .id_salt("browser_rows")
-            .auto_shrink([false, true])
-            .show_rows(ui, ROW, rows.len(), |ui, range| {
-                for row in rows.get(range).unwrap_or_default() {
-                    event = show_row(ui, &tk, row).or(event.take());
-                }
-            });
+        event = list(ui, rows);
     });
+    event
+}
+/// Scrolling rows without a card, for use inside a window.
+pub fn list(ui: &mut Ui, rows: &[Row]) -> Option<Event> {
+    let tk = Tokens::get(ui.ctx());
+    let mut event = None;
+    ScrollArea::vertical()
+        .id_salt("browser_rows")
+        .auto_shrink([false, true])
+        .show_rows(ui, ROW, rows.len(), |ui, range| {
+            for row in rows.get(range).unwrap_or_default() {
+                event = show_row(ui, &tk, row).or(event.take());
+            }
+        });
     event
 }
 fn show_row(ui: &mut Ui, tk: &Tokens, row: &Row) -> Option<Event> {

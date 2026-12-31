@@ -1,6 +1,7 @@
 //! Autorouter and interactive routing.
-use cc_drc::{Copper, Drc};
-use cc_geom::{dist, dist_pt_seg, dist_seg_seg, in_ring, place};
+use cc_drc::Drc;
+use cc_geom::{cross, dist, dist_pt_seg, dist_seg_seg, in_ring, place};
+pub mod interactive;
 use cc_model::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -37,6 +38,10 @@ const CELL: i64 = 250_000;
 /// Half of a diagonal step: margin for the worst point between two nodes.
 const HALF_DIAG: f64 = 176_777.0;
 const MAX_NODES: i64 = 4_000_000;
+/// Least material between two holes.
+const HOLE_GAP: f64 = cc_drc::HOLE_GAP.0 as f64;
+/// Largest obstacle margin (1 m); keeps hostile rule values inside the integer range.
+const MAX_MARGIN: f64 = 1e9;
 const DIRS: [(i64, i64); 8] = [
     (1, 0),
     (1, 1),
@@ -48,15 +53,23 @@ const DIRS: [(i64, i64); 8] = [
     (1, -1),
 ];
 
-/// Copper shape: 1 point is a circle, 2 points a capsule, more a filled polygon; inflated by `r`.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// Copper or board edge: tracks and vias keep the clearance.
+    Copper,
+    /// Drilled hole: vias keep the hole spacing, on every net.
+    Hole,
+    /// Tracks and vias may touch it but not enter.
+    Keepout,
+}
+/// Obstacle or own copper: 1 point is a circle, 2 points a capsule, more a filled polygon; inflated by `r`.
 #[derive(Clone)]
 struct Shape {
     pts: Vec<Pt>,
     r: f64,
     layers: Vec<usize>,
     net: Option<NetName>,
-    clearance: f64,
-    drilled: bool,
+    kind: Kind,
     /// Exact connection points; empty for obstacle shapes.
     anchors: Vec<Pt>,
     pad: bool,
@@ -64,7 +77,8 @@ struct Shape {
 impl Shape {
     fn edges(&self) -> impl Iterator<Item = (Pt, Pt)> + '_ {
         let n = self.pts.len();
-        (0..n).map(move |i| (self.pts[i], self.pts[(i + 1) % n]))
+        // Two points are one edge, not a ring of two.
+        (0..if n == 2 { 1 } else { n }).map(move |i| (self.pts[i], self.pts[(i + 1) % n]))
     }
     fn dist_seg(&self, a: Pt, b: Pt) -> f64 {
         if self.pts.len() > 2 && in_ring(a, &self.pts) {
@@ -89,6 +103,23 @@ impl Shape {
     }
 }
 
+fn bounds(s: &Shape) -> Option<(Pt, Pt)> {
+    let first = *s.pts.first()?;
+    Some(s.pts.iter().fold((first, first), |(lo, hi), p| {
+        let lo = Pt {
+            x: lo.x.min(p.x),
+            y: lo.y.min(p.y),
+        };
+        (
+            lo,
+            Pt {
+                x: hi.x.max(p.x),
+                y: hi.y.max(p.y),
+            },
+        )
+    }))
+}
+/// Same sampling as in `cc-drc`, so that both see the same arc.
 fn flatten(seg: &Seg) -> Vec<Pt> {
     let (a, m, b) = match seg {
         Seg::Line { a, b } => return vec![*a, *b],
@@ -105,16 +136,20 @@ fn flatten(seg: &Seg) -> Vec<Pt> {
     let r = cx.hypot(cy);
     let tau = std::f64::consts::TAU;
     let a0 = (-cy).atan2(-cx);
-    let to_m = ((my - cy).atan2(mx - cx) - a0).rem_euclid(tau);
     let mut sweep = ((by - cy).atan2(bx - cx) - a0).rem_euclid(tau);
-    if to_m > sweep {
+    if d < 0.0 {
         sweep -= tau;
     }
+    let step = (4000.0 / r.max(1.0)).sqrt().min(tau / 128.0);
+    let n = (sweep.abs() / step).ceil().clamp(2.0, 4096.0) as usize;
     let mut out = vec![a];
-    for i in 1..32 {
-        let t = a0 + sweep * f64::from(i) / 32.0;
-        out.push(a + Pt::new((cx + r * t.cos()) as i64, (cy + r * t.sin()) as i64));
-    }
+    out.extend((1..n).map(|i| {
+        let t = a0 + sweep * i as f64 / n as f64;
+        a + Pt::new(
+            (cx + r * t.cos()).round() as i64,
+            (cy + r * t.sin()).round() as i64,
+        )
+    }));
     out.push(b);
     out
 }
@@ -124,18 +159,17 @@ fn outline_edges(b: &Board) -> Vec<(Pt, Pt)> {
     let ring = |r: &[Pt], out: &mut Vec<(Pt, Pt)>| {
         out.extend((0..r.len()).map(|i| (r[i], r[(i + 1) % r.len()])));
     };
-    for d in &b.outline {
+    let drawings = b.outline.iter().chain(b.drawings.values());
+    for d in drawings.filter(|d| d.layer == EDGE) {
         match &d.kind {
             DrawingKind::Seg(s) => out.extend(flatten(s).windows(2).map(|w| (w[0], w[1]))),
             DrawingKind::Circle { c, r } => {
-                let pts: Vec<Pt> = (0..64)
-                    .map(|i| {
-                        let t = f64::from(i) * std::f64::consts::TAU / 64.0;
-                        let r = r.0 as f64;
-                        *c + Pt::new((r * t.cos()) as i64, (r * t.sin()) as i64)
-                    })
-                    .collect();
-                ring(&pts, &mut out);
+                let at = |x, y| *c + Pt::new(x, y);
+                let (a, b) = (at(r.0, 0), at(-r.0, 0));
+                for mid in [at(0, r.0), at(0, -r.0)] {
+                    let half = flatten(&Seg::Arc { a, mid, b });
+                    out.extend(half.windows(2).map(|w| (w[0], w[1])));
+                }
             }
             DrawingKind::Poly(p) => {
                 ring(&p.outer, &mut out);
@@ -147,7 +181,7 @@ fn outline_edges(b: &Board) -> Vec<(Pt, Pt)> {
     out
 }
 
-fn board_shapes(b: &Board, cu: &[LayerId], clear: &dyn Fn(Option<&NetName>) -> f64) -> Vec<Shape> {
+fn board_shapes(b: &Board, cu: &[LayerId]) -> Vec<Shape> {
     let all: Vec<usize> = (0..cu.len()).collect();
     let mut out = Vec::new();
     for f in b.footprints.values() {
@@ -158,7 +192,8 @@ fn board_shapes(b: &Board, cu: &[LayerId], clear: &dyn Fn(Option<&NetName>) -> f
                     let r = hx.min(hy);
                     (vec![Pt::new(r - hx, r - hy), Pt::new(hx - r, hy - r)], r)
                 }
-                PadShape::Rect | PadShape::RoundRect { .. } => (
+                PadShape::Polygon(p) if !p.is_empty() => (p.clone(), 0),
+                _ => (
                     vec![
                         Pt::new(-hx, -hy),
                         Pt::new(hx, -hy),
@@ -167,7 +202,6 @@ fn board_shapes(b: &Board, cu: &[LayerId], clear: &dyn Fn(Option<&NetName>) -> f
                     ],
                     0,
                 ),
-                PadShape::Polygon(p) => (p.clone(), 0),
             };
             let world = |p| place(place(p, pad.at, pad.rot, false), f.at, f.rot, f.back);
             let layers: Vec<usize> = if pad.drill.is_some() {
@@ -175,27 +209,40 @@ fn board_shapes(b: &Board, cu: &[LayerId], clear: &dyn Fn(Option<&NetName>) -> f
             } else {
                 all.iter()
                     .filter(|&&i| {
-                        // On the back the layer order is reversed.
-                        let i = if f.back { cu.len() - 1 - i } else { i };
-                        pad.layers.contains(&cu[i])
+                        let l = match cu[i] {
+                            F_CU if f.back => B_CU,
+                            B_CU if f.back => F_CU,
+                            l => l,
+                        };
+                        pad.layers.contains(&l)
                     })
                     .copied()
                     .collect()
             };
-            if layers.is_empty() || local.is_empty() {
+            if let Some(d) = &pad.drill {
+                let (hx, hy) = (d.size.x.0 / 2, d.size.y.0 / 2);
+                let r = hx.min(hy);
+                let ends = [Pt::new(r - hx, r - hy), Pt::new(hx - r, hy - r)];
+                // The hole of a non-plated pad may be larger than its copper; tracks keep away from it too.
+                let layers = if d.plated { vec![] } else { all.clone() };
+                out.push(hole(ends.map(world).to_vec(), r as f64, layers));
+            }
+            if layers.is_empty() {
                 continue;
             }
             let npth = pad.drill.as_ref().is_some_and(|d| !d.plated);
-            let net = f.nets.get(&pad.number).filter(|_| !npth).cloned();
             out.push(Shape {
                 pts: local.into_iter().map(world).collect(),
                 r: r as f64,
                 layers,
-                clearance: clear(net.as_ref()),
-                net,
-                drilled: pad.drill.is_some(),
-                anchors: vec![world(Pt::default())],
-                pad: true,
+                net: f.nets.get(&pad.number).cloned(),
+                kind: Kind::Copper,
+                anchors: if npth {
+                    vec![]
+                } else {
+                    vec![world(Pt::default())]
+                },
+                pad: !npth,
             });
         }
     }
@@ -206,16 +253,16 @@ fn board_shapes(b: &Board, cu: &[LayerId], clear: &dyn Fn(Option<&NetName>) -> f
         out.extend(
             flatten(&t.seg)
                 .windows(2)
-                .map(|w| track_shape(w[0], w[1], l, t, clear(t.net.as_ref()))),
+                .map(|w| track_shape(w[0], w[1], l, t)),
         );
     }
     for v in b.vias.values() {
-        out.push(via_shape(v, cu.len(), clear(v.net.as_ref())));
+        out.extend(via_shapes(v, cu));
     }
     for z in b
         .zones
         .values()
-        .filter(|z| z.keepout && !z.outline.is_empty())
+        .filter(|z| z.keepout && z.outline.len() > 2)
     {
         out.push(Shape {
             pts: z.outline.clone(),
@@ -226,37 +273,57 @@ fn board_shapes(b: &Board, cu: &[LayerId], clear: &dyn Fn(Option<&NetName>) -> f
                 .copied()
                 .collect(),
             net: None,
-            clearance: 0.0,
-            drilled: false,
+            kind: Kind::Keepout,
             anchors: vec![],
             pad: false,
         });
     }
+    out.extend(outline_edges(b).into_iter().map(|(a, b)| Shape {
+        pts: vec![a, b],
+        r: 0.0,
+        layers: all.clone(),
+        net: None,
+        kind: Kind::Copper,
+        anchors: vec![],
+        pad: false,
+    }));
     out
 }
-fn track_shape(a: Pt, b: Pt, layer: usize, t: &Track, clearance: f64) -> Shape {
+fn hole(pts: Vec<Pt>, r: f64, layers: Vec<usize>) -> Shape {
+    Shape {
+        pts,
+        r,
+        layers,
+        net: None,
+        kind: Kind::Hole,
+        anchors: vec![],
+        pad: false,
+    }
+}
+fn track_shape(a: Pt, b: Pt, layer: usize, t: &Track) -> Shape {
     Shape {
         pts: vec![a, b],
         r: t.width.0 as f64 / 2.0,
         layers: vec![layer],
         net: t.net.clone(),
-        clearance,
-        drilled: false,
+        kind: Kind::Copper,
         anchors: vec![a, b],
         pad: false,
     }
 }
-fn via_shape(v: &Via, layers: usize, clearance: f64) -> Shape {
-    Shape {
+/// Copper and hole of the via.
+fn via_shapes(v: &Via, cu: &[LayerId]) -> [Shape; 2] {
+    let span = v.from.min(v.to)..=v.from.max(v.to);
+    let copper = Shape {
         pts: vec![v.at],
         r: v.size.0 as f64 / 2.0,
-        layers: (0..layers).collect(),
+        layers: (0..cu.len()).filter(|&i| span.contains(&cu[i])).collect(),
         net: v.net.clone(),
-        clearance,
-        drilled: true,
+        kind: Kind::Copper,
         anchors: vec![v.at],
         pad: false,
-    }
+    };
+    [copper, hole(vec![v.at], v.drill.0 as f64 / 2.0, vec![])]
 }
 
 struct Grid {
@@ -264,12 +331,14 @@ struct Grid {
     w: i64,
     h: i64,
     cu: Vec<LayerId>,
-    /// Distance from the node to the board edge; negative outside the board.
-    edge: Vec<f64>,
-    edges: Vec<(Pt, Pt)>,
+    inside: Vec<bool>,
+    /// Per node, the index in `places` of the rule areas around it.
+    ctx: Vec<usize>,
+    /// One sample point for each combination of rule areas that a node and its neighbours lie in.
+    places: Vec<Vec<Pt>>,
 }
 impl Grid {
-    fn new(b: &Board, cu: Vec<LayerId>) -> Result<Grid, String> {
+    fn new(p: &Project, b: &Board, cu: Vec<LayerId>, cancel: &Cancel) -> Result<Grid, String> {
         let edges = outline_edges(b);
         let xs = || edges.iter().map(|e| e.0.x.0);
         let ys = || edges.iter().map(|e| e.0.y.0);
@@ -281,109 +350,257 @@ impl Grid {
         if cu.is_empty() {
             return Err("board has no copper layer".into());
         }
-        let (w, h) = ((x1 - x0) / CELL + 1, (y1 - y0) / CELL + 1);
+        let (w, h) = (
+            x1.saturating_sub(x0) / CELL + 1,
+            y1.saturating_sub(y0) / CELL + 1,
+        );
         if w.saturating_mul(h).saturating_mul(cu.len() as i64) > MAX_NODES {
             return Err("board is too large for the routing grid".into());
         }
+        let n = (w * h) as usize;
         let mut g = Grid {
             min: Pt::new(x0, y0),
             w,
             h,
             cu,
-            edge: vec![],
-            edges,
+            inside: Vec::with_capacity(n),
+            ctx: vec![0; n],
+            places: vec![vec![Pt::new(x0, y0)]],
         };
-        g.edge = (0..(w * h) as usize)
-            .map(|i| {
-                let p = g.pt(i);
-                let mut inside = false;
-                let mut d = f64::MAX;
-                for &(a, b) in &g.edges {
-                    d = d.min(dist_pt_seg(p, a, b));
-                    if (a.y > p.y) != (b.y > p.y) && (cc_geom::cross(a, b, p) > 0) == (b.y > a.y) {
-                        inside = !inside;
-                    }
-                }
-                if inside { d } else { -1.0 }
+        let areas: Vec<&[Pt]> = p
+            .rules
+            .values()
+            .filter_map(|r| match &r.scope {
+                Scope::Area(ring) => Some(&ring[..]),
+                _ => None,
             })
             .collect();
+        let mut ids: BTreeMap<Vec<bool>, usize> = BTreeMap::new();
+        let mut samples: Vec<Pt> = Vec::new();
+        let mut region = vec![0; n];
+        for y in 0..h {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let row = g.pt((y * w) as usize).y;
+            let hit: Vec<_> = edges
+                .iter()
+                .filter(|(a, b)| (a.y > row) != (b.y > row))
+                .collect();
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                let p = g.pt(i);
+                let left = |e: &&&(Pt, Pt)| (cross(e.0, e.1, p) > 0) == (e.1.y > e.0.y);
+                g.inside.push(hit.iter().filter(left).count() % 2 == 1);
+                if !areas.is_empty() {
+                    let key: Vec<bool> = areas.iter().map(|a| in_ring(p, a)).collect();
+                    region[i] = *ids.entry(key).or_insert_with(|| {
+                        samples.push(p);
+                        samples.len() - 1
+                    });
+                }
+            }
+        }
+        if samples.len() > 1 {
+            g.places.clear();
+            let mut sets: BTreeMap<BTreeSet<usize>, usize> = BTreeMap::new();
+            for i in 0..n {
+                let (x, y) = (i as i64 % w, i as i64 / w);
+                let set: BTreeSet<usize> = (y - 1..=y + 1)
+                    .flat_map(|v| (x - 1..=x + 1).map(move |u| (u, v)))
+                    .filter(|&(u, v)| u >= 0 && v >= 0 && u < w && v < h)
+                    .map(|(u, v)| region[(v * w + u) as usize])
+                    .collect();
+                g.ctx[i] = *sets.entry(set).or_insert_with_key(|set| {
+                    g.places.push(set.iter().map(|r| samples[*r]).collect());
+                    g.places.len() - 1
+                });
+            }
+        } else if let Some(p) = samples.first() {
+            g.places = vec![vec![*p]];
+        }
         Ok(g)
     }
     fn plane(&self) -> usize {
-        self.edge.len()
+        self.inside.len()
     }
     fn pt(&self, node: usize) -> Pt {
         let i = (node % (self.w * self.h) as usize) as i64;
         self.min + Pt::new(i % self.w * CELL, i / self.w * CELL)
     }
+    /// Node next to the point, on the first layer.
+    fn near(&self, x: i64, y: i64) -> usize {
+        let i = |v: i64, o: i64, n: i64| (v.saturating_sub(o) / CELL).clamp(0, n - 1);
+        (i(y, self.min.y.0, self.h) * self.w + i(x, self.min.x.0, self.w)) as usize
+    }
+    /// Nodes of one layer in the box, grown by `m`.
+    fn window(&self, lo: Pt, hi: Pt, m: f64) -> impl Iterator<Item = usize> + use<> {
+        let m = m.clamp(0.0, MAX_MARGIN) as i64 + CELL;
+        let w = self.w;
+        let a = |v: Nm, o: Nm| (v.0.saturating_sub(m).saturating_sub(o.0) / CELL).max(0);
+        let b = |v: Nm, o: Nm, n| (v.0.saturating_add(m).saturating_sub(o.0) / CELL).min(n - 1);
+        let (x0, x1) = (a(lo.x, self.min.x), b(hi.x, self.min.x, w));
+        let (y0, y1) = (a(lo.y, self.min.y), b(hi.y, self.min.y, self.h));
+        (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| (y * w + x) as usize))
+    }
 }
 
+/// Track width at a place: the preferred width, inside the allowed range.
+fn width(l: &Limits) -> Nm {
+    l.width
+        .map_or(Nm(250_000), |(min, w, max)| w.min(max).max(min))
+        .max(Nm(1))
+}
+
+/// Rules of one net; each list has one entry per `Grid::places`, for the strictest of its areas.
 struct NetRules {
-    clearance: f64,
-    width: Nm,
-    via: (Nm, Nm),
+    half: Vec<f64>,
+    /// Size and drill.
+    via: Vec<(Nm, Nm)>,
+}
+impl NetRules {
+    fn new(g: &Grid, drc: &Drc, net: &NetName) -> Self {
+        let (mut half, mut via) = (Vec::new(), Vec::new());
+        for place in &g.places {
+            let (mut w, mut size, mut drill, mut ring) = (Nm(1), Nm(1), Nm(1), Nm(0));
+            for &p in place {
+                let l = drc.limits_for(Some(net), g.cu[0], p);
+                let v = l.via.unwrap_or((Nm(800_000), Nm(400_000)));
+                (w, size, drill) = (w.max(width(&l)), size.max(v.0), drill.max(v.1));
+                ring = ring.max(l.annular.unwrap_or_default());
+            }
+            half.push(w.0 as f64 / 2.0);
+            via.push((size.max(drill + ring + ring), drill));
+        }
+        NetRules { half, via }
+    }
 }
 
 struct Search<'a> {
     g: &'a Grid,
-    foreign: Vec<&'a Shape>,
+    /// Obstacles and the index of their clearance table.
+    foreign: Vec<(&'a Shape, usize)>,
+    /// Clearance to one other net, per `Grid::places`.
+    needs: Vec<Vec<f64>>,
     rules: &'a NetRules,
     track_blocked: Vec<bool>,
     via_blocked: Vec<bool>,
 }
 impl<'a> Search<'a> {
-    fn new(g: &'a Grid, shapes: &'a [Shape], net: &NetName, rules: &'a NetRules) -> Self {
+    fn new(
+        g: &'a Grid,
+        shapes: &'a [Shape],
+        net: &NetName,
+        rules: &'a NetRules,
+        drc: &Drc,
+        cancel: &Cancel,
+    ) -> Self {
         let n = g.plane();
-        let (hw, vr) = (rules.width.0 as f64 / 2.0, rules.via.0.0 as f64 / 2.0);
-        let mut track_blocked = vec![false; n * g.cu.len()];
-        let mut via_blocked = vec![false; n];
-        for i in 0..n {
-            via_blocked[i] = g.edge[i] < rules.clearance + vr;
-            if g.edge[i] < (rules.clearance + hw).hypot(HALF_DIAG) {
-                (0..g.cu.len()).for_each(|l| track_blocked[l * n + i] = true);
-            }
+        let mut s = Search {
+            g,
+            foreign: Vec::new(),
+            needs: vec![vec![0.0; g.places.len()]],
+            rules,
+            track_blocked: (0..n * g.cu.len()).map(|i| !g.inside[i % n]).collect(),
+            via_blocked: g.inside.iter().map(|x| !x).collect(),
+        };
+        let mut tables: BTreeMap<Option<&NetName>, usize> = BTreeMap::new();
+        for sh in shapes.iter().filter(|s| s.net.as_ref() != Some(net)) {
+            let table = if sh.kind == Kind::Keepout {
+                0
+            } else {
+                *tables.entry(sh.net.as_ref()).or_insert_with(|| {
+                    let need = |p: &Pt| drc.need(Some(net), sh.net.as_ref(), *p).0 as f64;
+                    let max = |ps: &Vec<Pt>| ps.iter().map(need).fold(0.0, f64::max);
+                    s.needs.push(g.places.iter().map(max).collect());
+                    s.needs.len() - 1
+                })
+            };
+            s.foreign.push((sh, table));
         }
-        for s in shapes {
-            let own = s.net.as_ref() == Some(net);
-            if own && !s.drilled {
-                continue;
+        let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+        let half = max(&rules.half);
+        let radius = |v: Nm| v.0 as f64 / 2.0;
+        let size = max(&rules.via.iter().map(|v| radius(v.0)).collect::<Vec<_>>());
+        for &(sh, table) in &s.foreign {
+            if cancel.is_cancelled() {
+                break;
             }
-            let c = rules.clearance.max(s.clearance);
-            let (track, via) = ((c + hw).hypot(HALF_DIAG), c + vr);
-            let m = (track.max(via) + s.r) as i64 + CELL;
-            let lo = |v: Option<i64>, o: i64| ((v.unwrap_or(o) - m - o) / CELL).max(0);
-            let hi = |v: Option<i64>, o: i64, n: i64| ((v.unwrap_or(o) + m - o) / CELL).min(n - 1);
-            let xs = || s.pts.iter().map(|p| p.x.0);
-            let ys = || s.pts.iter().map(|p| p.y.0);
-            for y in lo(ys().min(), g.min.y.0)..=hi(ys().max(), g.min.y.0, g.h) {
-                for x in lo(xs().min(), g.min.x.0)..=hi(xs().max(), g.min.x.0, g.w) {
-                    let i = (y * g.w + x) as usize;
-                    let p = g.pt(i);
-                    let d = s.dist_seg(p, p);
-                    via_blocked[i] |= d < via;
-                    if !own && d < track {
-                        s.layers
-                            .iter()
-                            .for_each(|l| track_blocked[l * n + i] = true);
+            let Some((lo, hi)) = bounds(sh) else {
+                continue;
+            };
+            let reach = sh.r
+                + match sh.kind {
+                    Kind::Hole if sh.layers.is_empty() => HOLE_GAP + size,
+                    Kind::Hole => max(&s.needs[table]).max(HOLE_GAP) + size.max(half + HALF_DIAG),
+                    _ => max(&s.needs[table]) + size.max(half + HALF_DIAG),
+                };
+            for i in g.window(lo, hi, reach) {
+                let p = g.pt(i);
+                let d = sh.dist_seg(p, p);
+                let (c, half) = (s.need(i, sh, table), rules.half[g.ctx[i]]);
+                let via = rules.via[g.ctx[i]];
+                s.via_blocked[i] |= d < match sh.kind {
+                    Kind::Hole => HOLE_GAP + radius(via.1),
+                    _ => c + radius(via.0),
+                };
+                if d < (c + half).hypot(HALF_DIAG) {
+                    for l in &sh.layers {
+                        s.track_blocked[l * n + i] = true;
                     }
                 }
             }
         }
-        Search {
-            g,
-            foreign: shapes
-                .iter()
-                .filter(|s| s.net.as_ref() != Some(net))
-                .collect(),
-            rules,
-            track_blocked,
-            via_blocked,
+        s
+    }
+    /// Clearance to the shape for copper at node `i`: the strictest of the rules at both places.
+    fn need(&self, i: usize, sh: &Shape, table: usize) -> f64 {
+        let (g, t) = (self.g, &self.needs[table]);
+        let here = t[g.ctx[i]];
+        let (1.., Some((lo, hi))) = (t.len() - 1, bounds(sh)) else {
+            return here;
+        };
+        let p = g.pt(i);
+        let (x, y) = (p.x.max(lo.x).min(hi.x).0, p.y.max(lo.y).min(hi.y).0);
+        let there = here.max(t[g.ctx[g.near(x, y)]]);
+        if sh.pad {
+            // DRC often reads the rule of a pad at its centre.
+            let mid = |a: Nm, b: Nm| a.0 / 2 + b.0 / 2;
+            return there.max(t[g.ctx[g.near(mid(lo.x, hi.x), mid(lo.y, hi.y))]]);
         }
+        there
+    }
+    /// Forbids vias around the hole of a new via at `node`; `keep` leaves the node itself usable.
+    fn block_holes(&mut self, node: usize, keep: bool) {
+        let g = self.g;
+        let (i, r) = (node % g.plane(), |v: (Nm, Nm)| v.1.0 as f64 / 2.0);
+        let gap = HOLE_GAP + r(self.rules.via[g.ctx[i]]);
+        let most = self.rules.via.iter().map(|v| r(*v)).fold(0.0, f64::max);
+        let at = g.pt(i);
+        for j in g.window(at, at, gap + most) {
+            let near = dist(at, g.pt(j)) < gap + r(self.rules.via[g.ctx[j]]);
+            self.via_blocked[j] |= near && !(keep && i == j);
+        }
+    }
+    /// First via of the path that has another one too close to it.
+    fn crowded_via(&self, path: &[usize]) -> Option<usize> {
+        let g = self.g;
+        let n = g.plane();
+        let vias: Vec<usize> = path
+            .windows(2)
+            .filter(|w| w[0] / n != w[1] / n)
+            .map(|w| w[1] % n)
+            .collect();
+        let drill = |i: usize| self.rules.via[g.ctx[i]].1.0 as f64;
+        vias.iter().enumerate().find_map(|(k, &a)| {
+            let close =
+                |&b: &usize| dist(g.pt(a), g.pt(b)) < HOLE_GAP + (drill(a) + drill(b)) / 2.0;
+            vias[k + 1..].iter().any(close).then_some(a)
+        })
     }
     /// Clear nodes around an off-grid connection point.
     fn access(&self, p: Pt, layer: usize) -> Vec<usize> {
         let g = self.g;
-        let hw = self.rules.width.0 as f64 / 2.0;
         let (cx, cy) = (
             (p.x.0 - g.min.x.0).div_euclid(CELL),
             (p.y.0 - g.min.y.0).div_euclid(CELL),
@@ -393,14 +610,12 @@ impl<'a> Search<'a> {
             for x in cx.max(0)..=(cx + 1).min(g.w - 1) {
                 let i = (y * g.w + x) as usize;
                 let q = g.pt(i);
+                let hw = self.rules.half[g.ctx[i]];
                 let clear = !self.track_blocked[layer * g.plane() + i]
-                    && self.foreign.iter().all(|s| {
+                    && self.foreign.iter().all(|&(s, table)| {
                         !s.layers.contains(&layer)
-                            || s.dist_seg(p, q) >= self.rules.clearance.max(s.clearance) + hw
-                    })
-                    && g.edges
-                        .iter()
-                        .all(|e| dist_seg_seg(p, q, e.0, e.1) >= self.rules.clearance + hw);
+                            || s.dist_seg(p, q) >= self.need(i, s, table) + hw
+                    });
                 if clear {
                     out.push(layer * g.plane() + i);
                 }
@@ -440,7 +655,7 @@ impl<'a> Search<'a> {
         let mut pops = 0u32;
         while let Some(Reverse((_, i, c))) = heap.pop() {
             pops = pops.wrapping_add(1);
-            if pops % 4096 == 0 && cancel.is_cancelled() {
+            if pops.is_multiple_of(4096) && cancel.is_cancelled() {
                 return None;
             }
             if c > cost[i] {
@@ -492,12 +707,14 @@ impl<'a> Search<'a> {
 }
 
 type Routed = (Vec<Track>, Vec<Via>);
+type Pass<'a> = (BTreeMap<&'a NetName, Routed>, Vec<(NetName, String)>);
 
 fn route_net(
     g: &Grid,
     shapes: &[Shape],
     net: &NetName,
     rules: &NetRules,
+    drc: &Drc,
     via_cost: u32,
     cancel: &Cancel,
 ) -> Result<Routed, String> {
@@ -523,7 +740,8 @@ fn route_net(
     if with_pad.len() < 2 {
         return Ok((tracks, vias));
     }
-    let s = Search::new(g, shapes, net, rules);
+    let mut s = Search::new(g, shapes, net, rules, drc, cancel);
+    let n = g.plane();
     let mut parts: Vec<BTreeMap<usize, Pt>> = Vec::new();
     for c in with_pad {
         let mut nodes = BTreeMap::new();
@@ -546,48 +764,58 @@ fn route_net(
     let mut tree = parts.remove(0);
     while !parts.is_empty() {
         let targets: BTreeMap<usize, Pt> = parts.iter().flatten().map(|(k, v)| (*k, *v)).collect();
-        let Some(path) = s.path(&tree, &targets, via_cost, cancel) else {
-            return Err(if cancel.is_cancelled() {
-                "cancelled".into()
-            } else {
-                "no path found that meets the clearance rules".into()
-            });
+        let mut tries = 0;
+        let path = loop {
+            let Some(path) = s.path(&tree, &targets, via_cost, cancel) else {
+                return Err(if cancel.is_cancelled() {
+                    "cancelled".into()
+                } else {
+                    "no path found that meets the clearance rules".into()
+                });
+            };
+            match s.crowded_via(&path) {
+                None => break path,
+                Some(_) if tries == 64 => {
+                    return Err("no path found that keeps the hole spacing between its vias".into());
+                }
+                Some(node) => s.block_holes(node, true),
+            }
+            tries += 1;
         };
         let (first, last) = (path[0], path[path.len() - 1]);
-        let n = g.plane();
         let mut layer = first / n;
-        let mut line = vec![tree[&first]];
-        let mut flush = |line: &mut Vec<Pt>, layer: usize| {
-            for w in line.windows(2) {
-                tracks.push(Track {
-                    net: Some(net.clone()),
-                    layer: g.cu[layer],
-                    width: rules.width,
-                    seg: Seg::Line { a: w[0], b: w[1] },
-                    locked: false,
-                });
-            }
-            line.clear();
+        let mut line = Line {
+            net,
+            drc,
+            layer: g.cu[layer],
+            pts: vec![tree[&first]],
+            limits: Limits::default(),
         };
         for &k in &path {
             let p = g.pt(k);
             if k / n != layer {
-                flush(&mut line, layer);
+                line.flush(&mut tracks);
                 layer = k / n;
+                line.layer = g.cu[layer];
+                let (size, drill) = rules.via[g.ctx[k % n]];
                 vias.push(Via {
                     net: Some(net.clone()),
                     at: p,
-                    size: rules.via.0,
-                    drill: rules.via.1,
+                    size,
+                    drill,
                     from: g.cu[0],
                     to: g.cu[g.cu.len() - 1],
                     locked: false,
                 });
+                s.block_holes(k, false);
+                // The via reaches every layer, so later branches can leave from it on any of them.
+                let nodes = (0..g.cu.len()).map(|l| l * n + k % n);
+                tree.extend(nodes.filter(|&j| !s.track_blocked[j]).map(|j| (j, p)));
             }
-            push_line(&mut line, p);
+            line.push(p, &mut tracks);
         }
-        push_line(&mut line, targets[&last]);
-        flush(&mut line, layer);
+        line.push(targets[&last], &mut tracks);
+        line.flush(&mut tracks);
         let hit = parts
             .iter()
             .position(|p| p.contains_key(&last))
@@ -596,6 +824,38 @@ fn route_net(
         tree.extend(path.iter().map(|&k| (k, g.pt(k))));
     }
     Ok((tracks, vias))
+}
+/// Track being laid on one layer; it is split where the design rules change.
+struct Line<'a> {
+    net: &'a NetName,
+    drc: &'a Drc,
+    layer: LayerId,
+    pts: Vec<Pt>,
+    limits: Limits,
+}
+impl Line<'_> {
+    fn push(&mut self, p: Pt, out: &mut Vec<Track>) {
+        if let Some(&last) = self.pts.last().filter(|q| **q != p) {
+            let mid = Pt::new((last.x + p.x).0 / 2, (last.y + p.y).0 / 2);
+            let limits = self.drc.limits_for(Some(self.net), self.layer, mid);
+            if limits != self.limits {
+                self.flush(out);
+                self.pts.push(last);
+                self.limits = limits;
+            }
+        }
+        push_line(&mut self.pts, p);
+    }
+    fn flush(&mut self, out: &mut Vec<Track>) {
+        out.extend(self.pts.windows(2).map(|w| Track {
+            net: Some(self.net.clone()),
+            layer: self.layer,
+            width: width(&self.limits),
+            seg: Seg::Line { a: w[0], b: w[1] },
+            locked: false,
+        }));
+        self.pts.clear();
+    }
 }
 /// Adds the point; merges segments that go in the same direction.
 fn push_line(line: &mut Vec<Pt>, p: Pt) {
@@ -641,13 +901,15 @@ pub fn autoroute(
     let Some(board) = &p.board else {
         return res;
     };
-    let cu: Vec<LayerId> = board
+    let mut cu: Vec<LayerId> = board
         .layers
         .iter()
-        .filter(|l| l.kind == LayerKind::Copper)
+        .filter(|l| l.kind == LayerKind::Copper && l.id <= B_CU)
         .map(|l| l.id)
         .collect();
-    let g = match Grid::new(board, cu) {
+    cu.sort();
+    cu.dedup();
+    let g = match Grid::new(p, board, cu, c) {
         Ok(g) => g,
         Err(e) => {
             res.failed.extend(pins.into_keys().map(|n| (n, e.clone())));
@@ -655,20 +917,10 @@ pub fn autoroute(
         }
     };
     let drc = Drc::new(p);
-    let limits = |n: Option<&NetName>| drc.limits_for(n, g.cu[0], g.min);
-    let clear = |n: Option<&NetName>| limits(n).clearance.unwrap_or(Nm(200_000)).0 as f64;
-    let base = board_shapes(board, &g.cu, &clear);
+    let base = board_shapes(board, &g.cu);
     let rules: BTreeMap<&NetName, NetRules> = pins
         .keys()
-        .map(|n| {
-            let l = limits(Some(n));
-            let rule = NetRules {
-                clearance: clear(Some(n)),
-                width: l.width.map_or(Nm(250_000), |w| w.1),
-                via: l.via.unwrap_or((Nm(800_000), Nm(400_000))),
-            };
-            (n, rule)
-        })
+        .map(|n| (n, NetRules::new(&g, &drc, n)))
         .collect();
     // Short nets first; the seed breaks ties.
     let mut order: Vec<&NetName> = pins.keys().collect();
@@ -680,7 +932,7 @@ pub fn autoroute(
         (len, mix)
     });
 
-    let mut best: Option<(BTreeMap<&NetName, Routed>, Vec<(NetName, String)>)> = None;
+    let mut best: Option<Pass> = None;
     let mut seen = BTreeSet::new();
     let passes = r.max_passes.max(1);
     for pass in 0..passes {
@@ -694,7 +946,7 @@ pub fn autoroute(
             let routed = if c.is_cancelled() {
                 Err("cancelled".to_string())
             } else {
-                route_net(&g, &shapes, n, &rules[n], r.via_cost, c)
+                route_net(&g, &shapes, n, &rules[n], &drc, r.via_cost.max(1), c)
             };
             match routed {
                 Ok((ts, vs)) => {
@@ -702,13 +954,10 @@ pub fn autoroute(
                         if let (Seg::Line { a, b }, Some(l)) =
                             (&t.seg, g.cu.iter().position(|l| *l == t.layer))
                         {
-                            shapes.push(track_shape(*a, *b, l, t, rules[n].clearance));
+                            shapes.push(track_shape(*a, *b, l, t));
                         }
                     }
-                    shapes.extend(
-                        vs.iter()
-                            .map(|v| via_shape(v, g.cu.len(), rules[n].clearance)),
-                    );
+                    shapes.extend(vs.iter().flat_map(|v| via_shapes(v, &g.cu)));
                     done.insert(n, (ts, vs));
                 }
                 Err(e) => failed.push((n.clone(), e)),
@@ -730,32 +979,60 @@ pub fn autoroute(
     };
     res.failed.extend(failed);
 
-    // DRC has the last word: nets are added one by one, and those that violate a rule are dropped.
-    let mut checked = p.clone();
-    for (n, (ts, vs)) in done {
-        let mut trial = checked.clone();
-        if let Some(b) = &mut trial.board {
-            for t in &ts {
-                b.tracks.insert(TrackId::new(), t.clone());
+    // DRC has the last word. Every finding is about one or two items, so dropping one net of each new finding is enough.
+    let mut trial = p.clone();
+    let (mut tracks, mut vias) = (BTreeMap::new(), BTreeMap::new());
+    if let Some(b) = &mut trial.board {
+        // The engine pours again after routing: the old fills do not count.
+        b.zones.values_mut().for_each(|z| z.filled_at = None);
+        let (mut free_track, mut free_via) = (0.., 0..);
+        for (&n, (ts, vs)) in &done {
+            for t in ts {
+                let id = free_track.find(|i| !b.tracks.contains_key(&TrackId(*i)));
+                let id = TrackId(id.unwrap_or_default());
+                b.tracks.insert(id, t.clone());
+                tracks.insert(id, n);
             }
-            for v in &vs {
-                b.vias.insert(ViaId::new(), v.clone());
+            for v in vs {
+                let id = free_via.find(|i| !b.vias.contains_key(&ViaId(*i)));
+                let id = ViaId(id.unwrap_or_default());
+                b.vias.insert(id, v.clone());
+                vias.insert(id, n);
             }
         }
-        let drc = Drc::new(&trial);
-        let bad = ts
+    }
+    let found = Drc::new(&trial).check(c);
+    if c.is_cancelled() {
+        // The check is incomplete: nothing can be vouched for.
+        let nets = done.into_keys().map(|n| (n.clone(), "cancelled".into()));
+        res.failed.extend(nets);
+        return res;
+    }
+    let mut dropped: BTreeMap<&NetName, String> = BTreeMap::new();
+    for f in found {
+        let nets: BTreeSet<&NetName> = f
+            .subjects
             .iter()
-            .map(Copper::Track)
-            .chain(vs.iter().map(Copper::Via))
-            .flat_map(|x| drc.clearance(x))
-            .find(|f| f.severity == Severity::Error);
-        if let Some(f) = bad {
-            res.failed.push((n.clone(), format!("DRC: {}", f.message)));
-            continue;
+            .filter_map(|i| match i {
+                Item::Track(id) => tracks.get(id).copied(),
+                Item::Via(id) => vias.get(id).copied(),
+                _ => None,
+            })
+            .collect();
+        if let Some(n) = nets
+            .last()
+            .filter(|_| nets.iter().all(|n| !dropped.contains_key(n)))
+        {
+            dropped.insert(n, format!("DRC: {}", f.message));
         }
-        checked = trial;
-        res.tracks.extend(ts);
-        res.vias.extend(vs);
+    }
+    for (n, (ts, vs)) in done {
+        if let Some(why) = dropped.remove(n) {
+            res.failed.push((n.clone(), why));
+        } else {
+            res.tracks.extend(ts);
+            res.vias.extend(vs);
+        }
     }
     progress(1.0);
     res
@@ -767,7 +1044,8 @@ mod tests {
     const TWO: &[LayerId] = &[F_CU, B_CU];
 
     /// (net, x mm, y mm, width mm, height mm, layers)
-    fn board(pads: &[(&str, f64, f64, f64, f64, &[LayerId])]) -> Project {
+    type TestPad<'a> = (&'a str, f64, f64, f64, f64, &'a [LayerId]);
+    fn board(pads: &[TestPad]) -> Project {
         let mut b = Board::default();
         for id in TWO {
             b.layers.push(Layer {
@@ -921,5 +1199,337 @@ mod tests {
             run(&p).tracks.is_empty(),
             "a routed board is not routed again"
         );
+    }
+    /// The board with the result on it, and the findings that were not there before.
+    fn apply(p: &Project, r: &RouteResult) -> (Project, Vec<Finding>) {
+        let mut q = p.clone();
+        if let Some(b) = &mut q.board {
+            b.zones.values_mut().for_each(|z| z.filled_at = None);
+        }
+        let key = |f: &Finding| (f.code.clone(), f.message.clone(), f.at);
+        let check = |q: &Project| Drc::new(q).check(&Cancel::default());
+        let old: BTreeSet<_> = check(&q).iter().map(key).collect();
+        if let Some(b) = &mut q.board {
+            for t in &r.tracks {
+                b.tracks.insert(TrackId::new(), t.clone());
+            }
+            for v in &r.vias {
+                b.vias.insert(ViaId::new(), v.clone());
+            }
+        }
+        let mut new = check(&q);
+        new.retain(|f| !old.contains(&key(f)));
+        (q, new)
+    }
+    fn square(x: f64, y: f64, w: f64, h: f64) -> Vec<Pt> {
+        [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+            .map(|(x, y)| Pt::mm(x, y))
+            .to_vec()
+    }
+    fn rule(p: &mut Project, scope: Scope, limits: Limits) {
+        let r = Rule {
+            name: String::new(),
+            scope,
+            limits,
+        };
+        p.rules.insert(RuleId(p.rules.len() as u128 + 1), r);
+    }
+    fn keepout(p: &mut Project, layers: &[LayerId], outline: Vec<Pt>) {
+        let z = Zone {
+            net: None,
+            layers: layers.to_vec(),
+            outline,
+            priority: 0,
+            keepout: true,
+            fill: Default::default(),
+            filled_at: None,
+        };
+        let zones = &mut p.board.as_mut().unwrap().zones;
+        zones.insert(ZoneId(zones.len() as u128 + 1), z);
+    }
+    fn drilled(p: &mut Project, id: u128, rot: i32, size: Pt, drill: Pt, plated: bool) {
+        let f = p
+            .board
+            .as_mut()
+            .unwrap()
+            .footprints
+            .get_mut(&FootprintId(id));
+        let f = f.unwrap();
+        f.rot = Angle(rot);
+        f.footprint.pads[0].size = size;
+        f.footprint.pads[0].shape = PadShape::Oval;
+        f.footprint.pads[0].drill = Some(Drill {
+            size: drill,
+            plated,
+        });
+    }
+
+    #[test]
+    fn open_nodes_are_exactly_the_places_drc_accepts() {
+        let mut p = board(&[
+            ("A", 3., 5., 1., 1., F),
+            ("A", 8., 5., 1., 1., TWO),
+            ("B", 13., 5., 1., 1., TWO),
+            ("B", 17., 3., 1., 1., &[B_CU]),
+        ]);
+        // A slot of the same net, a bare slot larger than its pad, a blind via, a keepout and a pair rule.
+        drilled(&mut p, 2, 30_000, Pt::mm(2.4, 1.2), Pt::mm(2., 0.8), true);
+        drilled(&mut p, 3, 90_000, Pt::mm(0.5, 0.5), Pt::mm(3., 1.), false);
+        keepout(&mut p, &[B_CU], square(1., 7., 4., 2.));
+        let via = Via {
+            net: Some(NetName("A".into())),
+            at: Pt::mm(10.5, 2.),
+            size: Nm::mm(0.6),
+            drill: Nm::mm(0.5),
+            from: F_CU,
+            to: LayerId(1),
+            locked: false,
+        };
+        p.board.as_mut().unwrap().vias.insert(ViaId(1), via);
+        let (a, b) = (NetName("A".into()), NetName("B".into()));
+        let far = Limits {
+            clearance: Some(Nm::mm(0.7)),
+            ..Default::default()
+        };
+        rule(&mut p, Scope::Pair(b, a.clone()), far.clone());
+        for area in [false, true] {
+            if area {
+                rule(&mut p, Scope::Area(square(6., 0., 5., 6.)), far.clone());
+            }
+            let c = Cancel::default();
+            let b = p.board.as_ref().unwrap();
+            let g = Grid::new(&p, b, TWO.to_vec(), &c).unwrap();
+            let (drc, shapes) = (Drc::new(&p), board_shapes(b, &g.cu));
+            let rules = NetRules::new(&g, &drc, &a);
+            let s = Search::new(&g, &shapes, &a, &rules, &drc, &c);
+            let clean = |r: RouteResult| apply(&p, &r).1.is_empty();
+            for i in (0..g.plane()).step_by(3) {
+                let (size, drill) = rules.via[g.ctx[i]];
+                let v = Via {
+                    net: Some(a.clone()),
+                    at: g.pt(i),
+                    size,
+                    drill,
+                    from: F_CU,
+                    to: B_CU,
+                    locked: false,
+                };
+                let ok = clean(RouteResult {
+                    vias: vec![v],
+                    ..Default::default()
+                });
+                let open = !s.via_blocked[i];
+                assert!(
+                    open == ok || (area && !open),
+                    "via at {:?}: {open}",
+                    g.pt(i)
+                );
+                let l = i % 2;
+                let j = i + 1 + g.w as usize;
+                if j < g.plane() && !s.track_blocked[l * g.plane() + i] {
+                    let t = Track {
+                        net: Some(a.clone()),
+                        layer: g.cu[l],
+                        width: Nm(250_000),
+                        seg: Seg::Line {
+                            a: g.pt(i),
+                            b: g.pt(j),
+                        },
+                        locked: false,
+                    };
+                    let ok = clean(RouteResult {
+                        tracks: vec![t],
+                        ..Default::default()
+                    });
+                    assert!(ok || s.track_blocked[l * g.plane() + j], "{:?}", g.pt(i));
+                }
+            }
+        }
+    }
+    #[test]
+    fn via_keeps_the_annular_ring() {
+        let mut p = board(&[
+            ("A", 3., 5., 1., 1., F),
+            ("A", 17., 5., 1., 1., F),
+            ("W", 10., 5., 1., 10., F),
+        ]);
+        let small = Limits {
+            via: Some((Nm::mm(0.5), Nm::mm(0.4))),
+            ..Default::default()
+        };
+        rule(&mut p, Scope::All, small);
+        let r = run(&p);
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert!(r.vias.iter().all(|v| v.size == Nm::mm(0.66)));
+        assert_eq!((r.vias.len(), apply(&p, &r).1), (2, vec![]));
+    }
+    #[test]
+    fn vias_of_one_path_keep_the_hole_spacing() {
+        // Thin copper walls that alternate between the layers ask for vias very close to each other.
+        let names = ["W0", "W1", "W2", "W3", "W4", "W5"];
+        let walls: Vec<_> = (0..6usize)
+            .map(|i| {
+                let side: &[LayerId] = if i % 2 == 0 { F } else { &[B_CU] };
+                (names[i], 6.125 + 0.75 * i as f64, 5., 0.1, 10., side)
+            })
+            .collect();
+        let mut pads = vec![("A", 3., 5., 1., 1., F), ("A", 17., 5., 1., 1., F)];
+        pads.extend(walls);
+        let mut p = board(&pads);
+        let tiny = Limits {
+            clearance: Some(Nm(1_000)),
+            width: Some((Nm(1_000), Nm(1_000), Nm(1_000))),
+            via: Some((Nm(560_000), Nm(550_000))),
+            annular: Some(Nm(0)),
+            ..Default::default()
+        };
+        rule(&mut p, Scope::All, tiny);
+        let r = run(&p);
+        assert_eq!(apply(&p, &r).1, vec![]);
+        assert!(r.failed.iter().all(|f| !f.1.starts_with("DRC")), "{r:?}");
+        assert!(r.failed.is_empty() && r.vias.len() >= 6, "{r:?}");
+    }
+    #[test]
+    fn limits_are_read_where_the_track_runs() {
+        let mut p = board(&[
+            ("A", 3., 5., 1., 1., F),
+            ("A", 17., 5., 0.3, 0.3, F),
+            ("B", 17., 5.6, 0.3, 0.3, F),
+            ("B", 17., 4.4, 0.3, 0.3, F),
+        ]);
+        let set = |c, w| Limits {
+            clearance: Some(Nm::mm(c)),
+            width: Some((Nm::mm(w), Nm::mm(w), Nm::mm(w))),
+            ..Default::default()
+        };
+        rule(&mut p, Scope::All, set(0.5, 1.));
+        rule(
+            &mut p,
+            Scope::Area(square(14., 2., 5.5, 6.)),
+            set(0.15, 0.2),
+        );
+        let r = run(&p);
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        let widths: BTreeSet<_> = r.tracks.iter().map(|t| t.width).collect();
+        assert_eq!(widths, [Nm::mm(0.2), Nm::mm(1.)].into());
+        assert_eq!(apply(&p, &r).1, vec![]);
+    }
+    #[test]
+    fn net_that_still_breaks_a_rule_is_dropped_with_a_reason() {
+        // The strip lies between two grid columns, so the search does not see it.
+        let mut p = board(&[
+            ("A", 3., 5., 1., 1., F),
+            ("A", 17., 5., 1., 1., F),
+            ("B", 3., 2., 1., 1., F),
+            ("B", 6., 2., 1., 1., F),
+        ]);
+        let far = Limits {
+            clearance: Some(Nm::mm(6.)),
+            ..Default::default()
+        };
+        rule(&mut p, Scope::Area(square(10.05, 0., 0.15, 10.)), far);
+        let r = run(&p);
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.failed[0].0, NetName("A".into()));
+        assert!(r.failed[0].1.starts_with("DRC: "), "{:?}", r.failed);
+        assert!(
+            !r.tracks.is_empty()
+                && r.tracks
+                    .iter()
+                    .all(|t| t.net != Some(r.failed[0].0.clone()))
+        );
+        assert_eq!(apply(&p, &r).1, vec![]);
+    }
+
+    /// 30 parts, 116 pads and 40 nets on two layers: 8 SO-8, 4 pin headers and 18 chip parts.
+    fn dense() -> Project {
+        let mut p = board(&[]);
+        let b = p.board.as_mut().unwrap();
+        b.outline[0].kind = DrawingKind::Poly(Poly {
+            outer: square(0., 0., 62., 52.),
+            holes: vec![],
+        });
+        let mut pins: Vec<(u128, String)> = Vec::new();
+        for i in 0..30u32 {
+            let (w, h, hole, at): (f64, f64, bool, Vec<(f64, f64)>) = match i % 15 {
+                0 | 4 | 8 | 12 => {
+                    let row = |x: f64| (0..4).map(move |k| (x, f64::from(k) * 1.27 - 1.905));
+                    (1.5, 0.6, false, row(-2.7).chain(row(2.7)).collect())
+                }
+                2 | 10 => {
+                    let row = (0..4).map(|k| (0., f64::from(k) * 2.54 - 3.81));
+                    (1.7, 1.7, true, row.collect())
+                }
+                _ => (0.8, 0.9, false, vec![(-0.8, 0.), (0.8, 0.)]),
+            };
+            let id = u128::from(i) + 1;
+            let mut pads = Vec::new();
+            for (k, (x, y)) in at.into_iter().enumerate() {
+                let slot = if k == 0 { 1.2 } else { 1.0 };
+                pins.push((id, format!("{}", k + 1)));
+                pads.push(Pad {
+                    number: format!("{}", k + 1),
+                    at: Pt::mm(x, y),
+                    rot: Angle(0),
+                    size: Pt::mm(w, h),
+                    shape: if hole { PadShape::Oval } else { PadShape::Rect },
+                    drill: hole.then(|| Drill {
+                        size: Pt::mm(slot, 1.0),
+                        plated: true,
+                    }),
+                    layers: vec![F_CU],
+                });
+            }
+            let placed = Placed {
+                symbol: None,
+                designator: format!("X{id}"),
+                footprint: Footprint {
+                    pads,
+                    ..Default::default()
+                },
+                at: Pt::mm(6. + 10. * f64::from(i % 6), 6. + 10. * f64::from(i / 6)),
+                rot: Angle(if i % 4 == 1 { 90_000 } else { 0 }),
+                back: i % 15 == 7,
+                locked: false,
+                nets: Default::default(),
+            };
+            b.footprints.insert(FootprintId(id), placed);
+        }
+        assert_eq!((b.footprints.len(), pins.len()), (30, 116));
+        // Fixed shuffle: nets run across the whole board.
+        let mut x = 7u64;
+        for i in (1..pins.len()).rev() {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            pins.swap(i, (x >> 33) as usize % (i + 1));
+        }
+        for (i, (id, pad)) in pins.into_iter().enumerate() {
+            let f = b.footprints.get_mut(&FootprintId(id)).unwrap();
+            f.nets.insert(pad, NetName(format!("N{:02}", i % 40)));
+        }
+        keepout(&mut p, TWO, square(29., 24., 4., 4.));
+        let fine = Limits {
+            clearance: Some(Nm::mm(0.15)),
+            width: Some((Nm::mm(0.15), Nm::mm(0.15), Nm::mm(1.))),
+            ..Default::default()
+        };
+        rule(&mut p, Scope::Area(square(1., 1., 10., 10.)), fine);
+        p
+    }
+    #[test]
+    fn dense_board_routes_without_new_findings() {
+        let p = dense();
+        let start = std::time::Instant::now();
+        let r = run(&p);
+        let time = start.elapsed();
+        let (_, new) = apply(&p, &r);
+        println!(
+            "dense board: {time:.2?}, {}/40 nets, {} tracks, {} vias, failed: {:?}",
+            40 - r.failed.len(),
+            r.tracks.len(),
+            r.vias.len(),
+            r.failed
+        );
+        assert_eq!(new, vec![]);
+        assert!(r.failed.is_empty());
     }
 }

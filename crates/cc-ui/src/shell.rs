@@ -87,7 +87,7 @@ fn row(ui: &mut Ui, rect: Rect, layout: egui::Layout, add: impl FnOnce(&mut Ui))
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(layout), add);
 }
 
-/// The top app bar. Returns the id of the clicked button: "home" "save" "undo" "redo" "assistant" "theme".
+/// The top app bar. Returns the id of the clicked button: "home" "save" "undo" "redo" "assistant" "theme" "settings".
 pub fn app_bar(
     ui: &mut Ui,
     title: &str,
@@ -130,7 +130,11 @@ pub fn app_bar(
     let right = egui::Layout::right_to_left(egui::Align::Center);
     row(ui, inner, right, |ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        for (id, tip) in [("theme", "Theme"), ("assistant", "assistant")] {
+        for (id, tip) in [
+            ("settings", "Preferences"),
+            ("theme", "Theme"),
+            ("assistant", "assistant"),
+        ] {
             if icon_button(ui, id, cc_look::text::t(tip), true, ink) {
                 clicked = Some(id.to_owned());
             }
@@ -180,6 +184,10 @@ fn workspace_icon(name: &str) -> &'static str {
         "pcb"
     } else if name.contains("sim") {
         "simulate"
+    } else if name.contains("3d") {
+        "view3d"
+    } else if name.contains("library") {
+        "library"
     } else {
         "schematic"
     }
@@ -495,6 +503,50 @@ pub fn status_pills(
     clicked
 }
 
+/// A titled window in the middle of the screen; the rest of the UI waits.
+/// `false` when the user closed it with Esc, the close button or a click outside.
+pub fn window(
+    ctx: &egui::Context,
+    icon: &str,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut Ui),
+) -> bool {
+    let tokens = Tokens::get(ctx);
+    let screen = ctx.content_rect().size();
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique(("cc_window", title)))
+        .frame(crate::tree::card(&tokens))
+        .show(ctx, |ui| {
+            ui.set_width(width.min(screen.x - 40.0));
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            crate::tree::header(ui, &tokens, Some(icon), title);
+            let bar = ui.min_rect();
+            let at = Rect::from_center_size(
+                pos2(bar.right() - 22.0, bar.center().y),
+                Vec2::splat(Tokens::CONTROL),
+            );
+            row(
+                ui,
+                at,
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    close = icon_button(ui, "close", cc_look::text::t("Close"), true, tokens.text);
+                },
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("cc_window_body")
+                .max_height(screen.y - 80.0 - Tokens::HEADER)
+                .show(ui, |ui| {
+                    Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(Tokens::GAP);
+                        body(ui);
+                    });
+                });
+        });
+    !(close || modal.should_close())
+}
+
 fn matches(query: &str, id: &str, name: &str) -> bool {
     let text = format!("{id} {name}").to_lowercase();
     query
@@ -528,75 +580,78 @@ pub fn command_search(
         *open = false;
         return None;
     }
+    let area = state.with("area");
     let tokens = Tokens::get(ctx);
     let mut selected = ctx.data(|d| d.get_temp::<usize>(state)).unwrap_or(0);
     let mut chosen = None;
-    egui::Area::new(state.with("area"))
-        .order(Order::Foreground)
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 80.0))
+    let modal = egui::Modal::new(area)
+        .area(egui::Modal::default_area(area).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)))
+        .backdrop_color(Color32::TRANSPARENT)
+        .frame(card(&tokens).inner_margin(Margin::same(8)))
         .show(ctx, |ui| {
-            card(&tokens).inner_margin(Margin::same(8)).show(ui, |ui| {
-                ui.set_width(460.0_f32.min(ctx.content_rect().width() - 40.0));
-                let hint = cc_look::text::t("search_commands");
-                let edit = ui.add(
-                    egui::TextEdit::singleline(query)
-                        .hint_text(hint)
-                        .desired_width(f32::INFINITY),
+            ui.set_width(460.0_f32.min(ctx.content_rect().width() - 40.0));
+            let hint = cc_look::text::t("search_commands");
+            let edit = ui.add(
+                egui::TextEdit::singleline(query)
+                    .hint_text(hint)
+                    .desired_width(f32::INFINITY),
+            );
+            edit.request_focus();
+            if edit.changed() {
+                selected = 0;
+            }
+            let found: Vec<_> = items
+                .iter()
+                .filter(|(id, name, _)| matches(query, id, name))
+                .collect();
+            if down {
+                selected += 1;
+            }
+            if up {
+                selected = selected.saturating_sub(1);
+            }
+            selected = selected.min(found.len().saturating_sub(1));
+            if enter {
+                chosen = found.get(selected).map(|item| item.0.clone());
+            }
+            if found.is_empty() {
+                ui.label(
+                    egui::RichText::new(cc_look::text::t("No matching commands"))
+                        .color(tokens.text_dim),
                 );
-                edit.request_focus();
-                if edit.changed() {
-                    selected = 0;
-                }
-                let found: Vec<_> = items
-                    .iter()
-                    .filter(|(id, name, _)| matches(query, id, name))
-                    .collect();
-                if down {
-                    selected += 1;
-                }
-                if up {
-                    selected = selected.saturating_sub(1);
-                }
-                selected = selected.min(found.len().saturating_sub(1));
-                if enter {
-                    chosen = found.get(selected).map(|item| item.0.clone());
-                }
-                if found.is_empty() {
-                    ui.label(
-                        egui::RichText::new(cc_look::text::t("No matching commands"))
-                            .color(tokens.text_dim),
-                    );
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for (i, (id, name, shortcut)) in found.into_iter().enumerate() {
-                            let size = vec2(ui.available_width(), Tokens::CONTROL);
-                            let response = hit(ui, size, name, id, true, i == selected);
-                            let rect = response.rect.shrink2(vec2(8.0, 0.0));
-                            for (at, align, text, color) in [
-                                (rect.left_center(), Align2::LEFT_CENTER, name, tokens.text),
-                                (
-                                    rect.right_center(),
-                                    Align2::RIGHT_CENTER,
-                                    shortcut,
-                                    tokens.text_dim,
-                                ),
-                            ] {
-                                let font = FontId::proportional(Tokens::BODY);
-                                ui.painter().text(at, align, text, font, color);
-                            }
-                            if i == selected && (up || down) {
-                                response.scroll_to_me(None);
-                            }
-                            if response.clicked() {
-                                chosen = Some(id.clone());
-                            }
+            }
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (i, (id, name, shortcut)) in found.into_iter().enumerate() {
+                        let size = vec2(ui.available_width(), Tokens::CONTROL);
+                        let response = hit(ui, size, name, id, true, i == selected);
+                        let rect = response.rect.shrink2(vec2(8.0, 0.0));
+                        for (at, align, text, color) in [
+                            (rect.left_center(), Align2::LEFT_CENTER, name, tokens.text),
+                            (
+                                rect.right_center(),
+                                Align2::RIGHT_CENTER,
+                                shortcut,
+                                tokens.text_dim,
+                            ),
+                        ] {
+                            let font = FontId::proportional(Tokens::BODY);
+                            ui.painter().text(at, align, text, font, color);
                         }
-                    });
-            });
+                        if i == selected && (up || down) {
+                            response.scroll_to_me(None);
+                        }
+                        if response.clicked() {
+                            chosen = Some(id.clone());
+                        }
+                    }
+                });
         });
+    if modal.should_close() {
+        *open = false;
+    }
     if chosen.is_some() {
         *open = false;
         query.clear();
@@ -712,5 +767,37 @@ mod tests {
             );
         });
         assert!(!open);
+    }
+
+    #[test]
+    fn click_outside_closes_search_and_window() {
+        for (at, stays) in [(pos2(500.0, 110.0), true), (pos2(10.0, 600.0), false)] {
+            let ctx = egui::Context::default();
+            let (mut open, mut query) = (true, String::new());
+            for events in [vec![], vec![], click(at)] {
+                frame(&ctx, events, |ui| {
+                    command_search(ui.ctx(), &mut open, &mut query, &[]);
+                });
+            }
+            assert_eq!(open, stays);
+        }
+        for (at, stays) in [(pos2(500.0, 350.0), true), (pos2(10.0, 600.0), false)] {
+            let ctx = egui::Context::default();
+            let mut open = true;
+            for events in [vec![], vec![], click(at)] {
+                frame(&ctx, events, |ui| {
+                    open = window(ui.ctx(), "settings", "Test", 400.0, |ui| {
+                        ui.allocate_space(vec2(100.0, 200.0));
+                    });
+                });
+            }
+            assert_eq!(open, stays);
+        }
+    }
+
+    #[test]
+    fn every_workspace_has_its_own_icon() {
+        let icons = ["Schematic", "PCB", "Simulate", "3D", "Library"].map(workspace_icon);
+        assert_eq!(icons, ["schematic", "pcb", "simulate", "view3d", "library"]);
     }
 }

@@ -73,6 +73,17 @@ pub(crate) fn button(ui: &mut Ui, tk: &Tokens, text: &str, primary: bool) -> egu
             .min_size(vec2(56.0, Tokens::CONTROL)),
     )
 }
+/// A standard button for use inside windows; returns `true` when clicked.
+pub fn push_button(ui: &mut Ui, text: &str, primary: bool) -> bool {
+    let tk = Tokens::get(ui.ctx());
+    button(ui, &tk, text, primary).clicked()
+}
+/// A section title with a line of space above it.
+pub fn heading(ui: &mut Ui, text: &str) {
+    let tk = Tokens::get(ui.ctx());
+    ui.add_space(Tokens::GAP);
+    ui.label(RichText::new(text).size(Tokens::HEADING).color(tk.text));
+}
 /// A label on the left and a 28 pt control filling the rest of the width.
 fn row<R>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui, &Tokens) -> R) -> R {
     let tk = Tokens::get(ui.ctx());
@@ -162,6 +173,39 @@ pub fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
         let r = ui.checkbox(value, "");
         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *value, label));
         r.changed()
+    })
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Listen,
+    Reset,
+}
+/// A shortcut: click the key to record a new one; Reset is enabled only if the key was `changed`.
+pub fn key_row(
+    ui: &mut Ui,
+    label: &str,
+    key: &str,
+    listening: bool,
+    changed: bool,
+) -> Option<KeyAction> {
+    row(ui, label, |ui, tk| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let reset = ui
+                .add_enabled_ui(changed, |ui| button(ui, tk, t("Reset"), false))
+                .inner;
+            let text = if listening { t("Press a key") } else { key };
+            let record = button(ui, tk, text, listening);
+            record.widget_info(|| {
+                let name = format!("{label}: {text}");
+                egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+            });
+            if record.clicked() {
+                Some(KeyAction::Listen)
+            } else {
+                reset.clicked().then_some(KeyAction::Reset)
+            }
+        })
+        .inner
     })
 }
 pub fn info_row(ui: &mut Ui, label: &str, value: &str) {

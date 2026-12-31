@@ -1,8 +1,9 @@
-//! Our own stroke font for silkscreen. 4x6 grid, y down; each "xy" digit pair is a point, a space lifts the pen.
+//! Our own stroke font for silkscreen. 4x6 grid, y down; each "xy" pair is a point, a space lifts the pen.
+//! '-', '.' and '/' are -3, -2 and -1: the characters just below '0', for marks above the letters.
 use cc_geom::{Angle, Nm, Pt, Seg, place};
 
 fn glyph(c: char) -> &'static str {
-    match c.to_uppercase().next().unwrap_or(c) {
+    match c {
         ' ' => "",
         'A' => "062046 1333",
         'B' => "003041423303 334445360600",
@@ -50,7 +51,59 @@ fn glyph(c: char) -> &'static str {
         ')' => "10212516",
         ':' => "2122 2425",
         '%' => "0640 0010110100 3545463635",
+        'a' => "4246 4332120305163645",
+        'b' => "0006 0312324345361605",
+        'c' => "4332120305163645",
+        'd' => "4046 4332120305163645",
+        'e' => "04444332120305163645",
+        'f' => "40302126 0242",
+        'g' => "4332120305163645 4247381807",
+        'h' => "0006 0312324346",
+        'i' | 'ı' => "122226 1636",
+        'j' => "2232372808",
+        'k' => "0006 4204 2346",
+        'l' => "102026 1636",
+        'm' => "0206 03122326 23324346",
+        'n' => "0206 0312324346",
+        'o' => "123243453616050312",
+        'p' => "0208 0312324345361605",
+        'q' => "4248 4332120305163645",
+        'r' => "0206 04223243",
+        's' => "43321203143445361605",
+        't' => "20253645 0242",
+        'u' => "0205163645 4246",
+        'v' => "022642",
+        'w' => "0216243642",
+        'x' => "0246 4206",
+        'y' => "0225 4208",
+        'z' => "02420646",
+        // Micro sign and mu, ohm sign and omega.
+        '\u{b5}' | '\u{3bc}' => "0208 05163645 4246",
+        '\u{2126}' | '\u{3a9}' => "061615030110304143353646",
+        '°' => "2031221120",
+        '±' => "2024 0242 0646",
         _ => "0040460600",
+    }
+}
+
+/// Splits an accented letter into its base and the strokes of the mark.
+fn accented(c: char) -> (char, &'static str) {
+    const CEDILLA: &str = "26372818";
+    match c {
+        'Ç' => ('C', CEDILLA),
+        'ç' => ('c', CEDILLA),
+        'Ş' => ('S', CEDILLA),
+        'ş' => ('s', CEDILLA),
+        'Ğ' => ('G', "0-1.3.4-"),
+        'ğ' => ('g', "0/10304/"),
+        'İ' => ('I', "2-2."),
+        'i' => ('i', "2/20"),
+        'j' => ('j', "3/30"),
+        'Ö' => ('O', "1-1. 3-3."),
+        'ö' => ('o', "1/10 3/30"),
+        'Ü' => ('U', "1-1. 3-3."),
+        'ü' => ('u', "1/10 3/30"),
+        _ => (c, ""),
     }
 }
 
@@ -59,15 +112,16 @@ pub fn strokes(text: &str, at: Pt, height: Nm, rot: Angle, mirror: bool) -> Vec<
     let width = text.chars().count() as i64 * 6 - 2;
     let mut out = Vec::new();
     for (i, c) in (0i64..).zip(text.chars()) {
-        for line in glyph(c).split(' ') {
+        let (base, mark) = accented(c);
+        for line in glyph(base).split(' ').chain(mark.split(' ')) {
             let pts: Vec<Pt> = line
                 .as_bytes()
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|q| {
-                    let x = i64::from(q[0] - b'0') * 2 + i * 12 - width;
-                    let y = i64::from(q[1] - b'0') * 2 - 6;
+                    let x = (i64::from(q[0]) - 48) * 2 + i * 12 - width;
+                    let y = (i64::from(q[1]) - 48) * 2 - 6;
                     let scale = |v: i64| v.saturating_mul(height.0) / 12;
                     place(Pt::new(scale(x), scale(y)), at, rot, mirror)
                 })

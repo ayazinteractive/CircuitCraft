@@ -195,3 +195,420 @@ fn copper_follows_renamed_nets() {
     assert_eq!(p.classes[&ClassId(1)].nets, [name("out")]);
     assert!(update_board(&mut p).is_empty());
 }
+
+fn label(path: &[(i64, i64)], name: &str) -> Wire {
+    let mut w = wire(path);
+    w.net_name = Some(name.into());
+    w
+}
+fn add_sheet(p: &mut Project, id: u128, name: &str, wires: Vec<Wire>) {
+    let mut s = sheet(wires, vec![]).sheets.remove(&SheetId(1)).unwrap();
+    s.name = name.into();
+    p.sheets.insert(SheetId(id), s);
+}
+fn child(p: &mut Project, parent: u128, id: u128, ports: &[(&str, (i64, i64))]) {
+    let ports = ports
+        .iter()
+        .map(|(n, (x, y))| (n.to_string(), Pt::new(*x, *y)))
+        .collect();
+    p.sheets
+        .get_mut(&SheetId(parent))
+        .unwrap()
+        .children
+        .push(SheetRef {
+            sheet: SheetId(id),
+            at: Pt::default(),
+            size: Pt::new(100, 100),
+            ports,
+        });
+}
+fn names(p: &Project) -> Vec<String> {
+    let mut n: Vec<_> = extract(p).0.into_iter().map(|n| n.name.0).collect();
+    n.sort();
+    n
+}
+fn codes(p: &Project) -> Vec<String> {
+    extract(p).1.into_iter().map(|f| f.code).collect()
+}
+
+#[test]
+fn hierarchy_joins_ports_and_keeps_labels_local() {
+    let mut p = Project {
+        root: SheetId(1),
+        ..Project::default()
+    };
+    // Root: "in" with a T contact at the port of Amp, an unnamed wire between Amp.out and Filter.in.
+    add_sheet(
+        &mut p,
+        1,
+        "Main",
+        vec![label(&[(0, 0), (0, 10)], "in"), wire(&[(50, 0), (60, 0)])],
+    );
+    let amp = vec![
+        label(&[(0, 0), (1, 0)], "a"),
+        label(&[(0, 5), (1, 5)], "out"),
+        label(&[(0, 9), (1, 9)], "x"),
+    ];
+    add_sheet(&mut p, 2, "Amp", amp);
+    let filter = vec![
+        label(&[(0, 0), (1, 0)], "in"),
+        label(&[(0, 9), (1, 9)], "x"),
+    ];
+    add_sheet(&mut p, 3, "Filter", filter);
+    add_sheet(
+        &mut p,
+        4,
+        "Stage",
+        vec![label(&[(0, 0), (1, 0)], "q"), label(&[(3, 0), (4, 0)], "0")],
+    );
+    child(&mut p, 1, 2, &[("a", (0, 5)), ("out", (50, 0))]);
+    child(&mut p, 1, 3, &[("in", (60, 0))]);
+    child(&mut p, 2, 4, &[("q", (1, 0))]);
+    assert_eq!(names(&p), ["0", "Amp/out", "Amp/x", "Filter/x", "in"]);
+    assert!(codes(&p).is_empty(), "{:?}", codes(&p));
+    let nets = extract(&p).0;
+    let count = |n: &str| nets.iter().find(|x| x.name.0 == n).unwrap().wires.len();
+    assert_eq!((count("in"), count("Amp/out")), (3, 3));
+
+    // Ports that sit on each other connect without a wire.
+    p.sheets
+        .get_mut(&SheetId(1))
+        .unwrap()
+        .wires
+        .remove(&WireId(1));
+    p.sheets.get_mut(&SheetId(1)).unwrap().children[1].ports[0].1 = Pt::new(50, 0);
+    assert_eq!(names(&p), ["0", "Amp/out", "Amp/x", "Filter/x", "in"]);
+}
+#[test]
+fn sheet_names_stay_unique() {
+    let mut p = Project {
+        root: SheetId(1),
+        ..Project::default()
+    };
+    add_sheet(
+        &mut p,
+        1,
+        "Main",
+        vec![
+            label(&[(0, 0), (1, 0)], "Amp/x"),
+            label(&[(5, 0), (6, 0)], "x"),
+        ],
+    );
+    for id in [2, 3] {
+        add_sheet(
+            &mut p,
+            id,
+            if id == 2 { "Amp" } else { "amp" },
+            vec![label(&[(0, 0), (1, 0)], "x")],
+        );
+        child(&mut p, 1, id, &[]);
+    }
+    assert_eq!(names(&p), ["Amp/x", "Amp/x_2", "amp_2/x", "x"]);
+}
+#[test]
+fn power_is_global_across_sheets() {
+    let part = samples::parts()
+        .into_iter()
+        .find(|x| x.name == "VCC")
+        .unwrap();
+    let mut p = Project {
+        root: SheetId(1),
+        ..Project::default()
+    };
+    p.parts.insert(PartId(1), part);
+    add_sheet(&mut p, 1, "Main", vec![wire(&[(0, 0), (9, 0)])]);
+    add_sheet(&mut p, 2, "Amp", vec![label(&[(0, 0), (9, 0)], "supply")]);
+    child(&mut p, 1, 2, &[]);
+    for id in [1, 2] {
+        let symbol = Symbol {
+            part: PartId(1),
+            designator: "#PWR".into(),
+            at: Pt::default(),
+            rot: Angle(0),
+            mirror: false,
+            fields: BTreeMap::new(),
+            spice_override: None,
+        };
+        let s = p.sheets.get_mut(&SheetId(id)).unwrap();
+        s.symbols.insert(SymbolId(id), symbol);
+    }
+    assert_eq!(names(&p), ["VCC"]);
+}
+#[test]
+fn broken_hierarchy_is_reported() {
+    let mut p = Project {
+        root: SheetId(1),
+        ..Project::default()
+    };
+    add_sheet(&mut p, 1, "Main", vec![]);
+    add_sheet(&mut p, 2, "A", vec![label(&[(0, 0), (1, 0)], "x")]);
+    add_sheet(&mut p, 3, "B", vec![label(&[(0, 0), (1, 0)], "x")]);
+    add_sheet(&mut p, 4, "Orphan", vec![label(&[(0, 0), (1, 0)], "x")]);
+    // A and B hold only each other, nothing reaches them from the root.
+    child(&mut p, 2, 3, &[]);
+    child(&mut p, 3, 2, &[]);
+    child(&mut p, 1, 99, &[("p", (0, 0))]);
+    let mut c = codes(&p);
+    c.sort();
+    assert_eq!(c, ["missing-sheet", "sheet-cycle"]);
+    assert_eq!(names(&p), ["A/x", "B/x", "Orphan/x"]);
+
+    child(&mut p, 1, 1, &[]);
+    child(&mut p, 1, 4, &[("x", (7, 7)), ("nope", (8, 8))]);
+    child(&mut p, 1, 4, &[("x", (9, 9))]);
+    p.sheets.get_mut(&SheetId(1)).unwrap().no_connects = vec![Pt::new(8, 8)];
+    let mut c = codes(&p);
+    c.sort();
+    let want = [
+        "missing-sheet",
+        "port-without-label",
+        "sheet-cycle",
+        "sheet-cycle",
+        "sheet-reused",
+        "unconnected-port",
+    ];
+    assert_eq!(c, want);
+}
+
+/// One wire holds a pin of every given kind; `prefix` "C" makes the part a capacitor, "#PWR" a power port.
+fn matrix(pins: &[(&str, PinKind)]) -> Vec<String> {
+    let mut p = sheet(vec![label(&[(0, 0), (0, 100)], "n")], vec![]);
+    for (i, (prefix, kind)) in pins.iter().enumerate() {
+        let id = i as u128;
+        let pin = Pin {
+            number: "1".into(),
+            name: "n".into(),
+            at: Pt::default(),
+            dir: Angle(0),
+            kind: *kind,
+        };
+        let part = Part {
+            name: "n".into(),
+            prefix: prefix.to_string(),
+            pins: vec![pin],
+            ..Part::default()
+        };
+        p.parts.insert(PartId(id), part);
+        let symbol = Symbol {
+            part: PartId(id),
+            designator: format!("{prefix}{i}"),
+            at: Pt::new(0, i as i64),
+            rot: Angle(0),
+            mirror: false,
+            fields: BTreeMap::new(),
+            spice_override: None,
+        };
+        let s = p.sheets.get_mut(&SheetId(1)).unwrap();
+        s.symbols.insert(SymbolId(id), symbol);
+    }
+    let f = erc(&p).into_iter().map(|f| f.code);
+    f.filter(|c| c != "no-ground").collect()
+}
+#[test]
+fn pin_type_matrix() {
+    use PinKind::*;
+    let none: [&str; 0] = [];
+    assert_eq!(matrix(&[("U", Output), ("U", Output)]), ["output-conflict"]);
+    assert_eq!(
+        matrix(&[("U", Output), ("U", PowerOut)]),
+        ["output-conflict"]
+    );
+    assert_eq!(matrix(&[("U", OpenCollector), ("U", OpenCollector)]), none);
+    assert_eq!(matrix(&[("U", Input), ("U", Input)]), ["undriven-input"]);
+    assert_eq!(matrix(&[("U", Input), ("U", Output)]), none);
+    assert_eq!(matrix(&[("U", Input), ("R", Passive)]), none);
+    assert_eq!(matrix(&[("U", Input), ("#PWR", PowerIn)]), none);
+    assert_eq!(
+        matrix(&[("U", PowerIn), ("#PWR", PowerIn)]),
+        ["unpowered-pin"]
+    );
+    assert_eq!(matrix(&[("U", PowerIn), ("C", Passive)]), ["unpowered-pin"]);
+    assert_eq!(matrix(&[("U", PowerIn), ("J", Passive)]), none);
+    assert_eq!(matrix(&[("U", PowerIn), ("U", PowerOut)]), none);
+    assert_eq!(matrix(&[("R", Passive), ("C", Passive)]), none);
+    assert_eq!(erc(&samples::divider()), []);
+}
+
+/// Small deterministic generator; the tests need no real randomness.
+fn random(seed: &mut u64, below: u64) -> i64 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    ((*seed >> 33) % below) as i64
+}
+fn random_board(seed: &mut u64, n: u128, size: u64, length: u64) -> Board {
+    let mut b = Board::default();
+    for i in 0..n {
+        let a = Pt::new(random(seed, size), random(seed, size));
+        let d = Pt::new(random(seed, length), random(seed, length));
+        let track = Track {
+            net: Some(NetName("n".into())),
+            layer: if i % 3 == 0 { B_CU } else { F_CU },
+            width: Nm(4),
+            seg: Seg::Line { a, b: a + d },
+            locked: false,
+        };
+        b.tracks.insert(TrackId(i), track);
+    }
+    b
+}
+/// The sweep must give the same edges as comparing every pair.
+#[test]
+fn ratsnest_matches_brute_force() {
+    let mut seed = 1;
+    for round in 0..200 {
+        let b = random_board(&mut seed, 2 + round % 40, 300, 40);
+        let t: Vec<_> = b
+            .tracks
+            .values()
+            .map(|t| match t.seg {
+                Seg::Line { a, b } => (t.layer, a, b),
+                Seg::Arc { .. } => unreachable!(),
+            })
+            .collect();
+        let mut dsu = Dsu::new(t.len());
+        let mut edges = Vec::new();
+        for i in 0..t.len() {
+            for j in 0..i {
+                if t[i].0 == t[j].0 && cc_geom::dist_seg_seg(t[i].1, t[i].2, t[j].1, t[j].2) <= 4.0
+                {
+                    dsu.union(i, j);
+                }
+                for p in [t[i].1, t[i].2] {
+                    for q in [t[j].1, t[j].2] {
+                        edges.push((cc_geom::dist(p, q), i, j));
+                    }
+                }
+            }
+        }
+        edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let want: Vec<f64> = edges
+            .into_iter()
+            .filter(|e| dsu.union(e.1, e.2))
+            .map(|e| e.0)
+            .collect();
+        let got: Vec<f64> = ratsnest(&b)
+            .iter()
+            .map(|r| cc_geom::dist(r.1, r.2))
+            .collect();
+        assert_eq!(got, want);
+    }
+}
+
+/// `cargo test -p cc-net --release -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement, meaningful only in release"]
+fn speed() {
+    let time = |what: &str, f: &mut dyn FnMut() -> usize| {
+        let mut best = f64::MAX;
+        let mut n = 0;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            n = f();
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("{what}: {best:.2} ms ({n})");
+        best
+    };
+    let base = samples::divider();
+    let mut p = base.clone();
+    for i in 1..60u128 {
+        let at = Pt::mm(100.0 * (i % 8) as f64, 100.0 * (i / 8) as f64);
+        let s = p.sheets.get_mut(&base.root).unwrap();
+        for (id, x) in &base.sheets[&base.root].symbols {
+            let x = Symbol {
+                at: x.at + at,
+                ..x.clone()
+            };
+            s.symbols.insert(SymbolId(id.0 + 100 * i), x);
+        }
+        for (id, w) in &base.sheets[&base.root].wires {
+            let path = w.path.iter().map(|q| *q + at).collect();
+            let net_name = w.net_name.as_ref().map(|n| format!("{n}{i}"));
+            s.wires.insert(
+                WireId(id.0 + 100 * i),
+                Wire {
+                    path,
+                    net_name,
+                    ..w.clone()
+                },
+            );
+        }
+    }
+    let extract_ms = time("extract, 300 parts", &mut || extract(&p).0.len());
+    let mut seed = 1;
+    for (what, length) in [("short tracks", 300_000), ("long tracks", 5_000_000)] {
+        let b = random_board(&mut seed, 20_000, 100_000_000, length);
+        time(&format!("ratsnest, 20000 {what} on one net"), &mut || {
+            ratsnest(&b).len()
+        });
+    }
+    // Two routed halves far apart: the hardest case for the nearest-anchor search.
+    for (what, dx, dy) in [("side by side", 50_000_000, 0), ("stacked", 0, 50_000_000)] {
+        let mut b = Board::default();
+        for i in 0..20_000i64 {
+            let half = i / 10_000;
+            let a = Pt::new(i % 10_000 * 1000 + half * dx, half * dy);
+            let track = Track {
+                net: Some(NetName("n".into())),
+                layer: F_CU,
+                width: Nm(4),
+                seg: Seg::Line {
+                    a,
+                    b: a + Pt::new(1000, 0),
+                },
+                locked: false,
+            };
+            b.tracks.insert(TrackId(i as u128), track);
+        }
+        time(&format!("ratsnest, two halves {what}"), &mut || {
+            ratsnest(&b).len()
+        });
+    }
+    assert!(extract_ms < 5.0);
+}
+
+#[test]
+fn edited_pads_reach_the_board_under_the_same_footprint_name() {
+    let mut p = samples::divider();
+    update_board(&mut p);
+    for q in p.parts.values_mut().filter_map(|q| q.footprint.as_mut()) {
+        q.pads[0].size.x = Nm(1_234_000);
+    }
+    assert!(
+        update_board(&mut p)
+            .iter()
+            .any(|l| l.contains("was updated"))
+    );
+    let b = p.board.as_ref().unwrap();
+    assert!(
+        b.footprints
+            .values()
+            .all(|f| f.footprint.pads[0].size.x == Nm(1_234_000))
+    );
+    assert!(update_board(&mut p).is_empty());
+}
+
+#[test]
+fn sheet_findings_point_at_the_sheet() {
+    let mut p = samples::divider();
+    let (root, child) = (p.root, SheetId(77));
+    p.sheets.insert(
+        child,
+        Sheet {
+            name: "Amp".into(),
+            ..Default::default()
+        },
+    );
+    let c = SheetRef {
+        sheet: child,
+        at: Pt::mm(200.0, 0.0),
+        size: Pt::mm(20.0, 20.0),
+        ports: vec![("in".into(), Pt::mm(200.0, 5.0))],
+    };
+    p.sheets.get_mut(&root).unwrap().children.push(c);
+    let f = erc(&p);
+    let on = |code: &str| f.iter().find(|f| f.code == code).unwrap().subjects.clone();
+    assert_eq!(on("port-without-label"), [Item::Sheet(root, child)]);
+    assert_eq!(on("unconnected-port"), [Item::Sheet(root, child)]);
+}

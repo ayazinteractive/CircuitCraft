@@ -163,6 +163,8 @@ impl Client {
 
     /// `None` cancels the request. Fails if no such request is pending.
     pub fn answer_permission(&mut self, id: &str, option_id: Option<&str>) -> io::Result<()> {
+        // `id` is the JSON text of the request id, so a string id carries its quotes.
+        #[allow(clippy::cmp_owned)]
         let Some(at) = self.permissions.iter().position(|p| p.to_string() == id) else {
             return Err(io::Error::other(
                 "this permission request is no longer pending",

@@ -20,19 +20,23 @@
 
 ## What it does
 
-- **Schematic:** place parts, draw wires, name nets and run electrical rule checks. Things that touch are connected;
-  wires that only cross are not.
+- **Schematic:** multi-sheet drawings with parts, wires, net names and electrical rule checks. Things that touch are
+  connected; wires that only cross are not.
 - **Simulation:** operating point, transient, AC and DC sweep on a real [ngspice](https://ngspice.sourceforge.io/) engine.
-- **PCB:** two-layer layout with a live ratsnest, manual routing, copper pours with thermal reliefs and design rule checks.
+- **PCB:** live ratsnest, push routing, differential pairs, length tuning, copper pours with thermal reliefs, net classes
+  and design rules, checked in the background as you work.
+- **3D view:** the finished board with mask, silkscreen, holes and part bodies.
+- **Library:** draw your own symbols and footprints, or import KiCad's.
 - **Autorouter:** grid-based A* with rip-up and reroute. It runs in the background and can be cancelled. Nets it cannot
   route are reported with the reason.
 - **Output:** Gerber X2, Excellon drill files, solder paste, BOM and `.kicad_pcb`.
-- **KiCad libraries:** import symbols and footprints from `.kicad_sym` and `.kicad_mod` files.
 - **AI agents:** a built-in MCP server, and an assistant panel that connects to a coding agent you already use.
 
 | Schematic | Simulation |
 |---|---|
 | ![Schematic workspace](docs/images/schematic.png) | ![Transient simulation of a diode clipper](docs/images/simulate.png) |
+
+![3D view of the board](docs/images/board3d.png)
 
 ## Getting started
 
@@ -60,7 +64,9 @@ The app opens with a small sample circuit. To take it all the way to a board:
 
 | Key | Schematic | PCB |
 |---|---|---|
-| `W` | Wire | Track |
+| `W` | Wire | |
+| `T` | | Track |
+| `P` | Part picker | |
 | `V` | | Via |
 | `R` | Rotate | Rotate |
 | `X` | Mirror | |
@@ -89,8 +95,8 @@ Then add it to any MCP client:
 }
 ```
 
-The agent gets nine tools for finding and running commands, inspecting the project, checking, simulating and
-autorouting. It can only read and write files in its working folder and the folders you allow, and it must ask
+The agent gets ten tools for finding and running commands, inspecting the project, checking, simulating, autorouting and
+reading short guides. It can only read and write files in its working folder and the folders you allow, and it must ask
 explicitly to overwrite a file.
 
 The **Assistant** panel in the app speaks the [Agent Client Protocol](https://agentclientprotocol.com). Its agent works
@@ -120,11 +126,11 @@ Design documents: [specification](docs/SPEC.md), [contracts](docs/CONTRACTS.md) 
 
 ## Not there yet
 
-- Hierarchical sheet connections, push-and-shove routing, differential pairs and length matching
-- A 3D board view, a library editor and preferences
-- Testing on large boards, and on Windows and Linux
+- Keepout, stackup and area rule editing, copy and paste, and PDF output
+- A trial of the assistant panel with a real agent
+- Testing on Windows and Linux
 
-The current list is in [`docs/STATUS.md`](docs/STATUS.md).
+The full list is in [`docs/STATUS.md`](docs/STATUS.md).
 
 ## Licence
 

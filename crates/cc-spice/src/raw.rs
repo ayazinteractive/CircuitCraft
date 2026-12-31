@@ -2,11 +2,10 @@
 use crate::RunData;
 use std::collections::BTreeMap;
 
-/// `pins`: lower-case element name → (part designator, pins in simulator order).
-pub(crate) fn parse(
-    bytes: &[u8],
-    pins: &BTreeMap<String, (String, Vec<String>)>,
-) -> Result<RunData, String> {
+/// ngspice vector name → the names it is shown under and their sign; an empty list hides it.
+pub(crate) type Names = BTreeMap<String, Vec<(String, f64)>>;
+
+pub(crate) fn parse(bytes: &[u8], shown: &Names) -> Result<RunData, String> {
     const MARK: &[u8] = b"Binary:\n";
     let at = bytes
         .windows(MARK.len())
@@ -59,7 +58,8 @@ pub(crate) fn parse(
         out.x = (0..np).map(|p| f(p * nv * width)).collect();
     }
     for (v, name) in names.iter().enumerate().skip(usize::from(!op)) {
-        for (key, sign) in keys(name, pins) {
+        let same = vec![(name.clone(), 1.0)];
+        for (key, sign) in shown.get(name).unwrap_or(&same).clone() {
             let at = |p: usize| (p * nv + v) * width;
             if complex {
                 let pt = |p| (sign * f(at(p)), sign * f(at(p) + 1));
@@ -76,37 +76,4 @@ pub(crate) fn parse(
         }
     }
     Ok(out)
-}
-
-/// Turns an ngspice current name into "i(part.pin)" keys; sign: current from the pin into the part is positive.
-fn keys(name: &str, pins: &BTreeMap<String, (String, Vec<String>)>) -> Vec<(String, f64)> {
-    let same = || vec![(name.to_string(), 1.0)];
-    let Some(inner) = name.strip_prefix("i(").and_then(|s| s.strip_suffix(')')) else {
-        return same();
-    };
-    let (el, term) = match inner.strip_prefix('@').and_then(|s| s.strip_suffix(']')) {
-        Some(s) => s.split_once('[').unwrap_or((s, "")),
-        None => (inner, "i"),
-    };
-    let Some((part, p)) = pins.get(el) else {
-        return same();
-    };
-    let key = |i: usize| p.get(i).map(|n| format!("i({part}.{n})").to_lowercase());
-    let order: &[&str] = match el.chars().next() {
-        Some('q') => &["ic", "ib", "ie", "is"],
-        Some('m') => &["id", "ig", "is", "ib"],
-        Some('j') => &["id", "ig", "is"],
-        _ if matches!(term, "i" | "id") => {
-            let ends = [(key(0), 1.0), (key(1), -1.0)];
-            return ends
-                .into_iter()
-                .filter_map(|(k, s)| Some((k?, s)))
-                .collect();
-        }
-        _ => return same(),
-    };
-    match order.iter().position(|t| *t == term).and_then(key) {
-        Some(k) => vec![(k, 1.0)],
-        None => same(),
-    }
 }

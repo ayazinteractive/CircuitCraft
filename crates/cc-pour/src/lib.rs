@@ -1,11 +1,10 @@
 //! Copper pour.
-use cc_drc::Drc;
+use cc_drc::{Drc, THERMAL_GAP};
 use cc_geom::{dist, in_ring, ops, place, segments_touch};
 use cc_model::*;
 use std::f64::consts::{PI, TAU};
 
 const EDGE_GAP: Nm = Nm(500_000);
-const THERMAL_GAP: Nm = Nm(250_000);
 const SPOKE_WIDTH: i64 = 400_000;
 /// Keeps the clearance from dropping when a round corner is split into chords.
 const SLACK: Nm = Nm(5_000);
@@ -24,11 +23,37 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
         return Vec::new();
     }
     let drc = Drc::new(p);
-    let clearance = |net: Option<&NetName>, at: &[Pt]| {
-        at.iter()
-            .map(|&at| drc.need(z.net.as_ref(), net, at))
-            .max()
-            .unwrap_or(Nm(200_000))
+    // Copper of another net with its clearance around it. `grow` draws the copper grown by a distance.
+    let clear = |net: Option<&NetName>, least: Nm, grow: &dyn Fn(Nm) -> Vec<Poly>| {
+        let (out, areas) = drc.needs(z.net.as_ref(), net);
+        let mut cut = Vec::new();
+        let mut rest = Vec::new();
+        for (ring, need) in areas {
+            let (area, need) = (poly(ring.to_vec()), need.max(least));
+            let near = grow(need);
+            if !boxes_meet(&near, &area.outer) {
+                continue;
+            }
+            // The value holds if either end of the gap is inside the area. SLACK keeps the fill off its border.
+            let inside = ops::offset(std::slice::from_ref(&area), SLACK);
+            cut.extend(intersection(&near, &inside));
+            cut.extend(ops::offset(
+                &intersection(&grow(Nm(0)), &inside),
+                grown(need),
+            ));
+            rest.push(area);
+        }
+        let near = grow(out.max(least));
+        if rest.is_empty() {
+            return near;
+        }
+        let inside = ops::offset(&rest, Nm(-SLACK.0));
+        cut.extend(ops::difference(&near, &inside));
+        cut.extend(ops::offset(
+            &ops::difference(&grow(Nm(0)), &inside),
+            grown(out.max(least)),
+        ));
+        cut
     };
     let same = |net: Option<&NetName>| net.is_some() && net == z.net.as_ref();
     let mut cut: Vec<Poly> = Vec::new();
@@ -37,12 +62,13 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
 
     for t in board.tracks.values().filter(|t| t.layer == layer) {
         let path = flatten(&t.seg);
-        let gap = clearance(t.net.as_ref(), &path);
         for w in path.windows(2) {
             if same(t.net.as_ref()) {
                 anchors.push((w[0], w[1]));
             } else {
-                cut.push(capsule(w[0], w[1], Nm(t.width.0 / 2) + gap));
+                cut.extend(clear(t.net.as_ref(), Nm(0), &|gap| {
+                    vec![capsule(w[0], w[1], Nm(t.width.0 / 2) + gap)]
+                }));
             }
         }
     }
@@ -53,8 +79,9 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
         if same(v.net.as_ref()) {
             anchors.push((v.at, v.at));
         } else {
-            let gap = clearance(v.net.as_ref(), &[v.at]);
-            cut.push(capsule(v.at, v.at, Nm(v.size.0 / 2) + gap));
+            cut.extend(clear(v.net.as_ref(), Nm(0), &|gap| {
+                vec![capsule(v.at, v.at, Nm(v.size.0 / 2) + gap)]
+            }));
         }
     }
     for f in board.footprints.values() {
@@ -81,8 +108,8 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
                 ];
                 cut.extend(ops::difference(&ring, &keep));
             } else {
-                let gap = clearance(net, &shape.outer);
-                cut.extend(ops::offset(&[shape], grown(gap)));
+                let shape = [shape];
+                cut.extend(clear(net, Nm(0), &|gap| ops::offset(&shape, grown(gap))));
             }
         }
     }
@@ -93,15 +120,14 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
         {
             continue;
         }
-        let area = Poly {
-            outer: o.outline.clone(),
-            holes: Vec::new(),
-        };
+        let area = poly(o.outline.clone());
         if o.keepout || same(o.net.as_ref()) {
             cut.push(area);
         } else {
-            let gap = clearance(o.net.as_ref(), &o.outline);
-            cut.extend(ops::offset(&[area], grown(gap)));
+            let area = [area];
+            cut.extend(clear(o.net.as_ref(), Nm(0), &|gap| {
+                ops::offset(&area, grown(gap))
+            }));
         }
     }
     let edges: Vec<(Pt, Pt)> = board
@@ -111,22 +137,43 @@ pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
         .filter(|d| d.layer == EDGE)
         .flat_map(|d| edges_of(&d.kind))
         .collect();
-    cut.extend(edges.iter().map(|&(a, b)| {
-        let gap = clearance(None, &[a, b]).max(EDGE_GAP);
-        capsule(a, b, gap)
-    }));
+    for &(a, b) in &edges {
+        cut.extend(clear(None, EDGE_GAP, &|gap| vec![capsule(a, b, gap)]));
+    }
 
-    let area = Poly {
-        outer: z.outline.clone(),
-        holes: Vec::new(),
-    };
-    let mut out = ops::difference(&[area], &cut);
+    let mut out = ops::difference(&[poly(z.outline.clone())], &cut);
     // The edge strip is cut out, so each piece is either fully inside or fully outside the board.
     out.retain(|q| {
         (edges.is_empty() || q.outer.first().is_some_and(|&v| inside(v, &edges)))
             && anchors.iter().any(|&(a, b)| touches(q, a, b))
     });
     out
+}
+
+fn poly(outer: Vec<Pt>) -> Poly {
+    Poly {
+        outer,
+        holes: Vec::new(),
+    }
+}
+fn intersection(a: &[Poly], b: &[Poly]) -> Vec<Poly> {
+    ops::difference(a, &ops::difference(a, b))
+}
+fn boxes_meet(a: &[Poly], b: &[Pt]) -> bool {
+    let span = |v: &mut dyn Iterator<Item = Nm>| {
+        v.fold((Nm(i64::MAX), Nm(i64::MIN)), |(l, h), x| {
+            (l.min(x), h.max(x))
+        })
+    };
+    let pts = || a.iter().flat_map(|p| &p.outer);
+    let apart = |(a, b): (Nm, Nm), (c, d): (Nm, Nm)| a > d || c > b;
+    !apart(
+        span(&mut pts().map(|p| p.x)),
+        span(&mut b.iter().map(|p| p.x)),
+    ) && !apart(
+        span(&mut pts().map(|p| p.y)),
+        span(&mut b.iter().map(|p| p.y)),
+    )
 }
 
 /// `ops::offset` draws corners with chords of 1/64 turn and loses 1 - cos(pi/64) = 0.1205% of the margin; 1/800 covers it.
@@ -504,10 +551,43 @@ mod tests {
         p
     }
 
+    /// Without a ground via, the bottom pour of the sample hangs on one pad; that is the only finding.
+    fn only_starved(bad: &[Finding]) {
+        assert_eq!(bad.len(), 1, "{bad:#?}");
+        assert_eq!(
+            (bad[0].code.as_str(), bad[0].severity),
+            ("starved-thermal", Severity::Warning)
+        );
+        let want = [Item::Pad(FootprintId(1), "2".into()), Item::Zone(ZoneId(2))];
+        assert_eq!(bad[0].subjects, want);
+    }
+    fn ground_via() -> Via {
+        Via {
+            net: net("0"),
+            at: Pt::mm(12.0, 20.0),
+            size: Nm::mm(0.8),
+            drill: Nm::mm(0.4),
+            from: F_CU,
+            to: B_CU,
+            locked: false,
+        }
+    }
+
     #[test]
     fn real_pour_passes_drc() {
-        let (mut p, bad) = filled(busy(None));
+        let mut p = busy(None);
+        let vias = |p: &mut Project| {
+            p.board
+                .as_mut()
+                .unwrap()
+                .vias
+                .insert(ViaId(9), ground_via())
+        };
+        vias(&mut p);
+        let (_, bad) = filled(p);
         assert!(bad.is_empty(), "{bad:#?}");
+        let (mut p, bad) = filled(busy(None));
+        only_starved(&bad);
         // The check really works: a track added while the fill is stale is caught.
         let b = p.board.as_mut().unwrap();
         let mut t = b.tracks[&TrackId(1)].clone();
@@ -527,6 +607,7 @@ mod tests {
         let (_, bad) = filled(busy(Some(Nm::mm(6.0))));
         let bad: Vec<_> = bad
             .iter()
+            .filter(|f| f.code != "starved-thermal")
             .filter(|f| f.subjects.iter().any(|s| matches!(s, Item::Zone(_))))
             .collect();
         assert!(bad.is_empty(), "{bad:#?}");
@@ -552,8 +633,86 @@ mod tests {
             },
         );
         let (p, bad) = filled(p);
-        assert!(bad.is_empty(), "{bad:#?}");
+        only_starved(&bad);
         let z = &p.board.as_ref().unwrap().zones[&ZoneId(1)];
         assert!(!covered(&z.fill[&F_CU], 20.0, 15.0));
+    }
+
+    fn area_rule(p: &mut Project, ring: Vec<Pt>, c: f64) {
+        let id = RuleId(p.rules.len() as u128 + 1);
+        let r = Rule {
+            name: String::new(),
+            scope: Scope::Area(ring),
+            limits: Limits {
+                clearance: Some(Nm::mm(c)),
+                ..Default::default()
+            },
+        };
+        p.rules.insert(id, r);
+    }
+
+    #[test]
+    fn area_clearance_holds_along_the_whole_edge() {
+        let mut p = project();
+        // A long VCC track; the areas touch neither its ends nor a corner of the pad at (15,10).
+        let t = Track {
+            net: net("VCC"),
+            layer: F_CU,
+            width: Nm::mm(0.2),
+            seg: Seg::Line {
+                a: Pt::mm(3.0, 4.0),
+                b: Pt::mm(27.0, 4.0),
+            },
+            locked: false,
+        };
+        let b = p.board.as_mut().unwrap();
+        b.tracks.insert(TrackId(1), t);
+        let at = Pt::mm(12.0, 15.0);
+        b.vias.insert(ViaId(9), Via { at, ..ground_via() });
+        area_rule(&mut p, square(9.0, 3.0, 11.0, 5.5), 1.0);
+        area_rule(&mut p, square(15.8, 9.8, 17.5, 10.2), 0.8);
+        area_rule(&mut p, square(20.0, 3.0, 22.0, 5.0), 0.1);
+        let f = fill(&p, ZoneId(1), F_CU);
+        // Track: 0.1 + 1.0 inside the first area, 0.1 + 0.2 elsewhere, 0.1 + 0.1 in the loose area.
+        assert!(!covered(&f, 10.0, 5.09) && covered(&f, 10.0, 5.12));
+        assert!(!covered(&f, 6.0, 4.29) && covered(&f, 6.0, 4.32));
+        assert!(!covered(&f, 21.0, 4.19) && covered(&f, 21.0, 4.22));
+        // Pad edge at x = 16.
+        assert!(!covered(&f, 16.79, 10.0) && covered(&f, 16.82, 10.0));
+        assert!(!covered(&f, 14.0 - 0.19, 10.0) && covered(&f, 14.0 - 0.22, 10.0));
+        let (_, bad) = filled(p);
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Strict, loose, overlapping and slanted areas over the busy board: the pour never breaks a rule that DRC checks.
+    #[test]
+    fn pour_and_drc_agree_on_areas() {
+        let mut p = busy(None);
+        let slanted = |x: f64, y: f64| {
+            [(0.0, -3.1), (4.3, 0.7), (1.2, 5.9), (-3.7, 1.3)]
+                .map(|(dx, dy)| Pt::mm(x + dx, y + dy))
+                .to_vec()
+        };
+        for (x, y, c) in [
+            (6.0, 23.0, 0.7),
+            (15.0, 23.0, 0.1),
+            (17.0, 24.0, 0.45),
+            (20.0, 5.0, 0.9),
+            (30.0, 5.0, 0.12),
+            (8.0, 15.0, 0.6),
+            (0.0, 10.0, 1.1),
+        ] {
+            area_rule(&mut p, slanted(x, y), c);
+        }
+        let b = p.board.as_mut().unwrap();
+        b.vias.insert(ViaId(9), ground_via());
+        let x = zone("X", square(2.0, 21.0, 38.0, 27.0), 1, false);
+        b.zones.insert(ZoneId(3), x);
+        let (_, bad) = filled(p);
+        let pours: Vec<_> = bad
+            .iter()
+            .filter(|f| f.subjects.iter().any(|s| matches!(s, Item::Zone(_))))
+            .collect();
+        assert!(pours.is_empty(), "{pours:#?}");
     }
 }

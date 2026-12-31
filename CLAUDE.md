@@ -33,7 +33,6 @@ The old version (TypeScript) is in the `../CircuitAILegacy` folder. Port its **b
 7. **Every electrical number comes from ngspice.** The result of an old run is never shown without being marked "stale".
 8. **No panics.** `unwrap`, `expect`, `panic!` and `unsafe` are forbidden outside test code. File and agent input is hostile.
 9. **English only.** The whole program is in English: UI, comments, docs and commit messages.
-   User-facing text is not hard-coded; it comes from the `cc-look` text catalog.
 10. **Report bad news.** A missing engine, an unresolved net or an unrouted track is reported explicitly; a result that
     looks plausible but is wrong is never drawn.
 

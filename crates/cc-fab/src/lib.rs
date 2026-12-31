@@ -1,7 +1,9 @@
 //! Fabrication outputs. The Gerber/Excellon y axis points up; it is flipped only when writing.
-mod font;
+pub mod common;
+pub mod font;
 use cc_geom::{cross, place};
 use cc_model::*;
+use common::{HEIGHT, centre, designators, outline, pad_layers};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -180,53 +182,6 @@ fn area(ring: &[Pt]) -> i128 {
         .sum::<i128>()
         .abs()
 }
-fn centre(a: Pt, m: Pt, b: Pt) -> Option<Pt> {
-    let f = |p: Pt| ((p.x.0 - a.x.0) as f64, (p.y.0 - a.y.0) as f64);
-    let ((mx, my), (bx, by)) = (f(m), f(b));
-    let d = 2.0 * (mx * by - my * bx);
-    if d == 0.0 {
-        return None;
-    }
-    let (m2, b2) = (mx * mx + my * my, bx * bx + by * by);
-    let (x, y) = ((by * m2 - my * b2) / d, (mx * b2 - bx * m2) / d);
-    Some(a + Pt::new(x.round() as i64, y.round() as i64))
-}
-/// Local (unrotated) outline of the pad.
-fn outline(pad: &Pad) -> Vec<Pt> {
-    let (w, h) = (pad.size.x.0 / 2, pad.size.y.0 / 2);
-    let r = match &pad.shape {
-        PadShape::Polygon(p) => return p.clone(),
-        PadShape::Rect => 0,
-        PadShape::RoundRect { radius } => radius.0.clamp(0, w.min(h)),
-        PadShape::Round | PadShape::Oval => w.min(h),
-    };
-    if r == 0 {
-        return vec![
-            Pt::new(-w, -h),
-            Pt::new(w, -h),
-            Pt::new(w, h),
-            Pt::new(-w, h),
-        ];
-    }
-    let corners = [
-        (w - r, h - r),
-        (r - w, h - r),
-        (r - w, r - h),
-        (w - r, r - h),
-    ];
-    let mut out = Vec::new();
-    for (q, (cx, cy)) in corners.into_iter().enumerate() {
-        for i in 0..=8 {
-            let (s, c) = ((q * 8 + i) as f64 * std::f64::consts::PI / 16.0).sin_cos();
-            out.push(Pt::new(
-                cx + (r as f64 * c).round() as i64,
-                cy + (r as f64 * s).round() as i64,
-            ));
-        }
-    }
-    out.dedup();
-    out
-}
 /// For a footprint on the back, the layer moves to the opposite side.
 fn side(l: LayerId, back: bool, copper: &[LayerId]) -> LayerId {
     if !back {
@@ -308,60 +263,16 @@ fn draw_text(d: Drawing) -> Vec<Drawing> {
         _ => vec![d],
     }
 }
-/// The designator sits above the box of pads and silkscreen, in board axes and always horizontal.
-fn designator(f: &Placed) -> Drawing {
-    const HEIGHT: i64 = 1_000_000;
-    let mut pts: Vec<Pt> = Vec::new();
-    for pad in &f.footprint.pads {
-        let t = |p| place(place(p, pad.at, pad.rot, false), f.at, f.rot, f.back);
-        pts.extend(outline(pad).into_iter().map(t));
-    }
-    for d in &f.footprint.drawings {
-        if [F_SILK, B_SILK].contains(&d.layer) {
-            match moved(d, f).kind {
-                DrawingKind::Seg(Seg::Line { a, b }) => pts.extend([a, b]),
-                DrawingKind::Seg(Seg::Arc { a, mid, b }) => pts.extend([a, mid, b]),
-                DrawingKind::Circle { c, r } => {
-                    pts.extend([c - Pt { x: r, y: r }, c + Pt { x: r, y: r }])
-                }
-                DrawingKind::Poly(p) => pts.extend(p.outer),
-                DrawingKind::Text { .. } => {}
-            }
-        }
-    }
-    let x = |p: &Pt| p.x.0;
-    let left = pts.iter().map(x).min().unwrap_or(f.at.x.0);
-    let right = pts.iter().map(x).max().unwrap_or(f.at.x.0);
-    let top = pts.iter().map(|p| p.y.0).min().unwrap_or(f.at.y.0);
-    Drawing {
-        layer: if f.back { B_SILK } else { F_SILK },
-        width: Nm(HEIGHT / 100 * 15),
-        kind: DrawingKind::Text {
-            at: Pt::new(left + (right - left) / 2, top - HEIGHT),
-            text: f.designator.clone(),
-            height: Nm(HEIGHT),
-            rot: Angle(0),
-        },
-    }
-}
-/// Does the pad leave an opening on this mask or paste layer?
+/// Does the pad leave an opening on this mask or paste layer, or copper on this copper layer?
 fn opens(pad: &Pad, f: &Placed, layer: LayerId, copper: &[LayerId]) -> bool {
-    let on: Vec<LayerId> = pad
-        .layers
-        .iter()
-        .map(|l| side(*l, f.back, copper))
-        .collect();
-    let has = |set: &[LayerId]| on.iter().any(|l| set.contains(l));
-    // A pad that lists no technical layer is opened on the side where its copper is.
-    let (cu, explicit) = match layer {
-        F_MASK => (F_CU, has(&[F_MASK, B_MASK])),
-        B_MASK => (B_CU, has(&[F_MASK, B_MASK])),
-        F_PASTE | B_PASTE if pad.drill.is_some() => return false,
-        F_PASTE => (F_CU, has(&[F_MASK, B_MASK, F_PASTE, B_PASTE])),
-        B_PASTE => (B_CU, has(&[F_MASK, B_MASK, F_PASTE, B_PASTE])),
-        _ => return on.contains(&layer),
-    };
-    on.contains(&layer) || (!explicit && on.contains(&cu))
+    // A pad with a hole is also on the inner layers, as the connectivity, the DRC and the KiCad file have it.
+    let through = pad.drill.is_some() && pad.layers.iter().any(|l| copper.contains(l));
+    if through && copper.contains(&layer) {
+        return true;
+    }
+    pad_layers(pad)
+        .into_iter()
+        .any(|l| side(l, f.back, copper) == layer)
 }
 
 pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -410,7 +321,21 @@ pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
             d.layer = side(d.layer, f.back, &copper);
             d
         }));
-        drawings.push(designator(f));
+    }
+    for (id, at) in designators(b) {
+        let Some(f) = b.footprints.get(&id) else {
+            continue;
+        };
+        drawings.push(Drawing {
+            layer: if f.back { B_SILK } else { F_SILK },
+            width: Nm(HEIGHT.0 / 100 * 15),
+            kind: DrawingKind::Text {
+                at,
+                text: f.designator.clone(),
+                height: HEIGHT,
+                rot: Angle(0),
+            },
+        });
     }
     let drawings: Vec<Drawing> = drawings.into_iter().flat_map(draw_text).collect();
     // The board edge is the `outline` list; it goes to the edge file whatever its layer field says.
@@ -873,7 +798,10 @@ mod tests {
         let (f, b) = ("X2500000Y-2500000D02*", "X3500000Y-3500000D02*");
         assert!(top.contains(f) && !top.contains(b));
         assert!(bottom.contains(b) && !bottom.contains(f));
-        assert!(!file(&p, "copper-L2.gbr").contains("G36*"));
+        // Inner layer: only the pads with a hole, the one on the turned part as a region.
+        let inner = file(&p, "copper-L2.gbr");
+        assert!(inner.contains("O,1.000000X2.000000*%") && !inner.contains("%ADD12R"));
+        assert_eq!(inner.matches("G36*").count(), 1);
     }
     #[test]
     fn paste_is_smd_only() {
@@ -912,7 +840,7 @@ mod tests {
             [line((2., -3.), (2., 3.)), line((2., 3.), (-2., 3.))]
         );
         assert_eq!(
-            font::strokes("\u{3a9}", Pt::default(), Nm(6), Angle(0), false).len(),
+            font::strokes("\u{6f22}", Pt::default(), Nm(6), Angle(0), false).len(),
             4
         );
         for name in ["silk-top.gbr", "silk-bottom.gbr"] {
@@ -994,5 +922,98 @@ mod tests {
             "{bom}"
         );
         assert!(bom.contains("R3,1,'=1+1,"), "{bom}");
+    }
+    #[test]
+    fn letters_have_their_own_strokes() {
+        let one = |c: char| {
+            font::strokes(
+                &c.to_string(),
+                Pt::default(),
+                Nm(6_000_000),
+                Angle(0),
+                false,
+            )
+        };
+        let all: Vec<char> = ('a'..='z')
+            .chain('A'..='Z')
+            .chain('0'..='9')
+            .chain("ŞşİıĞğÇçÖöÜüµΩ°±".chars())
+            .collect();
+        let unknown = one('\u{6f22}');
+        for (i, c) in all.iter().enumerate() {
+            assert!(!one(*c).is_empty() && one(*c) != unknown, "{c}");
+            for d in &all[..i] {
+                assert_ne!(one(*c), one(*d), "{c} {d}");
+            }
+        }
+        // The mark is added to the letter: the cedilla below, the dots above.
+        let ys = |c| {
+            let ends = one(c).into_iter().flat_map(|s| match s {
+                Seg::Line { a, b } | Seg::Arc { a, b, .. } => [a.y, b.y],
+            });
+            let v: Vec<Nm> = ends.collect();
+            (*v.iter().min().unwrap(), *v.iter().max().unwrap())
+        };
+        assert_eq!(ys('S'), (Nm::mm(-3.0), Nm::mm(3.0)));
+        assert_eq!(ys('Ş'), (Nm::mm(-3.0), Nm::mm(5.0)));
+        assert_eq!(ys('Ü'), (Nm::mm(-6.0), Nm::mm(3.0)));
+        assert_eq!(ys('ı'), (Nm::mm(-1.0), Nm::mm(3.0)));
+        assert_eq!(ys('i'), (Nm::mm(-4.0), Nm::mm(3.0)));
+    }
+    /// One pad of 2 x 1 mm per part.
+    fn labels(parts: &[(f64, f64, i32, bool)]) -> Vec<(f64, f64)> {
+        let mut b = board().board.unwrap();
+        let mut f = b.footprints.pop_first().unwrap().1;
+        f.footprint.pads.truncate(1);
+        f.footprint.pads[0].at = Pt::default();
+        b.footprints.clear();
+        for (i, (x, y, rot, back)) in (1..).zip(parts) {
+            let f = Placed {
+                at: Pt::mm(*x, *y),
+                rot: Angle(*rot),
+                back: *back,
+                ..f.clone()
+            };
+            b.footprints.insert(FootprintId(i), f);
+        }
+        let to = |p: Pt| (p.x.to_mm(), p.y.to_mm());
+        designators(&b).into_iter().map(|(_, p)| to(p)).collect()
+    }
+    #[test]
+    fn designators_find_a_free_place() {
+        // Above by default; the pad is half a millimetre high, the text needs 0.6.
+        assert_eq!(labels(&[(10., 10., 0, false)]), [(10., 8.5)]);
+        // Turned by 90 degrees the part is higher.
+        assert_eq!(labels(&[(10., 10., 90_000, false)]), [(10., 8.)]);
+        // The board edge is above, so below.
+        assert_eq!(labels(&[(10., 1., 0, false)]), [(10., 2.5)]);
+        // The lower part cannot use the place above it, which the upper part covers.
+        let two = labels(&[(10., 10., 0, false), (10., 11.3, 0, false)]);
+        assert_eq!(two, [(10., 8.5), (10., 12.8)]);
+        // Parts between two others: the designator of the first is in the way of the second.
+        let row = labels(&[(10., 10., 0, false), (10., 7., 0, false)]);
+        assert_eq!(row, [(10., 8.5), (10., 5.5)]);
+        let shared = labels(&[(10., 7., 0, false), (10., 10., 0, false)]);
+        assert_eq!(shared, [(10., 5.5), (10., 8.5)]);
+        // The other side is not in the way.
+        let both = labels(&[(10., 10., 0, false), (10., 11.3, 0, true)]);
+        assert_eq!(both[1], (10., 9.8));
+        // No free place on a full board: still a place, and on the board.
+        let full: Vec<_> = (0..100)
+            .map(|i| {
+                (
+                    f64::from(i % 10) * 2.0 + 1.0,
+                    f64::from(i / 10) * 2.0 + 1.0,
+                    0,
+                    false,
+                )
+            })
+            .collect();
+        let all = labels(&full);
+        assert_eq!(all.len(), 100);
+        assert!(
+            all.iter()
+                .all(|(x, y)| *x > 0. && *x < 20. && *y > 0. && *y < 20.)
+        );
     }
 }
