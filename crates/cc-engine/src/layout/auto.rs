@@ -231,8 +231,17 @@ impl Layout<'_> {
         let mid = Pt::new((lo.x.0 + hi.x.0) / 2, (lo.y.0 + hi.y.0) / 2);
         let mut out = 0.0;
         if me.connector {
-            let d = self.edge.iter().map(|(a, z)| dist_pt_seg(mid, *a, *z));
-            out += 4.0 * d.fold(f64::MAX, f64::min);
+            // The opening is on the side away from the pads. The pull grows with the nets, or many of them would win.
+            let pins = &me.pins[turn];
+            let n = pins.len().max(1) as i64;
+            let sum = pins.iter().fold(Pt::default(), |a, p| a + *p);
+            let pads = q + Pt::new(sum.x.0 / n, sum.y.0 / n);
+            let mouth = Pt {
+                x: (mid.x + mid.x - pads.x).clamp(lo.x, hi.x),
+                y: (mid.y + mid.y - pads.y).clamp(lo.y, hi.y),
+            };
+            let d = self.edge.iter().map(|(a, z)| dist_pt_seg(mouth, *a, *z));
+            out += (4.0 + 1.5 * me.own_nets.len() as f64) * d.fold(f64::MAX, f64::min);
         } else {
             out += 0.02 * dist(mid, self.centre);
         }

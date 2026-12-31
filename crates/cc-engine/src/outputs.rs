@@ -438,20 +438,8 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
     }
     let pcb = cc_kicad::write_pcb(p).map_err(failed)?;
     add(&format!("{}.kicad_pcb", file_name(p)), pcb.into_bytes());
-    // KiCad's own smallest track is wider than ours; without this its check reports tracks that keep our rules.
-    let limits = p
-        .rules
-        .values()
-        .map(|r| &r.limits)
-        .chain(p.classes.values().map(|c| &c.limits));
-    let own = drc.limits_for(None, F_CU, Pt::default()).width;
-    let least = limits.filter_map(|l| l.width).chain(own).map(|w| w.0).min();
-    if let Some(least) = least {
-        let file = format!("{}.kicad_pro", file_name(p));
-        let rules = json!({"min_track_width": least.to_mm()});
-        let v = json!({"board": {"design_settings": {"rules": rules}}, "meta": {"filename": file, "version": 1}});
-        files.push((file, format!("{v:#}").into_bytes()));
-    }
+    let file = format!("{}.kicad_pro", file_name(p));
+    files.push((file.clone(), kicad_project(p, &drc, &file).into_bytes()));
     let text = readme(p, &drc, &files, &left_out, &state)?;
     files.push(("README.txt".into(), text.into_bytes()));
     stop(access)?;
@@ -461,6 +449,55 @@ fn all(q: AllP, p: &Project, access: &Access) -> Res<Value> {
     let mut out = write_folder(access, &dir, files, &folders, q.overwrite)?;
     out["left_out"] = json!(left_out);
     Ok(out)
+}
+/// Our design rules for KiCad: without them its check uses its own limits and reports copper that keeps ours.
+fn kicad_project(p: &Project, drc: &cc_drc::Drc, file: &str) -> String {
+    let own = drc.limits_for(None, F_CU, Pt::default());
+    let all: Vec<&Limits> = (p.rules.values().map(|r| &r.limits))
+        .chain(p.classes.values().map(|c| &c.limits))
+        .chain([&own])
+        .collect();
+    let least = |f: &dyn Fn(&Limits) -> Option<Nm>| all.iter().filter_map(|l| f(l)).min();
+    let mm = |v: Option<Nm>| v.unwrap_or_default().to_mm();
+    let gap = mm(least(&|l| l.clearance));
+    let rules = json!({
+        "min_clearance": gap,
+        "min_copper_edge_clearance": gap,
+        "min_hole_clearance": gap,
+        "min_hole_to_hole": cc_drc::HOLE_GAP.to_mm(),
+        "min_through_hole_diameter": mm(least(&|l| l.via.map(|v| v.1))),
+        "min_track_width": mm(least(&|l| l.width.map(|w| w.0))),
+        "min_via_annular_width": mm(least(&|l| l.annular)),
+        "min_via_diameter": mm(least(&|l| l.via.map(|v| v.0))),
+    });
+    // What a class leaves open comes from the rules for the whole board.
+    let class = |name: &str, l: &Limits, priority: usize| {
+        let width = l.width.or(own.width).map(|w| w.1.max(w.0).min(w.2));
+        let via = l.via.or(own.via).unwrap_or_default();
+        json!({
+            "name": name,
+            "priority": priority,
+            "clearance": mm(l.clearance.or(own.clearance)),
+            "track_width": mm(width),
+            "via_diameter": via.0.to_mm(),
+            "via_drill": via.1.to_mm(),
+            "diff_pair_gap": mm(l.pair_gap.or(own.pair_gap)),
+            "diff_pair_width": mm(width),
+        })
+    };
+    let mut classes = vec![class("Default", &own, i32::MAX as usize)];
+    let mut patterns = Vec::new();
+    for (k, c) in p.classes.values().enumerate() {
+        classes.push(class(&c.name, &c.limits, k));
+        let nets = c.nets.iter();
+        patterns.extend(nets.map(|n| json!({"netclass": c.name, "pattern": n.0})));
+    }
+    let v = json!({
+        "board": {"design_settings": {"rules": rules}},
+        "meta": {"filename": file, "version": 1},
+        "net_settings": {"classes": classes, "meta": {"version": 4}, "netclass_patterns": patterns},
+    });
+    format!("{v:#}")
 }
 fn about(name: &str) -> String {
     let layer = |rest: &str| rest.trim_end_matches(".gbr").replace('-', " ");
@@ -484,7 +521,7 @@ fn about(name: &str) -> String {
         "gerber/drill-npth.drl" => "Holes without plating".into(),
         "gerber/drill-pth.drl" => "Plated holes through the whole board".into(),
         n if n.ends_with(".kicad_pcb") => "Board for KiCad 8 or later".into(),
-        n if n.ends_with(".kicad_pro") => "KiCad project with the smallest track width".into(),
+        n if n.ends_with(".kicad_pro") => "KiCad project with the design rules and net classes".into(),
         n => match n.strip_prefix("gerber/") {
             Some(l) if l.starts_with("copper-L") => {
                 format!("Copper layer {}, counted from the top", layer(&l[8..]))
@@ -886,6 +923,38 @@ mod tests {
         let depth = s.undo_depth();
         run(&mut s, "export.bom", json!({})).unwrap();
         assert_eq!(s.undo_depth(), depth);
+    }
+    #[test]
+    fn kicad_gets_the_rules_and_the_net_classes() {
+        let d = dir("kicad-rules");
+        let mut s = routed();
+        let net = s.project().board.iter().flat_map(|b| b.tracks.values());
+        let net = net.filter_map(|t| t.net.clone()).next().unwrap().0;
+        s.execute(
+            "class.set",
+            &json!({"name": "Fine", "nets": [net], "limits": {"clearance": 150000}}),
+        )
+        .unwrap();
+        s.execute("pour.fill", &json!({})).unwrap();
+        let r = s
+            .execute("export.all", &json!({"path": d.0, "overwrite": true}))
+            .unwrap();
+        let files = r["files"].as_array().unwrap().iter();
+        let name = files
+            .filter_map(Value::as_str)
+            .find(|f| f.ends_with(".kicad_pro"));
+        let text = std::fs::read_to_string(d.0.join(name.unwrap())).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let rules = &v["board"]["design_settings"]["rules"];
+        assert_eq!(rules["min_hole_clearance"], json!(0.15));
+        assert_eq!(rules["min_copper_edge_clearance"], json!(0.15));
+        let classes = v["net_settings"]["classes"].as_array().unwrap();
+        let of = |n: &str| classes.iter().find(|c| c["name"] == n).unwrap();
+        assert_eq!(of("Default")["clearance"], json!(0.2));
+        assert_eq!(of("Fine")["clearance"], json!(0.15));
+        assert_eq!(of("Fine")["track_width"], of("Default")["track_width"]);
+        let want = json!([{"netclass": "Fine", "pattern": net}]);
+        assert_eq!(v["net_settings"]["netclass_patterns"], want);
     }
     #[test]
     fn outputs_name_their_variant() {

@@ -21,7 +21,7 @@ const MAX_CLASSES: usize = 16;
 /// Rounds without progress before the negotiation gives up.
 const PATIENCE: u32 = 3;
 /// Pads closer than this (centre to centre) are fine-pitch: tracks may neck down around them.
-const FINE_PITCH: f64 = 800_000.0;
+pub(super) const FINE_PITCH: f64 = 800_000.0;
 /// Price of a turn by 45 degrees; 0.25 mm of track costs 10.
 const TURN: u32 = 5;
 /// `Visit::dir` of a start node; higher values are a layer change.
@@ -313,7 +313,13 @@ impl<'a, 'n: 'a> Router<'a, 'n> {
         };
         let index = RTree::bulk_load(fixed.iter().enumerate().filter_map(boxed).collect());
         let mut fine = vec![false; n];
-        for (at, r) in fine_pads(p) {
+        // Pads are also too close when two tracks of the preferred width do not fit side by side on them.
+        let pitch = |net: Option<&NetName>, at: Pt| {
+            let l = drc.limits_for(net, F_CU, at);
+            let need = width(&l) + l.clearance.unwrap_or_default();
+            (need.0 as f64).clamp(FINE_PITCH, 5e6)
+        };
+        for (at, r) in fine_pads(p, &pitch) {
             let near = |i: &usize| dist(at, g.pt(*i)) < r;
             g.window(at, at, r)
                 .filter(near)
@@ -1416,21 +1422,28 @@ fn wire_shapes(w: &Wire, cu: &[LayerId]) -> Vec<Shape> {
         .chain(w.vias().flat_map(|v| via_shapes(v, cu)))
         .collect()
 }
-/// Pads that lie closer than `FINE_PITCH` to another pad of their part: centre and the reach of a neck.
-pub(super) fn fine_pads(p: &Project) -> Vec<(Pt, f64)> {
+/// Pads that lie closer than `pitch` to another pad of their part: centre and the reach of a neck.
+pub(super) fn fine_pads(
+    p: &Project,
+    pitch: &dyn Fn(Option<&NetName>, Pt) -> f64,
+) -> Vec<(Pt, f64)> {
     let mut out = Vec::new();
     for f in p.board.iter().flat_map(|b| b.footprints.values()) {
         // In order of x, so that a part with thousands of pads stays quick.
         let mut pads: Vec<&Pad> = f.footprint.pads.iter().collect();
         pads.sort_by_key(|p| p.at);
+        let near: Vec<f64> = (pads.iter())
+            .map(|q| pitch(f.nets.get(&q.number), place(q.at, f.at, f.rot, f.back)))
+            .collect();
+        let most = most(&near);
         let mut fine = vec![false; pads.len()];
         for i in 0..pads.len() {
             for j in i + 1..pads.len() {
-                if (pads[j].at.x - pads[i].at.x).0 as f64 > FINE_PITCH {
+                if (pads[j].at.x - pads[i].at.x).0 as f64 > most {
                     break;
                 }
                 let d = dist(pads[i].at, pads[j].at);
-                if d > 0.0 && d <= FINE_PITCH {
+                if d > 0.0 && d <= near[i].max(near[j]) {
                     (fine[i], fine[j]) = (true, true);
                 }
             }

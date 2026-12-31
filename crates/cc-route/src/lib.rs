@@ -866,7 +866,7 @@ pub fn autoroute(
     });
 
     // Without fine-pitch parts a coarse grid is as good and much quicker; the fine one is there for what it misses.
-    let tries: &[usize] = if auto::fine_pads(p).is_empty() {
+    let tries: &[usize] = if auto::fine_pads(p, &|_, _| auto::FINE_PITCH).is_empty() {
         &[2, 0]
     } else {
         &[0]
@@ -912,7 +912,7 @@ pub fn autoroute(
             break;
         }
     }
-    let Some((done, failed)) = best else {
+    let Some((mut done, failed)) = best else {
         return res;
     };
     res.failed.extend(failed);
@@ -925,11 +925,11 @@ pub fn autoroute(
         b.zones.values_mut().for_each(|z| z.filled_at = None);
         let (mut free_track, mut free_via) = (0.., 0..);
         for (&n, (ts, vs)) in &done {
-            for t in ts {
+            for (k, t) in ts.iter().enumerate() {
                 let id = free_track.find(|i| !b.tracks.contains_key(&TrackId(*i)));
                 let id = TrackId(id.unwrap_or_default());
                 b.tracks.insert(id, t.clone());
-                tracks.insert(id, n);
+                tracks.insert(id, (n, k));
             }
             for v in vs {
                 let id = free_via.find(|i| !b.vias.contains_key(&ViaId(*i)));
@@ -939,7 +939,37 @@ pub fn autoroute(
             }
         }
     }
-    let found = Drc::new(&trial).check(c);
+    let mut found = Drc::new(&trial).check(c);
+    // The search checks the short ends on the pads against fixed copper only: two wide ends side by side can meet.
+    for _ in 0..3 {
+        let mut narrowed = false;
+        for f in found.iter().filter(|f| f.code == "clearance") {
+            let Some(b) = &mut trial.board else { break };
+            let slim = f.subjects.iter().filter_map(|i| {
+                let Item::Track(id) = i else { return None };
+                let (n, k) = *tracks.get(id)?;
+                let t = b.tracks.get(id)?;
+                let Seg::Line { a, b } = t.seg else {
+                    return None;
+                };
+                let mid = Pt::new((a.x + b.x).0 / 2, (a.y + b.y).0 / 2);
+                let least = neck(&drc.limits_for(Some(n), t.layer, mid));
+                (least < t.width).then_some((dist(a, b) as i64, *id, n, k, least))
+            });
+            let Some((_, id, n, k, least)) = slim.min() else {
+                continue;
+            };
+            let copy = done.get_mut(n).and_then(|d| d.0.get_mut(k));
+            for t in b.tracks.get_mut(&id).into_iter().chain(copy) {
+                t.width = least;
+            }
+            narrowed = true;
+        }
+        if !narrowed || c.is_cancelled() {
+            break;
+        }
+        found = Drc::new(&trial).check(c);
+    }
     if c.is_cancelled() {
         // The check is incomplete: nothing can be vouched for.
         let nets = done.into_keys().map(|n| (n.clone(), "cancelled".into()));
@@ -952,7 +982,7 @@ pub fn autoroute(
             .subjects
             .iter()
             .filter_map(|i| match i {
-                Item::Track(id) => tracks.get(id).copied(),
+                Item::Track(id) => tracks.get(id).map(|t| t.0),
                 Item::Via(id) => vias.get(id).copied(),
                 _ => None,
             })
@@ -1435,6 +1465,43 @@ mod tests {
         let widths: BTreeSet<_> = r.tracks.iter().map(|t| t.width).collect();
         assert_eq!(widths, [Nm::mm(0.2), Nm::mm(1.)].into());
         assert_eq!(apply(&p, &r).1, vec![]);
+    }
+    #[test]
+    fn wide_ends_on_neighbouring_pads_neck_down() {
+        // Tracks of 1.5 mm on pads 1.7 mm apart leave 0.2 mm; the rule asks for 0.3 mm.
+        let power = Limits {
+            clearance: Some(Nm::mm(0.3)),
+            width: Some((Nm::mm(0.8), Nm::mm(1.5), Nm::mm(4.))),
+            ..Default::default()
+        };
+        for k in 0..5 {
+            let (x, y) = (8.1 + 0.05 * k as f64, 4.25);
+            let mut p = board(&[
+                ("G", x + 1.7, y, 1.08, 4.6, F),
+                ("A", 2., 4., 2., 2., F),
+                ("G", x + 1.7, 8.5, 2., 2., F),
+                ("B", 18., 4., 2., 2., F),
+            ]);
+            let f = p
+                .board
+                .as_mut()
+                .unwrap()
+                .footprints
+                .values_mut()
+                .next()
+                .unwrap();
+            for (n, net, dx) in [("2", "A", -1.7), ("3", "B", 1.7)] {
+                let mut pad = f.footprint.pads[0].clone();
+                (pad.number, pad.at) = (n.into(), Pt::mm(dx, 0.));
+                f.footprint.pads.push(pad);
+                f.nets.insert(n.into(), NetName(net.into()));
+            }
+            rule(&mut p, Scope::All, power.clone());
+            let r = run(&p);
+            assert_eq!(r.failed, vec![], "{k}");
+            assert_eq!(apply(&p, &r).1, vec![], "{k}");
+            assert!(r.tracks.iter().any(|t| t.width == Nm::mm(1.5)));
+        }
     }
     #[test]
     fn net_that_still_breaks_a_rule_is_dropped_with_a_reason() {

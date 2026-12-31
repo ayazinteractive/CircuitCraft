@@ -458,7 +458,7 @@ fn writes_board() {
     let filled = root.need("zone").unwrap().need("filled_polygon").unwrap();
     assert_eq!(filled.need("layer").unwrap().arg(1), "B.Cu");
     assert_eq!(points(filled).unwrap().len(), 3);
-    assert!(s.contains("(connect_pads (clearance"));
+    assert!(s.contains("(connect_pads (clearance 0)"));
     for z in p.board.as_mut().unwrap().zones.values_mut() {
         z.filled_at = None;
         z.fill.clear();

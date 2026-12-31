@@ -477,7 +477,7 @@ pub fn write_pcb(p: &Project) -> Result<String, String> {
         }
         let _ = writeln!(
             o,
-            "(zone (net {}) (net_name {}) (layers {}) (hatch edge 0.5) (priority {}){attr} (connect_pads{solid} (clearance 0.2)) (min_thickness 0.25) (filled_areas_thickness no) {body} (polygon {}){fill})",
+            "(zone (net {}) (net_name {}) (layers {}) (hatch edge 0.5) (priority {}){attr} (connect_pads{solid} (clearance 0)) (min_thickness 0.25) (filled_areas_thickness no) {body} (polygon {}){fill})",
             net(&z.net),
             q(z.net.as_ref().map_or("", |n| &n.0)),
             layers.join(" "),

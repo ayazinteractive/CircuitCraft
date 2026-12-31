@@ -64,16 +64,25 @@ pub fn groups(p: &Project) -> Vec<Group> {
             continue;
         };
         let own: BTreeSet<&NetName> = f.nets.values().filter(|n| users[n] <= 4).collect();
-        let far = |x: &&(FootprintId, &Placed, usize, Pt)| {
+        let far = |x: &(FootprintId, &Placed, usize, Pt)| {
             let shared = x.1.nets.values().collect::<BTreeSet<_>>();
             let shared = own.intersection(&shared).count() as f64;
             dist(q, x.3) / (1.0 + 2.0 * shared)
         };
-        let near = anchors.iter().filter(|x| x.2 == sheet);
+        // A capacitor on a supply shared by many parts says nothing with its nets: it belongs to an IC on that supply.
+        let feeds = |x: &(FootprintId, &Placed, usize, Pt)| {
+            let has = |n: &NetName| x.1.nets.values().any(|m| m == n);
+            own.is_empty() && !is_connector(x.1) && f.nets.values().all(has)
+        };
+        let near = |x: &(FootprintId, &Placed, usize, Pt)| (!feeds(x), far(x));
         let owner = if big(f) {
             Some((*id, q))
         } else {
-            near.min_by(|x, y| far(x).total_cmp(&far(y)))
+            (anchors.iter().filter(|x| x.2 == sheet))
+                .min_by(|x, y| {
+                    let (x, y) = (near(x), near(y));
+                    x.0.cmp(&y.0).then(x.1.total_cmp(&y.1))
+                })
                 .map(|x| (x.0, x.3))
         };
         let key = (sheet, owner.map(|o| (o.1.y, o.1.x)), owner.map(|o| o.0));

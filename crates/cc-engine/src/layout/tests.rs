@@ -350,6 +350,25 @@ fn parts_are_arranged_by_group_without_overlaps() {
     assert_eq!((v["arranged"].as_u64(), s.undo_depth()), (Some(100), depth));
 }
 #[test]
+fn a_supply_capacitor_belongs_to_an_ic_not_to_a_connector() {
+    // C2 is drawn beside J2, which has both of its supply nets too.
+    let mut p = Project::clone(many(2).project());
+    let b = p.board.as_mut().unwrap();
+    let id = part(b, "U2");
+    b.footprints.get_mut(&id).unwrap().designator = "J2".into();
+    let b = p.board.as_ref().unwrap();
+    let group_of = |n: &str| {
+        let id = part(b, n);
+        let all = groups::groups(&p);
+        all.into_iter()
+            .find(|g| g.parts.contains(&id))
+            .unwrap()
+            .anchor
+    };
+    assert_eq!(group_of("C2"), Some(part(b, "U1")));
+    assert_eq!(group_of("R3"), Some(part(b, "J2")));
+}
+#[test]
 fn a_hundred_parts_are_placed_inside_the_board() {
     let mut s = many(25);
     s.execute(
@@ -450,6 +469,35 @@ fn a_connector_goes_to_an_edge() {
             d / 1e6
         );
     }
+}
+#[test]
+fn the_opening_of_a_connector_faces_the_edge() {
+    // The pads sit at one end of a long body, as on a barrel jack.
+    let mut p = Project::clone(many(1).project());
+    let b = p.board.as_mut().unwrap();
+    let id = part(b, "U1");
+    let f = b.footprints.get_mut(&id).unwrap();
+    f.designator = "J1".into();
+    let v = [(-3.0, -3.0), (12.0, -3.0), (12.0, 3.0), (-3.0, 3.0)];
+    f.footprint.drawings.push(Drawing {
+        layer: LayerId(46),
+        width: Nm(50_000),
+        kind: DrawingKind::Poly(Poly {
+            outer: v.map(|(x, y)| Pt::mm(x, y)).to_vec(),
+            holes: vec![],
+        }),
+    });
+    let mut s = Session::new(p);
+    let size = json!({"width": 60_000_000, "height": 50_000_000});
+    s.execute("board.outline", &size).unwrap();
+    s.execute("board.place", &json!({})).unwrap();
+    let b = board_of(&s);
+    let f = &b.footprints[&id];
+    let mouth = cc_geom::place(Pt::mm(12.0, 0.0), f.at, f.rot, f.back);
+    let d = edges(b).into_iter();
+    let d = d.map(|(a, z)| cc_geom::dist_pt_seg(mouth, a, z));
+    let d = d.fold(f64::MAX, f64::min) / 1e6;
+    assert!(d < 1.5, "the opening is {d} mm from the edge");
 }
 #[test]
 fn only_new_parts_are_arranged_by_an_update() {
