@@ -6,11 +6,11 @@ const BAND: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Paint {
-    /// Textured face of the board: 0 front, 1 back.
+    /// Textured plane: 0 front, 1 back, from 2 on the inner copper layers.
     Face(usize),
     Laminate,
     Metal,
-    Body,
+    Solid(Color32),
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Tri {
@@ -37,7 +37,9 @@ pub struct Colors {
     pub face: [Color32; 16],
     pub laminate: Color32,
     pub metal: Color32,
-    pub body: Color32,
+    pub inner: [Color32; 6],
+    /// How much of what lies behind the laminate shows; 0 is a normal board.
+    pub clear: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
@@ -64,6 +66,8 @@ struct Flat {
     bottom: f32,
     side: Option<usize>,
     colors: [Color32; 16],
+    /// Tints what is behind it instead of covering it.
+    glass: bool,
 }
 fn shade(c: Color32, k: f32) -> Color32 {
     let f = |v: u8| (f32::from(v) * k).min(255.0) as u8;
@@ -83,12 +87,13 @@ fn flatten(t: &Tri, cam: &Camera, c: &Colors, size: [usize; 2], ss: f32) -> Opti
     }
     // The light stands above the viewer's left shoulder; the visible side always faces the viewer.
     let dot = (n[0] * -0.35 + n[1] * 0.5 + n[2] * 0.79) / len * n[2].signum();
-    let k = 0.62 + 0.48 * dot.max(0.0);
+    let k = 0.7 + 0.32 * dot.max(0.0);
     let (side, base) = match t.paint {
-        Paint::Face(i) => (Some(i), c.face),
+        Paint::Face(i @ 0..2) => (Some(i), c.face),
+        Paint::Face(i) => (Some(i), [c.inner[(i - 2) % c.inner.len()]; 16]),
         Paint::Laminate => (None, [c.laminate; 16]),
         Paint::Metal => (None, [c.metal; 16]),
-        Paint::Body => (None, [c.body; 16]),
+        Paint::Solid(c) => (None, [c; 16]),
     };
     let mid = size.map(|v| v as f32 * 0.5);
     let v = [0, 1, 2].map(|i| {
@@ -107,12 +112,15 @@ fn flatten(t: &Tri, cam: &Camera, c: &Colors, size: [usize; 2], ss: f32) -> Opti
         bottom: ys[0].max(ys[1]).max(ys[2]),
         side,
         colors: base.map(|c| shade(c, k)),
+        glass: c.clear > 0.0 && t.paint == Paint::Laminate,
     })
 }
 
 /// Draws one triangle into a band that starts at row `y0`.
-fn fill(t: &Flat, masks: &[Mask; 2], y0: usize, w: usize, color: &mut [Color32], z: &mut [f32]) {
-    let rows = z.len() / w;
+fn fill(t: &Flat, masks: &[Mask], y0: usize, w: usize, to: &mut Buffers) {
+    // Without a transparent board there is no glass buffer.
+    let clear = !to.glass.is_empty();
+    let rows = to.depth.len() / w;
     if t.bottom < y0 as f32 || t.top > (y0 + rows) as f32 {
         return;
     }
@@ -145,10 +153,21 @@ fn fill(t: &Flat, masks: &[Mask; 2], y0: usize, w: usize, color: &mut [Color32],
             v + dx * (l as f32 + 0.5 - a[0]) + dy * (y - a[1])
         });
         let span = r * w + l..r * w + h;
-        for (i, (px, z)) in color[span.clone()].iter_mut().zip(&mut z[span]).enumerate() {
-            let i = i as f32;
+        let line = to.color[span.clone()].iter_mut();
+        let line = line.zip(&mut to.depth[span.clone()]).enumerate();
+        for (n, (px, z)) in line {
+            let i = n as f32;
             let d = from[0] + g[0].1 * i;
             if d <= *z {
+                continue;
+            }
+            let mut glass = |color: Color32| {
+                if let Some(q) = to.glass.get_mut(span.start + n).filter(|q| q.0 < d) {
+                    *q = (d, color);
+                }
+            };
+            if t.glass {
+                glass(t.colors[0]);
                 continue;
             }
             let flags = match t.side {
@@ -158,7 +177,12 @@ fn fill(t: &Flat, masks: &[Mask; 2], y0: usize, w: usize, color: &mut [Color32],
                     let u = ((from[1] + g[1].1 * i) as usize).min(m.width - 1);
                     let v = ((from[2] + g[2].1 * i) as usize).min(m.height - 1);
                     let f = m.data[v * m.width + u];
-                    if f & BOARD == 0 {
+                    // An inner layer is only its copper.
+                    if f & (if s < 2 { BOARD } else { COPPER }) == 0 {
+                        continue;
+                    }
+                    if clear && s < 2 && f & (COPPER | SILK) == 0 {
+                        glass(t.colors[usize::from(f & 15)]);
                         continue;
                     }
                     f
@@ -170,10 +194,18 @@ fn fill(t: &Flat, masks: &[Mask; 2], y0: usize, w: usize, color: &mut [Color32],
     }
 }
 
+#[derive(Default)]
+struct Buffers {
+    color: Vec<Color32>,
+    depth: Vec<f32>,
+    /// The nearest glass of each sample; empty when the board is not transparent.
+    glass: Vec<(f32, Color32)>,
+}
+
 /// `ss` samples per pixel in each direction. The background stays transparent.
 pub fn render(
-    tris: &[Tri],
-    masks: &[Mask; 2],
+    tris: impl Iterator<Item = Tri>,
+    masks: &[Mask],
     cam: &Camera,
     colors: &Colors,
     size: [usize; 2],
@@ -185,8 +217,7 @@ pub fn render(
         return out;
     }
     let flat: Vec<Flat> = tris
-        .iter()
-        .filter_map(|t| flatten(t, cam, colors, size, ss as f32))
+        .filter_map(|t| flatten(&t, cam, colors, size, ss as f32))
         .collect();
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut jobs: Vec<Vec<(usize, &mut [Color32])>> = (0..threads).map(|_| Vec::new()).collect();
@@ -198,22 +229,34 @@ pub fn render(
         for job in jobs.into_iter().filter(|j| !j.is_empty()) {
             let flat = &flat;
             s.spawn(move || {
-                let mut color = Vec::new();
-                let mut depth = Vec::new();
+                let mut to = Buffers::default();
                 for (y0, band) in job {
                     let len = band.len() * ss * ss;
-                    color.clear();
-                    color.resize(len, Color32::TRANSPARENT);
-                    depth.clear();
-                    depth.resize(len, f32::MIN);
+                    to.color.clear();
+                    to.color.resize(len, Color32::TRANSPARENT);
+                    to.depth.clear();
+                    to.depth.resize(len, f32::MIN);
+                    to.glass.clear();
+                    if colors.clear > 0.0 {
+                        to.glass.resize(len, (f32::MIN, Color32::TRANSPARENT));
+                    }
                     for t in flat {
-                        fill(t, masks, y0, wide, &mut color, &mut depth);
+                        fill(t, masks, y0, wide, &mut to);
+                    }
+                    for ((c, z), g) in to.color.iter_mut().zip(&to.depth).zip(&to.glass) {
+                        if g.0 > *z {
+                            let back = c.gamma_multiply(colors.clear).to_array();
+                            let tint = g.1.gamma_multiply(1.0 - colors.clear).to_array();
+                            let [r, g, b, a] =
+                                [0, 1, 2, 3].map(|k| back[k].saturating_add(tint[k]));
+                            *c = Color32::from_rgba_premultiplied(r, g, b, a);
+                        }
                     }
                     for (i, px) in band.iter_mut().enumerate() {
                         let first = i / w * ss * wide + i % w * ss;
                         let mut sum = [0_usize; 4];
                         for y in 0..ss {
-                            for c in &color[first + y * wide..][..ss] {
+                            for c in &to.color[first + y * wide..][..ss] {
                                 for (s, v) in sum.iter_mut().zip(c.to_array()) {
                                     *s += usize::from(v);
                                 }

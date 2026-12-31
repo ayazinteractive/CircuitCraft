@@ -1,4 +1,5 @@
 //! 3D picture of the board, drawn on the CPU into a texture.
+mod bodies;
 mod raster;
 mod scene;
 use cc_look::{EdaTokens, Tokens};
@@ -9,6 +10,39 @@ use scene::Scene;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
+/// Colors of the solder mask; the silkscreen follows. Real materials, so the same in both themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaskColor {
+    #[default]
+    Green,
+    Black,
+    White,
+    Blue,
+    Red,
+}
+impl MaskColor {
+    pub const ALL: [(MaskColor, &'static str); 5] = [
+        (MaskColor::Green, "Green"),
+        (MaskColor::Black, "Black"),
+        (MaskColor::White, "White"),
+        (MaskColor::Blue, "Blue"),
+        (MaskColor::Red, "Red"),
+    ];
+    /// Over laminate, and over copper.
+    fn pair(self) -> [Color32; 2] {
+        let c = Color32::from_rgb;
+        match self {
+            MaskColor::Green => [c(24, 84, 54), c(40, 116, 74)],
+            MaskColor::Black => [c(30, 31, 34), c(52, 53, 57)],
+            MaskColor::White => [c(226, 227, 224), c(203, 205, 202)],
+            MaskColor::Blue => [c(24, 58, 118), c(42, 86, 156)],
+            MaskColor::Red => [c(134, 30, 34), c(170, 48, 48)],
+        }
+    }
+}
+
+/// The note about areas that are not drawn because their fill is out of date.
+pub const STALE: &str = "Zone fill is stale";
 const TEXELS: (usize, usize) = (1024, 4096);
 
 #[derive(Clone, Debug)]
@@ -22,8 +56,13 @@ pub struct State {
     pub pan: [f32; 2],
     /// Fit the picture into the view on the next frame.
     pub fit: bool,
-    /// What the picture does not show, for the status pills.
+    pub mask: MaskColor,
+    /// See the inner copper through the laminate.
+    pub transparent: bool,
+    /// What the picture does not show, for the status bar.
     pub notes: Vec<&'static str>,
+    /// Width, height and thickness of the board in mm; zero without a board.
+    pub size: [f32; 3],
     cache: Cache,
 }
 impl Default for State {
@@ -35,7 +74,10 @@ impl Default for State {
             show_parts: true,
             pan: [0.0; 2],
             fit: true,
+            mask: MaskColor::default(),
+            transparent: false,
             notes: Vec::new(),
+            size: [0.0; 3],
             cache: Cache::default(),
         }
     }
@@ -66,33 +108,44 @@ impl std::fmt::Debug for Cache {
     }
 }
 
-fn colors(e: &EdaTokens) -> Colors {
-    let laminate = e.pad.lerp_to_gamma(e.board, 0.4);
-    let bare = e.mask.lerp_to_gamma(Color32::BLACK, 0.45);
-    // The light theme's silkscreen token is dark, made for a white canvas.
-    let silk = e.silk.lerp_to_gamma(Color32::WHITE, 0.6);
+fn colors(e: &EdaTokens, mask: MaskColor, transparent: bool) -> Colors {
+    const LAMINATE: Color32 = Color32::from_rgb(150, 138, 98);
+    const GOLD: Color32 = Color32::from_rgb(212, 180, 104);
+    let [mut bare, copper] = mask.pair();
+    if transparent {
+        // As a tint a dark mask would vanish on a dark background.
+        bare = copper.lerp_to_gamma(Color32::WHITE, 0.25);
+    }
+    let silk = if mask == MaskColor::White {
+        Color32::from_rgb(40, 42, 46)
+    } else {
+        Color32::from_rgb(236, 237, 234)
+    };
     Colors {
         face: std::array::from_fn(|i| {
             let on = |flag: u8| i & usize::from(flag) != 0;
             match () {
                 () if on(SILK) => silk,
-                () if on(OPEN) && on(COPPER) => e.pad,
-                () if on(OPEN) => laminate,
-                () if on(COPPER) => e.mask,
+                () if on(OPEN) && on(COPPER) => GOLD,
+                () if on(OPEN) => LAMINATE,
+                () if on(COPPER) => copper,
                 () => bare,
             }
         }),
-        laminate,
-        metal: e.pad,
-        body: e.pin.lerp_to_gamma(Color32::BLACK, 0.55),
+        laminate: LAMINATE,
+        metal: GOLD,
+        inner: e.inner,
+        clear: if transparent { 0.72 } else { 0.0 },
     }
 }
 /// Pixels per mm at zoom 1.
 fn base(size: [f32; 2], s: &Scene) -> f32 {
     size[0].min(size[1]) / s.diagonal
 }
-fn visible(s: &Scene, parts: bool) -> &[raster::Tri] {
-    &s.tris[..if parts { s.tris.len() } else { s.parts_from }]
+fn visible(s: &Scene, parts: bool, inner: bool) -> impl Iterator<Item = raster::Tri> {
+    let end = if parts { s.tris.len() } else { s.parts_from };
+    let inner = s.inner.iter().filter(move |_| inner);
+    s.tris[..end].iter().chain(inner).copied()
 }
 fn fit(s: &mut State, scene: &Scene, size: [f32; 2]) {
     let cam = Camera {
@@ -102,7 +155,7 @@ fn fit(s: &mut State, scene: &Scene, size: [f32; 2]) {
         pan: [0.0; 2],
     };
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    for p in visible(scene, s.show_parts).iter().flat_map(|t| t.at) {
+    for p in visible(scene, s.show_parts, false).flat_map(|t| t.at) {
         let p = cam.turn(p);
         for k in 0..2 {
             (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
@@ -149,7 +202,7 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     let r = resp.rect;
     painter.rect_filled(r, 0, Tokens::get(ui.ctx()).canvas);
     let Some(b) = &p.board else {
-        (s.notes, s.cache) = (Vec::new(), Cache::default());
+        (s.notes, s.cache, s.size) = (Vec::new(), Cache::default(), [0.0; 3]);
         return;
     };
     if r.width() < 1.0 || r.height() < 1.0 {
@@ -159,7 +212,12 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     let mut fresh = held.is_none();
     let (_, mut texels, mut scene) =
         held.unwrap_or_else(|| (p.clone(), TEXELS.0, Arc::new(scene::build(b, TEXELS.0))));
-    s.notes.clone_from(&scene.notes);
+    if s.notes != scene.notes || s.size != scene.size {
+        s.notes.clone_from(&scene.notes);
+        s.size = scene.size;
+        // The bars around the picture were drawn before these were known.
+        ui.ctx().request_repaint();
+    }
     if scene.diagonal <= 0.0 {
         s.cache = Cache {
             scene: Some((p.clone(), texels, scene)),
@@ -193,7 +251,7 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     }
     let key = Key {
         cam,
-        colors: colors(&EdaTokens::get(ui.ctx())),
+        colors: colors(&EdaTokens::get(ui.ctx()), s.mask, s.transparent),
         size: size.map(|v| ((v * ppp).round() as usize).clamp(1, max)),
         ss: if moving { 1 } else { 2 },
         parts: s.show_parts,
@@ -202,7 +260,7 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
         Some((k, t)) if k == key && !fresh => t,
         old => {
             let image = raster::render(
-                visible(&scene, key.parts),
+                visible(&scene, key.parts, key.colors.clear > 0.0),
                 &scene.masks,
                 &key.cam,
                 &key.colors,
@@ -231,10 +289,10 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     }
 }
 
+/// The axes of the board in the corner of the view.
 fn compass(painter: &egui::Painter, r: Rect, cam: &Camera, t: &Tokens) {
-    const SIZE: f32 = 28.0;
-    let c = r.right_top() + vec2(-SIZE - 24.0, SIZE + 24.0);
-    painter.circle(c, SIZE + 12.0, t.panel, Stroke::new(1.0, t.border));
+    const SIZE: f32 = 22.0;
+    let c = r.right_top() + vec2(-SIZE - 22.0, SIZE + 22.0);
     let mut axes = [
         ([1.0, 0.0, 0.0], "X", t.error),
         ([0.0, 1.0, 0.0], "Y", t.success),
@@ -243,29 +301,15 @@ fn compass(painter: &egui::Painter, r: Rect, cam: &Camera, t: &Tokens) {
     .map(|(v, name, color)| (cam.turn(v), name, color));
     axes.sort_by(|a, b| a.0[2].total_cmp(&b.0[2]));
     for (v, name, color) in axes {
-        let end = c + vec2(v[0], -v[1]) * SIZE;
-        painter.line_segment([c, end], Stroke::new(2.0, color));
-        painter.circle_filled(end, 7.0, color);
-        painter.text(
-            end,
-            Align2::CENTER_CENTER,
-            name,
-            FontId::proportional(Tokens::BODY - 2.0),
-            t.on_accent,
-        );
+        let dir = vec2(v[0], -v[1]);
+        painter.line_segment([c, c + dir * SIZE], Stroke::new(1.5, color));
+        // An axis that points at the viewer has no room for its letter.
+        if dir.length() > 0.3 {
+            let font = FontId::proportional(Tokens::BODY - 1.0);
+            let at = c + dir * SIZE + dir.normalized() * 8.0;
+            painter.text(at, Align2::CENTER_CENTER, name, font, t.text_dim);
+        }
     }
-    let side = if cam.pitch.cos() >= 0.0 {
-        "Front"
-    } else {
-        "Back"
-    };
-    painter.text(
-        c + vec2(0.0, SIZE + 24.0),
-        Align2::CENTER_CENTER,
-        side,
-        FontId::proportional(Tokens::BODY),
-        t.text_dim,
-    );
 }
 
 #[cfg(test)]
@@ -348,7 +392,7 @@ mod tests {
             b.tracks.insert(TrackId(id), t);
         }
         let scene = scene::build(b, 1024);
-        let c = colors(&EdaTokens::dark());
+        let c = colors(&EdaTokens::dark(), MaskColor::Green, false);
         let look = |yaw, pitch| {
             let cam = Camera {
                 yaw,
@@ -357,7 +401,7 @@ mod tests {
                 pan: [0.0; 2],
             };
             raster::render(
-                visible(&scene, false),
+                visible(&scene, false, false),
                 &scene.masks,
                 &cam,
                 &c,

@@ -1,4 +1,5 @@
 //! Turns the board into triangles and one flag texture per side.
+use super::bodies;
 use super::raster::{BOARD, COPPER, Mask, OPEN, Paint, SILK, Tri};
 use cc_fab::font;
 use cc_geom::{dist, place};
@@ -19,9 +20,14 @@ type Edge = (Pt, Pt);
 
 pub struct Scene {
     pub tris: Vec<Tri>,
+    /// The inner copper layers, only visible through a transparent board.
+    pub inner: Vec<Tri>,
     /// The triangles from here on are part bodies.
     pub parts_from: usize,
-    pub masks: [Mask; 2],
+    /// Front, back, then the inner copper layers from the top.
+    pub masks: Vec<Mask>,
+    /// Width, height and thickness in mm.
+    pub size: [f32; 3],
     /// Length of the board's diagonal in mm; 0 if there is nothing to draw.
     pub diagonal: f32,
     pub notes: Vec<&'static str>,
@@ -194,23 +200,43 @@ fn close(mut edges: Vec<Edge>) -> Option<Vec<Edge>> {
     Some(edges)
 }
 
-struct Builder {
+pub(super) struct Builder {
     /// Centre of the outline.
     mid: (f64, f64),
     half: (f64, f64),
     /// Texels per nm.
     res: f64,
     /// Half of the board's thickness, mm.
-    z: f32,
+    pub z: f32,
+    inner: Vec<LayerId>,
     out: Scene,
 }
 impl Builder {
-    fn at(&self, p: Pt, z: f32) -> [f32; 3] {
+    /// The mask and the flag a layer is drawn with; `None` for layers a finished board does not show.
+    fn target(&self, l: LayerId) -> Option<(usize, u8)> {
+        Some(match l {
+            F_CU => (0, COPPER),
+            B_CU => (1, COPPER),
+            F_MASK => (0, OPEN),
+            B_MASK => (1, OPEN),
+            F_SILK => (0, SILK),
+            B_SILK => (1, SILK),
+            _ => (2 + self.inner.iter().position(|i| *i == l)?, COPPER),
+        })
+    }
+    pub fn at(&self, p: Pt, z: f32) -> [f32; 3] {
         let x = (p.x.0 as f64 - self.mid.0) / 1e6;
         let y = (self.mid.1 - p.y.0 as f64) / 1e6;
         [x as f32, y as f32, z]
     }
-    fn quad(&mut self, q: [[f32; 3]; 4], uv: [[f32; 2]; 4], paint: Paint) {
+    pub fn tri(&mut self, at: [[f32; 3]; 3], paint: Paint) {
+        self.out.tris.push(Tri {
+            at,
+            uv: [[0.0; 2]; 3],
+            paint,
+        });
+    }
+    pub fn quad(&mut self, q: [[f32; 3]; 4], uv: [[f32; 2]; 4], paint: Paint) {
         for i in [[0, 1, 2], [0, 2, 3]] {
             self.out.tris.push(Tri {
                 at: i.map(|i| q[i]),
@@ -247,8 +273,8 @@ impl Builder {
         );
     }
     fn hole(&mut self, ring: &[Pt], plated: bool) {
-        for side in 0..2 {
-            self.paint(side, ring_edges(ring), 0, BOARD);
+        for side in 0..self.out.masks.len() {
+            self.paint(side, ring_edges(ring), 0, BOARD | COPPER);
         }
         let paint = if plated {
             Paint::Metal
@@ -261,7 +287,7 @@ impl Builder {
     }
     /// A drawing on copper, mask or silkscreen, in board coordinates.
     fn drawing(&mut self, layer: LayerId, width: i64, k: &DrawingKind, map: impl Fn(Pt) -> Pt) {
-        let Some((side, flag)) = target(layer) else {
+        let Some((side, flag)) = self.target(layer) else {
             return;
         };
         if matches!(k, DrawingKind::Poly(_)) {
@@ -288,36 +314,28 @@ impl Builder {
         } else {
             height.0 / 100 * 15
         };
-        for s in font::strokes(text, at, height, Angle(r), layer == B_SILK) {
+        for s in font::strokes(
+            text,
+            at,
+            height,
+            Angle(r),
+            [B_SILK, B_CU, B_MASK].contains(&layer),
+        ) {
             self.drawing(layer, width, &DrawingKind::Seg(s), |p| p);
         }
     }
 }
-fn to_board(p: Pt, f: &Placed) -> Pt {
+pub(super) fn to_board(p: Pt, f: &Placed) -> Pt {
     place(p, f.at, f.rot, f.back)
 }
-fn target(l: LayerId) -> Option<(usize, u8)> {
-    Some(match l {
-        F_CU => (0, COPPER),
-        B_CU => (1, COPPER),
-        F_MASK => (0, OPEN),
-        B_MASK => (1, OPEN),
-        F_SILK => (0, SILK),
-        B_SILK => (1, SILK),
-        _ => return None,
-    })
-}
-
 /// `texels` is the texture size along the longer side of the board.
 pub fn build(b: &Board, texels: usize) -> Scene {
     let empty = |notes| Scene {
         tris: Vec::new(),
+        inner: Vec::new(),
         parts_from: 0,
-        masks: [0, 1].map(|_| Mask {
-            width: 0,
-            height: 0,
-            data: Vec::new(),
-        }),
+        masks: Vec::new(),
+        size: [0.0; 3],
         diagonal: 0.0,
         notes,
     };
@@ -350,18 +368,23 @@ pub fn build(b: &Board, texels: usize) -> Scene {
     let (tw, th) = (size(w), size(h));
     let sum: f64 = b.layers.iter().map(|l| l.thickness.to_mm().max(0.0)).sum();
     let z = if sum > 0.0 { sum } else { DEFAULT_THICKNESS } as f32 / 2.0;
+    let inner = inner_layers(b, z);
     let mut s = Builder {
         mid: (lo.x.0 as f64 + w / 2.0, lo.y.0 as f64 + h / 2.0),
         half: (w / 2.0, h / 2.0),
         res,
         z,
+        inner: inner.iter().map(|l| l.0).collect(),
         out: Scene {
             diagonal: (w.hypot(h) / 1e6) as f32,
-            masks: [0, 1].map(|_| Mask {
-                width: tw,
-                height: th,
-                data: vec![0; tw * th],
-            }),
+            masks: (0..2 + inner.len())
+                .map(|_| Mask {
+                    width: tw,
+                    height: th,
+                    data: vec![0; tw * th],
+                })
+                .collect(),
+            size: [(w / 1e6) as f32, (h / 1e6) as f32, z * 2.0],
             ..empty(Vec::new())
         },
     };
@@ -379,13 +402,24 @@ pub fn build(b: &Board, texels: usize) -> Scene {
     for e in edges {
         s.wall(e, (-z, z), Paint::Laminate);
     }
+    let board = s.out.tris.len();
+    for (i, (_, z)) in inner.iter().enumerate() {
+        let q = corners.map(|p| s.at(p, *z));
+        let uv = [[0.0, 0.0], [u, 0.0], [u, v], [0.0, v]];
+        s.quad(q, uv, Paint::Face(2 + i));
+    }
+    s.out.inner = s.out.tris.split_off(board);
+    let copper: Vec<(usize, LayerId)> = [(0, F_CU), (1, B_CU)]
+        .into_iter()
+        .chain((2..).zip(inner.iter().map(|l| l.0)))
+        .collect();
 
     for zone in b.zones.values().filter(|z| !z.keepout) {
         if zone.filled_at.is_none() {
-            s.out.notes = vec!["Zone fill is stale"];
+            s.out.notes = vec![super::STALE];
             continue;
         }
-        for (side, l) in [(0, F_CU), (1, B_CU)] {
+        for &(side, l) in &copper {
             for p in zone.fill.get(&l).into_iter().flatten() {
                 let rings = std::iter::once(&p.outer).chain(&p.holes);
                 s.paint(side, rings.flat_map(|r| ring_edges(r)), COPPER, 0);
@@ -402,7 +436,7 @@ pub fn build(b: &Board, texels: usize) -> Scene {
                 text,
                 height,
                 rot,
-            } if [F_SILK, B_SILK].contains(&d.layer) => {
+            } => {
                 s.text(d.layer, d.width.0, text, *at, *height, i64::from(rot.0));
             }
             k => s.drawing(d.layer, d.width.0, k, |p| p),
@@ -412,8 +446,9 @@ pub fn build(b: &Board, texels: usize) -> Scene {
     for v in b.vias.values() {
         let ring = circle(v.at, v.size.0);
         let through = [F_CU, B_CU].map(|l| v.from.min(v.to) <= l && l <= v.from.max(v.to));
-        for side in (0..2).filter(|i| through[*i]) {
-            s.paint(side, ring_edges(&ring), COPPER, 0);
+        let (from, to) = (v.from.min(v.to), v.from.max(v.to));
+        for (side, _) in copper.iter().filter(|c| from <= c.1 && c.1 <= to) {
+            s.paint(*side, ring_edges(&ring), COPPER, 0);
         }
         // shortcut: a blind or buried via shows no hole, add a pit when such boards are supported
         if through == [true, true] {
@@ -437,7 +472,7 @@ pub fn build(b: &Board, texels: usize) -> Scene {
                     text,
                     height,
                     rot,
-                } if [F_SILK, B_SILK].contains(&layer) => {
+                } => {
                     let turn = i64::from(rot.0) * if f.back { -1 } else { 1 };
                     s.text(
                         layer,
@@ -467,13 +502,15 @@ pub fn build(b: &Board, texels: usize) -> Scene {
     for f in b.footprints.values() {
         for pad in &f.footprint.pads {
             let on: Vec<LayerId> = pad.layers.iter().map(|l| flip(*l, f.back)).collect();
-            let explicit = on.iter().any(|l| [F_MASK, B_MASK].contains(l));
             let ring = pad_ring(f, pad);
             for (side, cu, mask) in [(0, F_CU, F_MASK), (1, B_CU, B_MASK)] {
                 let copper = on.contains(&cu);
-                let open = on.contains(&mask) || (!explicit && copper);
+                let open = on.contains(&mask);
                 let set = if copper { COPPER } else { 0 } | if open { OPEN } else { 0 };
                 s.paint(side, ring_edges(&ring), set, if open { SILK } else { 0 });
+            }
+            for (side, _) in copper.iter().skip(2).filter(|c| on.contains(&c.1)) {
+                s.paint(*side, ring_edges(&ring), COPPER, 0);
             }
             if let Some(d) = &pad.drill {
                 holes.push((on_pad(f, pad, rounded(d.size, i64::MAX)), d.plated));
@@ -494,15 +531,28 @@ pub fn build(b: &Board, texels: usize) -> Scene {
     }
     s.out
 }
-/// A box in the footprint's own axes, so it turns with the part.
+/// The inner copper layers from the top, and their height above the middle of the board.
+fn inner_layers(b: &Board, half: f32) -> Vec<(LayerId, f32)> {
+    let mut z = half;
+    let mut out = Vec::new();
+    for l in &b.layers {
+        let t = l.thickness.to_mm().max(0.0) as f32;
+        if l.kind == LayerKind::Copper && ![F_CU, B_CU].contains(&l.id) {
+            out.push((l.id, z - t / 2.0));
+        }
+        z -= t;
+    }
+    out
+}
+/// The shape of its package family, otherwise a box in the footprint's own axes, so it turns with the part.
 fn body(s: &mut Builder, f: &Placed, yard: impl Fn(LayerId) -> bool) {
     let fp = &f.footprint;
-    // Nothing is soldered into a mounting hole.
-    if fp
-        .pads
-        .iter()
-        .all(|p| p.drill.as_ref().is_some_and(|d| !d.plated))
-    {
+    // Nothing is soldered into a mounting hole: one that is not plated, or one without a part.
+    let hole = |p: &Pad| {
+        let drill = p.drill.as_ref();
+        drill.is_some_and(|d| !d.plated || f.symbol.is_none())
+    };
+    if fp.pads.iter().all(hole) || bodies::body(s, f) {
         return;
     }
     let art = fp
@@ -539,10 +589,10 @@ fn body(s: &mut Builder, f: &Placed, yard: impl Fn(LayerId) -> bool) {
     };
     let ring = [lo, Pt { x: hi.x, y: lo.y }, hi, Pt { x: lo.x, y: hi.y }].map(|p| to_board(p, f));
     for e in ring_edges(&ring) {
-        s.wall(e, (base, top), Paint::Body);
+        s.wall(e, (base, top), Paint::Solid(bodies::EPOXY));
     }
     let q = ring.map(|p| s.at(p, top));
-    s.quad(q, [[0.0; 2]; 4], Paint::Body);
+    s.quad(q, [[0.0; 2]; 4], Paint::Solid(bodies::EPOXY));
 }
 
 #[cfg(test)]
@@ -620,6 +670,117 @@ mod tests {
         assert_eq!(build(&Board::default(), 100).notes, ["No board outline"]);
     }
     #[test]
+    fn mounting_holes_are_bare_and_shapes_text_and_inner_copper_show() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let kind = |layer, kind| Drawing {
+            layer,
+            width: Nm::mm(0.2),
+            kind,
+        };
+        let line = |y: f64| {
+            DrawingKind::Seg(Seg::Line {
+                a: Pt::mm(1.0, y),
+                b: Pt::mm(4.0, y),
+            })
+        };
+        let text = DrawingKind::Text {
+            at: Pt::mm(7.0, 3.0),
+            text: "I".into(),
+            height: Nm::mm(2.0),
+            rot: Angle(0),
+        };
+        let layer = |id, kind, um: i64| Layer {
+            id,
+            name: String::new(),
+            kind,
+            thickness: Nm(um * 1000),
+            epsilon_r: None,
+        };
+        const IN1: LayerId = LayerId(1);
+        let hole = Placed {
+            symbol: None,
+            designator: "H1".into(),
+            footprint: Footprint {
+                name: "MountingHole_3.2mm".into(),
+                pads: vec![Pad {
+                    number: "1".into(),
+                    at: Pt::default(),
+                    rot: Angle(0),
+                    size: Pt::mm(4.0, 4.0),
+                    shape: PadShape::Round,
+                    drill: Some(Drill {
+                        size: Pt::mm(3.2, 3.2),
+                        plated: true,
+                    }),
+                    layers: vec![F_CU, B_CU],
+                }],
+                ..Footprint::default()
+            },
+            at: Pt::mm(5.0, 7.0),
+            rot: Angle(0),
+            back: false,
+            locked: true,
+            nets: BTreeMap::new(),
+        };
+        let mut b = Board {
+            layers: vec![
+                layer(F_CU, LayerKind::Copper, 100),
+                layer(LayerId(50), LayerKind::Dielectric, 200),
+                layer(IN1, LayerKind::Copper, 100),
+                layer(LayerId(51), LayerKind::Dielectric, 500),
+                layer(B_CU, LayerKind::Copper, 100),
+            ],
+            outline: vec![poly(&square, &[])],
+            footprints: BTreeMap::from([(FootprintId(1), hole)]),
+            drawings: [
+                kind(F_CU, line(1.0)),
+                kind(F_SILK, line(2.0)),
+                kind(IN1, line(3.0)),
+                kind(F_CU, text),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| (ShapeId(i as u128), d))
+            .collect(),
+            ..Board::default()
+        };
+        // A teardrop is a zone of high priority that is filled as drawn.
+        let area = Poly {
+            outer: ring(&[(1.0, 4.0), (4.0, 4.0), (4.0, 5.0)]),
+            holes: vec![],
+        };
+        let zone = Zone {
+            net: None,
+            layers: vec![B_CU],
+            outline: area.outer.clone(),
+            priority: 1_000_000,
+            keepout: false,
+            fill: BTreeMap::from([(B_CU, vec![area])]),
+            filled_at: Some(1),
+        };
+        b.zones.insert(ZoneId(1), zone);
+        let s = build(&b, 1000);
+        assert_eq!(s.parts_from, s.tris.len(), "a mounting hole has a body");
+        let hits = [
+            at(&s, 0, 2.0, 1.0),
+            at(&s, 0, 2.0, 2.0),
+            at(&s, 2, 2.0, 3.0),
+            at(&s, 0, 2.0, 3.0),
+            at(&s, 1, 3.8, 4.3),
+            at(&s, 0, 7.0, 3.0),
+        ];
+        let copper = BOARD | COPPER;
+        assert_eq!(hits, [copper, BOARD | SILK, COPPER, BOARD, copper, copper]);
+        // 0.3 mm below the top, half of its own thickness further.
+        assert!((s.inner[0].at[0][2] - (0.5 - 0.35)).abs() < 1e-5);
+        assert_eq!(s.size, [10.0, 10.0, 1.0]);
+        // The same footprint with a part in it gets a body.
+        let f = b.footprints.get_mut(&FootprintId(1)).unwrap();
+        f.symbol = Some(SymbolId(1));
+        let s = build(&b, 1000);
+        assert!(s.parts_from < s.tris.len());
+    }
+    #[test]
     fn holes_pads_and_back_parts() {
         let pad = |x: f64, drill: Option<Drill>| Pad {
             number: "1".into(),
@@ -628,9 +789,9 @@ mod tests {
             size: Pt::mm(2.0, 1.0),
             shape: PadShape::Rect,
             layers: if drill.is_some() {
-                vec![F_CU, B_CU]
+                vec![F_CU, B_CU, F_MASK, B_MASK]
             } else {
-                vec![F_CU]
+                vec![F_CU, F_MASK, F_PASTE]
             },
             drill,
         };
@@ -639,7 +800,7 @@ mod tests {
             plated: true,
         };
         let f = Placed {
-            symbol: None,
+            symbol: Some(SymbolId(1)),
             designator: String::new(),
             footprint: Footprint {
                 pads: vec![pad(-3.0, None), pad(3.0, Some(slot))],
@@ -669,7 +830,7 @@ mod tests {
         for side in 0..2 {
             assert_eq!(
                 [at(&s, side, 2.4, 5.0), at(&s, side, 1.2, 5.0)],
-                [COPPER | OPEN, BOARD | COPPER | OPEN]
+                [OPEN, BOARD | COPPER | OPEN]
             );
         }
         let body = &s.tris[s.parts_from..];
