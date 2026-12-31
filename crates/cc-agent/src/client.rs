@@ -584,10 +584,12 @@ impl Client {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    // The output closes a moment before the process is gone.
+                    // The output closes a moment before the process is gone, and its last words may still be on
+                    // their way: their reader holds the other end of the log until it has them all.
                     let since = *self.closed.get_or_insert_with(Instant::now);
                     let status = self.child.try_wait().ok().flatten();
-                    if status.is_none() && since.elapsed() < GRACE {
+                    let reading = Arc::strong_count(&self.log) > 1;
+                    if (status.is_none() || reading) && since.elapsed() < GRACE {
                         break;
                     }
                     let status = status.map(|s| s.to_string());

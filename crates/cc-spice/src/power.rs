@@ -149,5 +149,5 @@ pub fn efficiency(all: &[PartPower], load: &[String]) -> Option<f64> {
         .filter(|v| *v > 0.0)
         .sum();
     let used: f64 = all.iter().filter(|q| is(q)).map(|q| q.average).sum();
-    (given > 0.0).then(|| used / given)
+    (given > 0.0).then_some(used / given)
 }
