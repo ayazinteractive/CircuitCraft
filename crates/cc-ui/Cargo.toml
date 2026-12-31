@@ -11,4 +11,3 @@ workspace = true
 [dependencies]
 cc-look.workspace = true
 egui.workspace = true
-egui_extras.workspace = true

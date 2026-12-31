@@ -11,5 +11,3 @@ workspace = true
 [dependencies]
 serde.workspace = true
 i_overlay.workspace = true
-rstar.workspace = true
-serde_json.workspace = true
