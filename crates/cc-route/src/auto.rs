@@ -1,0 +1,1551 @@
+//! The search behind `autoroute`: negotiated congestion on a grid. Nets may share space at a price that rises
+//! with every round; only nets that still share are routed again.
+use super::*;
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{AABB, RTree};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Levels of a cell: can a track of the preferred width, of the least width, or one with room to spare run here?
+const PREF: usize = 0;
+const NECK: usize = 1;
+const ROOM: usize = 2;
+const VIA_BIT: u8 = 8;
+/// Extra distance that tracks keep where it costs little.
+const SPARE: f64 = 150_000.0;
+/// Owner tags of a cell: free, or blocked for every net; other values are the only net that may enter.
+const FREE: u16 = 0;
+const SHARED: u16 = u16::MAX;
+/// Nets searched side by side. Part of the result, so it does not follow the number of processors.
+const BATCH: usize = 8;
+const MAX_CLASSES: usize = 16;
+/// Rounds without progress before the negotiation gives up.
+const PATIENCE: u32 = 3;
+/// Pads closer than this (centre to centre) are fine-pitch: tracks may neck down around them.
+const FINE_PITCH: f64 = 800_000.0;
+/// Price of a turn by 45 degrees; 0.25 mm of track costs 10.
+const TURN: u32 = 5;
+/// `Visit::dir` of a start node; higher values are a layer change.
+const START: u8 = 8;
+
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    own: [u16; 3],
+    /// Routed nets that need this place.
+    used: [u16; 3],
+}
+/// Nets with the same rules; they share one map.
+struct Class {
+    rules: NetRules,
+    /// Clearance to each table of other nets, per `Grid::places`.
+    needs: Vec<Vec<f64>>,
+    cells: Vec<Cell>,
+    /// Vias, per node of one layer.
+    spots: Vec<(u16, u16)>,
+}
+/// Copper of a net that is already joined.
+#[derive(Clone, Default)]
+struct Part {
+    /// Way in, the exact point behind it, and what it belongs to.
+    nodes: Vec<(u32, Pt, u32)>,
+    fills: Vec<usize>,
+    /// The copper in this part: fixed parts by index, then branches.
+    hosts: Vec<u32>,
+    pad: bool,
+}
+/// One path of a net, from copper to copper.
+#[derive(Clone, Default)]
+struct Branch {
+    tracks: Vec<Track>,
+    vias: Vec<Via>,
+    /// Nodes of the tracks and their level, for the conflict check.
+    path: Vec<(u32, usize)>,
+    holes: Vec<u32>,
+    /// Nodes that later branches may start from.
+    nodes: Vec<(u32, Pt)>,
+    /// What it starts and ends on, see `Part::hosts`.
+    ends: [u32; 2],
+}
+#[derive(Clone, Default)]
+pub(super) struct Wire {
+    branches: Vec<Branch>,
+    /// What the copper blocks, per class: index and level bits.
+    marks: Vec<Vec<(u32, u8)>>,
+    /// `Net::version` of the parts it was made for.
+    version: u32,
+}
+impl Wire {
+    pub fn tracks(&self) -> impl Iterator<Item = &Track> {
+        self.branches.iter().flat_map(|b| &b.tracks)
+    }
+    pub fn vias(&self) -> impl Iterator<Item = &Via> {
+        self.branches.iter().flat_map(|b| &b.vias)
+    }
+}
+pub(super) struct Net<'a> {
+    pub name: &'a NetName,
+    class: usize,
+    table: usize,
+    parts: Vec<Part>,
+    version: u32,
+    /// Pads that only a narrow track can leave: centre and radius.
+    necks: Vec<(Pt, f64)>,
+    /// Factor on the track length per layer, in tenths.
+    layer: Vec<u32>,
+    lo: Pt,
+    hi: Pt,
+    pub wire: Option<Wire>,
+    pub fail: Option<String>,
+}
+/// Which piece of a net's fill covers each node of a layer (index + 1).
+struct Cover {
+    net: usize,
+    layer: usize,
+    piece: Vec<u32>,
+}
+#[derive(Clone, Copy, Default)]
+struct Visit {
+    cost: u32,
+    seen: u32,
+    goal: u32,
+    mine: u32,
+    bits: u8,
+    dir: u8,
+}
+struct Scratch {
+    drc: Drc,
+    at: Vec<Visit>,
+    /// Vias: own marks and blocked places.
+    via: Vec<[u32; 2]>,
+    search: u32,
+    net: u32,
+    heap: BinaryHeap<Reverse<(u32, u32, u32)>>,
+}
+impl Scratch {
+    fn new(rules: &Project) -> Self {
+        Scratch {
+            drc: Drc::new(rules),
+            at: Vec::new(),
+            via: Vec::new(),
+            search: 0,
+            net: 0,
+            heap: BinaryHeap::new(),
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Mood {
+    /// Price of sharing, in eighths of the step.
+    share: u32,
+    /// No sharing at all.
+    strict: bool,
+    /// Only the branches with a conflict are searched again.
+    keep: bool,
+}
+const STRICT: Mood = Mood {
+    share: 0,
+    strict: true,
+    keep: false,
+};
+/// `'n`: the net names, which outlive the grid of one attempt.
+pub(super) struct Router<'a, 'n> {
+    g: &'a Grid,
+    /// Classes and rules without a board. `Drc` cannot be shared between threads, so each makes its own from this.
+    rules: Project,
+    cancel: &'a Cancel,
+    fixed: &'a [Shape],
+    /// Table of each fixed shape.
+    tables: Vec<usize>,
+    index: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    classes: Vec<Class>,
+    pub nets: Vec<Net<'n>>,
+    poured: &'a [Fill],
+    covers: Vec<Cover>,
+    fine: Vec<bool>,
+    history: Vec<u16>,
+    via_cost: u32,
+    /// Searches left for `make_way`, so that a hopeless board ends in time.
+    budget: u32,
+}
+
+fn most(v: &[f64]) -> f64 {
+    v.iter().copied().fold(0.0, f64::max)
+}
+type Key<'a> = (
+    Vec<(
+        Option<Nm>,
+        Option<(Nm, Nm, Nm)>,
+        Option<(Nm, Nm)>,
+        Option<Nm>,
+    )>,
+    Option<&'a NetName>,
+);
+/// Nets with equal rules everywhere on the board have equal keys.
+fn key<'a>(p: &Project, g: &Grid, drc: &Drc, net: Option<&'a NetName>) -> Key<'a> {
+    let limits = g.places.iter().flatten().map(|at| {
+        let l = drc.limits_for(net, g.cu[0], *at);
+        (l.clearance, l.width, l.via, l.annular)
+    });
+    let paired = |n: &&NetName| {
+        let of = |r: &Rule| matches!(&r.scope, Scope::Pair(a, b) if a == *n || b == *n);
+        p.rules.values().any(of)
+    };
+    (limits.collect(), net.filter(paired))
+}
+/// How many maps the nets need.
+pub(super) fn count_classes(p: &Project, drc: &Drc, g: &Grid, nets: &[&NetName]) -> usize {
+    let keys: BTreeSet<Key> = nets.iter().map(|n| key(p, g, drc, Some(n))).collect();
+    keys.len().min(MAX_CLASSES)
+}
+
+impl<'a, 'n: 'a> Router<'a, 'n> {
+    pub fn new(
+        p: &Project,
+        g: &'a Grid,
+        drc: &Drc,
+        (fixed, poured): (&'a [Shape], &'a [Fill]),
+        order: &[&'n NetName],
+        via_cost: u32,
+        cancel: &'a Cancel,
+    ) -> Self {
+        // Tables: one for every kind of net on the board. The first is for keepouts.
+        let mut keys: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut heads: Vec<Option<&NetName>> = vec![None];
+        let mut table_of: BTreeMap<Option<&'a NetName>, usize> = BTreeMap::new();
+        let names = fixed.iter().map(|s| s.net.as_ref());
+        for n in names.chain(order.iter().map(|n| Some(*n))).chain([None]) {
+            table_of.entry(n).or_insert_with(|| {
+                *keys.entry(key(p, g, drc, n)).or_insert_with(|| {
+                    heads.push(n);
+                    heads.len() - 1
+                })
+            });
+        }
+        // shortcut: more than MAX_CLASSES kinds of nets share the last map with the strictest of their rules; use
+        // one map per kind when boards with that many net classes appear.
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for n in order {
+            let t = table_of[&Some(*n)];
+            if groups.iter().any(|g| g.contains(&t)) {
+                continue;
+            }
+            if groups.len() < MAX_CLASSES {
+                groups.push(vec![t]);
+            } else if let Some(last) = groups.last_mut() {
+                last.push(t);
+            }
+        }
+        let n = g.plane();
+        let blocked = |i: usize| if g.inside[i % n] { FREE } else { SHARED };
+        let mut classes: Vec<Class> = (groups.iter())
+            .map(|members| {
+                let rules = members.iter().map(|t| NetRules::new(g, drc, heads[*t]));
+                let rules = rules.reduce(NetRules::strictest);
+                let need = |t: usize| -> Vec<f64> {
+                    let at = |p: &Pt| {
+                        let one = |m: &usize| drc.need(heads[*m], heads[t], *p).0 as f64;
+                        members.iter().map(one).fold(0.0, f64::max)
+                    };
+                    let all = g.places.iter();
+                    all.map(|ps| ps.iter().map(at).fold(0.0, f64::max))
+                        .collect()
+                };
+                let mut needs = vec![vec![0.0; g.places.len()]];
+                needs.extend((1..heads.len()).map(need));
+                let cell = |i| Cell {
+                    own: [blocked(i); 3],
+                    used: [0; 3],
+                };
+                Class {
+                    rules: rules.unwrap_or_default(),
+                    needs,
+                    cells: (0..n * g.cu.len()).map(cell).collect(),
+                    spots: (0..n).map(|i| (blocked(i), 0)).collect(),
+                }
+            })
+            .collect();
+        let id: BTreeMap<&NetName, u16> = (order.iter().zip(1..)).map(|(n, i)| (*n, i)).collect();
+        let tables: Vec<usize> = fixed
+            .iter()
+            .map(|s| match s.kind {
+                Kind::Keepout => 0,
+                _ => table_of[&s.net.as_ref()],
+            })
+            .collect();
+        for c in &mut classes {
+            let mut marks = Vec::new();
+            for (s, &t) in fixed.iter().zip(&tables) {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let tag = (s.net.as_ref()).and_then(|n| id.get(n).copied());
+                let tag = tag.unwrap_or(SHARED);
+                marks.clear();
+                c.raster(g, s, t, &mut |i, bits| marks.push((i, bits)));
+                let set = |own: &mut u16| {
+                    *own = if [FREE, tag].contains(own) {
+                        tag
+                    } else {
+                        SHARED
+                    }
+                };
+                // A via in a surface pad draws the solder off, so vias stay beside the net's own pads too.
+                if s.pad && s.layers.len() < g.cu.len().max(2) {
+                    for i in c.beside(g, s) {
+                        c.spots[i].0 = SHARED;
+                    }
+                }
+                for &(i, bits) in &marks {
+                    if bits == VIA_BIT {
+                        set(&mut c.spots[i as usize - n * g.cu.len()].0);
+                        continue;
+                    }
+                    for k in (0..3).filter(|k| bits >> k & 1 == 1) {
+                        set(&mut c.cells[i as usize].own[k]);
+                    }
+                }
+            }
+        }
+        let boxed = |(i, s): (usize, &Shape)| {
+            let (lo, hi) = bounds(s)?;
+            let f = |p: Pt, r: f64| [p.x.0 as f64 + r, p.y.0 as f64 + r];
+            let b = Rectangle::from_corners(f(lo, -s.r), f(hi, s.r));
+            Some(GeomWithData::new(b, i))
+        };
+        let index = RTree::bulk_load(fixed.iter().enumerate().filter_map(boxed).collect());
+        let mut fine = vec![false; n];
+        for (at, r) in fine_pads(p) {
+            let near = |i: &usize| dist(at, g.pt(*i)) < r;
+            g.window(at, at, r)
+                .filter(near)
+                .for_each(|i| fine[i] = true);
+        }
+        let mut r = Router {
+            g,
+            rules: Project {
+                classes: p.classes.clone(),
+                rules: p.rules.clone(),
+                ..Default::default()
+            },
+            cancel,
+            fixed,
+            tables,
+            index,
+            classes,
+            nets: Vec::new(),
+            poured,
+            covers: Vec::new(),
+            fine,
+            history: vec![0; n * g.cu.len()],
+            via_cost: scaled(via_cost.min(100_000) * 10, g),
+            budget: 200 + 2 * order.len() as u32,
+        };
+        for &name in order {
+            let table = table_of[&Some(name)];
+            let class = groups.iter().position(|g| g.contains(&table)).unwrap_or(0);
+            // Tracks stay off planes of other nets while there is another way: they would cut the plane.
+            let factor = |l: usize| {
+                let foreign = poured.iter().any(|f| f.layer == l && f.net != *name);
+                let inner = l > 0 && l + 1 < g.cu.len();
+                if foreign && inner {
+                    40
+                } else if foreign {
+                    12
+                } else {
+                    10
+                }
+            };
+            r.nets.push(Net {
+                name,
+                class,
+                table,
+                parts: Vec::new(),
+                version: 0,
+                necks: Vec::new(),
+                layer: (0..g.cu.len()).map(factor).collect(),
+                lo: Pt::default(),
+                hi: Pt::default(),
+                wire: None,
+                fail: None,
+            });
+        }
+        r.set_fills(poured);
+        r
+    }
+    /// May the first net put a track of the preferred width, or a via, at this node?
+    #[cfg(test)]
+    pub fn track_open(&self, j: usize) -> bool {
+        [FREE, 1].contains(&self.classes[0].cells[j].own[PREF])
+    }
+    #[cfg(test)]
+    pub fn via_open(&self, i: usize) -> bool {
+        [FREE, 1].contains(&self.classes[0].spots[i].0)
+    }
+    /// Finds the joined copper of each net and the ways out of it.
+    fn set_fills(&mut self, fills: &[Fill]) {
+        let changed = |n: &NetName| self.covers.is_empty() || fills.iter().any(|f| f.net == *n);
+        let todo: Vec<usize> = (0..self.nets.len())
+            .filter(|&x| changed(self.nets[x].name))
+            .collect();
+        for x in todo {
+            let (own, group, on) = groups(self.fixed, fills, self.nets[x].name);
+            let mut parts: BTreeMap<usize, Part> = BTreeMap::new();
+            let mut necks = Vec::new();
+            for (s, c) in own.iter().zip(&group) {
+                let part = parts.entry(*c).or_default();
+                part.pad |= s.pad;
+                let reach = bounds(s).map_or(0.0, |b| dist(b.0, b.1) / 2.0) + s.r + 500_000.0;
+                for (&a, &l) in
+                    (s.anchors.iter()).flat_map(|a| s.layers.iter().map(move |l| (a, l)))
+                {
+                    let (nodes, tight) = self.access(x, (a, reach), l);
+                    if tight {
+                        necks.push((a, reach));
+                    }
+                    part.nodes.extend(nodes.into_iter().map(|i| (i, a, 0)));
+                }
+            }
+            for (f, c) in on.iter().zip(&group[own.len()..]) {
+                parts.entry(*c).or_default().fills.push(*f);
+            }
+            let pts = own.iter().filter_map(|s| bounds(s));
+            let all = pts.reduce(|a, b| {
+                let min = |a: Pt, b: Pt| Pt {
+                    x: a.x.min(b.x),
+                    y: a.y.min(b.y),
+                };
+                let max = |a: Pt, b: Pt| Pt {
+                    x: a.x.max(b.x),
+                    y: a.y.max(b.y),
+                };
+                (min(a.0, b.0), max(a.1, b.1))
+            });
+            let net = &mut self.nets[x];
+            (net.lo, net.hi) = all.unwrap_or_default();
+            net.necks = necks;
+            net.version += 1;
+            net.parts = parts.into_values().collect();
+            for (part, k) in net.parts.iter_mut().zip(0..) {
+                part.hosts = vec![k];
+                part.nodes.iter_mut().for_each(|n| n.2 = k);
+            }
+            let shut = (net.parts.iter().filter(|p| p.pad).count() > 1
+                && net
+                    .parts
+                    .iter()
+                    .any(|p| p.pad && p.nodes.is_empty() && p.fills.is_empty()))
+            .then(|| "no way out of the pad: the clearance rules block its surroundings".into());
+            net.fail = net.fail.take().or(shut);
+        }
+        let g = self.g;
+        self.covers.clear();
+        for (x, net) in self.nets.iter().enumerate() {
+            for layer in 0..g.cu.len() {
+                let of = |f: &&(usize, &Fill)| f.1.net == *net.name && f.1.layer == layer;
+                let own: Vec<(usize, &Fill)> =
+                    fills.iter().enumerate().filter(|f| of(&f)).collect();
+                if own.is_empty() {
+                    continue;
+                }
+                let mut piece = vec![0; g.plane()];
+                for (i, f) in own {
+                    f.nodes(g, &mut |k| piece[k] = i as u32 + 1);
+                }
+                self.covers.push(Cover {
+                    net: x,
+                    layer,
+                    piece,
+                });
+            }
+        }
+    }
+    /// Is a straight track clear of the fixed copper of other nets?
+    fn clear(&self, x: usize, (p, q): (Pt, Pt), layer: usize, half: f64) -> bool {
+        let c = &self.classes[self.nets[x].class];
+        let node = self.g.near(q.x.0, q.y.0);
+        let r = half + c.needs.iter().map(|n| most(n)).fold(0.0, f64::max);
+        let f = |a: Nm, b: Nm| (a.min(b).0 as f64 - r, a.max(b).0 as f64 + r);
+        let ((x0, x1), (y0, y1)) = (f(p.x, q.x), f(p.y, q.y));
+        let near = AABB::from_corners([x0, y0], [x1, y1]);
+        self.index.locate_in_envelope_intersecting(&near).all(|e| {
+            let s = &self.fixed[e.data];
+            !s.layers.contains(&layer)
+                || (s.kind != Kind::Hole && s.net.as_ref() == Some(self.nets[x].name))
+                || s.dist_seg(p, q) >= c.need(self.g, node, s, self.tables[e.data]) + half
+        })
+    }
+    /// Track between an exact point and its node: level, and the corner that keeps both halves at 45 degrees.
+    fn stub(&self, x: usize, a: Pt, j: usize) -> (usize, Option<Pt>) {
+        let (n, b) = (self.g.plane(), self.g.pt(j));
+        let rules = &self.classes[self.nets[x].class].rules;
+        let (dx, dy) = ((b.x - a.x).0, (b.y - a.y).0);
+        let m = dx.abs().min(dy.abs());
+        let by = Pt::new(m * dx.signum(), m * dy.signum());
+        let straight = m == 0 || dx.abs() == dy.abs();
+        for (level, half) in [(PREF, &rules.half), (NECK, &rules.neck)] {
+            let ok = |p: Pt, q: Pt| self.clear(x, (p, q), j / n, half[self.g.ctx[j % n]]);
+            let bend = [a + by, b - by].into_iter().filter(|_| !straight);
+            let bend = bend.into_iter().find(|k| ok(a, *k) && ok(*k, b));
+            if bend.is_some() || ok(a, b) {
+                return (level, bend);
+            }
+        }
+        (NECK, None)
+    }
+    /// Clear nodes around an off-grid connection point, and whether only a narrow track can leave it.
+    fn access(&self, x: usize, (p, reach): (Pt, f64), layer: usize) -> (Vec<u32>, bool) {
+        let g = self.g;
+        let c = &self.classes[self.nets[x].class];
+        let id = x as u16 + 1;
+        let at = |v: Nm, o: Nm| (v - o).0.div_euclid(g.cell);
+        let (cx, cy) = (at(p.x, g.min.x), at(p.y, g.min.y));
+        let ring = |r: i64| {
+            let ys = (cy - r).max(0)..=(cy + 1 + r).min(g.h - 1);
+            ys.flat_map(move |y| {
+                ((cx - r).max(0)..=(cx + 1 + r).min(g.w - 1)).map(move |x| (y * g.w + x) as usize)
+            })
+        };
+        let open = |r: i64, level: usize| -> Vec<u32> {
+            let mut out: Vec<(i64, u32)> = ring(r)
+                .filter(|&i| {
+                    let j = layer * g.plane() + i;
+                    let half = if level == PREF {
+                        &c.rules.half
+                    } else {
+                        &c.rules.neck
+                    };
+                    [FREE, id].contains(&c.cells[j].own[level])
+                        && self.clear(x, (p, g.pt(i)), layer, half[g.ctx[i]])
+                })
+                .map(|i| (dist(p, g.pt(i)) as i64, (layer * g.plane() + i) as u32))
+                .collect();
+            out.sort_unstable();
+            out.truncate(8);
+            out.into_iter().map(|e| e.1).collect()
+        };
+        // Farther nodes: past the ends of the pads beside it, when no line of nodes fits between them.
+        let far = (reach.min(3e6) / g.cell as f64) as i64;
+        for (r, level) in [(0, PREF), (0, NECK), (far, PREF), (far, NECK)] {
+            let nodes = open(r, level);
+            if !nodes.is_empty() {
+                return (nodes, level == NECK);
+            }
+        }
+        (vec![], true)
+    }
+    /// Cost and level of a track at node `j`; None if a rule forbids it.
+    #[inline]
+    fn enter(
+        &self,
+        net: &Net,
+        id: u16,
+        j: usize,
+        v: &Visit,
+        epoch: u32,
+        mood: Mood,
+    ) -> Option<(u32, usize)> {
+        let cell = &self.classes[net.class].cells[j];
+        let free = |k: usize| cell.own[k] == FREE || cell.own[k] == id;
+        if !free(NECK) {
+            return None;
+        }
+        let bits = if v.mine == epoch { v.bits } else { 0 };
+        let others = |k: usize| u32::from(cell.used[k]).saturating_sub(u32::from(bits >> k & 1));
+        let wide = free(PREF);
+        if wide && others(PREF) == 0 {
+            let spare = free(ROOM) && others(ROOM) == 0;
+            return Some((if spare { 0 } else { 3 }, PREF));
+        }
+        let i = j % self.g.plane();
+        let neck = self.fine[i] || net.necks.iter().any(|n| dist(n.0, self.g.pt(i)) < n.1);
+        if neck && others(NECK) == 0 {
+            return Some((6, NECK));
+        }
+        let level = if wide { PREF } else { NECK };
+        if mood.strict || !(wide || neck) {
+            return None;
+        }
+        Some((
+            (10 + u32::from(self.history[j])).saturating_mul(mood.share * others(level)) / 8,
+            level,
+        ))
+    }
+    /// Cheapest path from one part to any other: nodes from start to end.
+    fn path(
+        &self,
+        x: usize,
+        parts: &[Part],
+        from: usize,
+        s: &mut Scratch,
+        mood: Mood,
+    ) -> Option<Vec<u32>> {
+        let (g, n) = (self.g, self.g.plane());
+        let (net, id) = (&self.nets[x], x as u16 + 1);
+        let class = &self.classes[net.class];
+        s.search += 1;
+        let (now, epoch) = (s.search, s.net);
+        let xy = |i: usize| ((i % n) as i64 % g.w, (i % n) as i64 / g.w);
+        let covers: Vec<Option<&[u32]>> = (0..g.cu.len())
+            .map(|l| {
+                let c = self.covers.iter().find(|c| c.net == x && c.layer == l);
+                c.map(|c| &c.piece[..])
+            })
+            .collect();
+        let here: BTreeSet<u32> = parts[from].fills.iter().map(|f| *f as u32 + 1).collect();
+        // Distance to the nearest goal, per block of nodes: the estimate of the rest of the way.
+        let mut far = Blocks::new(g);
+        // One box around all goals; exact for a net of two pads.
+        let mut b = [i64::MAX / 2, i64::MAX / 2, i64::MIN / 2, i64::MIN / 2];
+        for part in parts.iter().enumerate().filter(|p| p.0 != from) {
+            for &(i, ..) in &part.1.nodes {
+                s.at[i as usize].goal = now;
+                far.goal(xy(i as usize));
+                let (x, y) = xy(i as usize);
+                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            }
+            if !part.1.fills.is_empty() {
+                b = [i64::MIN / 2, i64::MIN / 2, i64::MAX / 2, i64::MAX / 2];
+                far.cost.fill(0);
+            }
+        }
+        far.spread();
+
+        let rest = |i: usize| {
+            let (x, y) = xy(i);
+            let (dx, dy) = (
+                (b[0] - x).max(x - b[2]).max(0),
+                (b[1] - y).max(y - b[3]).max(0),
+            );
+            far.at((x, y))
+                .max((10 * dx.max(dy) + 4 * dx.min(dy)) as u32)
+        };
+        s.heap.clear();
+        let seed = |j: usize, s: &mut Scratch| {
+            let v = &mut s.at[j];
+            (v.cost, v.seen, v.dir) = (0, now, START);
+            s.heap.push(Reverse((rest(j), j as u32, 0)));
+        };
+        for &(i, ..) in &parts[from].nodes {
+            seed(i as usize, s);
+        }
+        for (l, cover) in covers.iter().enumerate() {
+            for i in
+                (cover.iter().flat_map(|c| c.iter().enumerate())).filter(|(_, p)| here.contains(p))
+            {
+                if [FREE, id].contains(&class.cells[l * n + i.0].own[NECK]) {
+                    seed(l * n + i.0, s);
+                }
+            }
+        }
+        let turn = scaled(TURN, g);
+        let mut pops = 0u32;
+        while let Some(Reverse((_, i, c))) = s.heap.pop() {
+            pops = pops.wrapping_add(1);
+            if pops.is_multiple_of(4096) && self.cancel.is_cancelled() {
+                return None;
+            }
+            let i = i as usize;
+            let v = s.at[i];
+            if c > v.cost {
+                continue;
+            }
+            let filled = |p: &[u32]| p[i % n] != 0 && !here.contains(&p[i % n]);
+            if v.goal == now || covers[i / n].is_some_and(filled) {
+                let mut out = vec![i as u32];
+                let mut k = i;
+                while s.at[k].dir != START {
+                    k = match s.at[k].dir {
+                        d @ 0..START => {
+                            let (dx, dy) = DIRS[d as usize];
+                            (k as i64 - dx - dy * g.w) as usize
+                        }
+                        d => (d - START - 1) as usize * n + k % n,
+                    };
+                    out.push(k as u32);
+                }
+                out.reverse();
+                return Some(out);
+            }
+            let (px, py) = xy(i);
+            let factor = net.layer[i / n];
+            let relax = |j: usize, step: u32, dir: u8, s: &mut Scratch| {
+                let nc = c.saturating_add(step);
+                let v = &mut s.at[j];
+                if v.seen != now || nc < v.cost {
+                    (v.cost, v.seen, v.dir) = (nc, now, dir);
+                    s.heap
+                        .push(Reverse((nc.saturating_add(rest(j)), j as u32, nc)));
+                }
+            };
+            for (d, &(dx, dy)) in DIRS.iter().enumerate() {
+                let (nx, ny) = (px + dx, py + dy);
+                if nx < 0 || ny < 0 || nx >= g.w || ny >= g.h {
+                    continue;
+                }
+                let j = i / n * n + (ny * g.w + nx) as usize;
+                let Some((extra, _)) = self.enter(net, id, j, &s.at[j], epoch, mood) else {
+                    continue;
+                };
+                let bend = if v.dir >= START {
+                    0
+                } else {
+                    let by = (v.dir as i32 - d as i32).rem_euclid(8);
+                    by.min(8 - by) as u32 * turn
+                };
+                let step = if dx * dy == 0 { 10 } else { 14 } * factor / 10;
+                relax(j, extra.saturating_add(step + bend), d as u8, s);
+            }
+            let (own, used) = class.spots[i % n];
+            let [mine, shut] = s.via[i % n];
+            let used = u32::from(used).saturating_sub(u32::from(mine == epoch));
+            if ![FREE, id].contains(&own) || shut == epoch || (mood.strict && used > 0) {
+                continue;
+            }
+            for l in (0..g.cu.len()).filter(|l| *l != i / n) {
+                let j = l * n + i % n;
+                if let Some((extra, _)) = self.enter(net, id, j, &s.at[j], epoch, mood) {
+                    let shared = self.via_cost.saturating_mul(mood.share * used) / 8;
+                    relax(
+                        j,
+                        self.via_cost.saturating_add(extra).saturating_add(shared),
+                        START + 1 + (i / n) as u8,
+                        s,
+                    );
+                }
+            }
+        }
+        None
+    }
+    /// Forbids vias around the hole of a new via at `node`; `keep` leaves the node itself usable.
+    fn block_holes(&self, x: usize, node: usize, keep: bool, s: &mut Scratch) {
+        let g = self.g;
+        let rules = &self.classes[self.nets[x].class].rules;
+        let (i, r) = (node % g.plane(), |v: (Nm, Nm)| v.1.0 as f64 / 2.0);
+        let gap = HOLE_GAP + r(rules.via[g.ctx[i]]);
+        let far = rules.via.iter().map(|v| r(*v)).fold(0.0, f64::max);
+        let at = g.pt(i);
+        for j in g.window(at, at, gap + far) {
+            if dist(at, g.pt(j)) < gap + r(rules.via[g.ctx[j]]) && !(keep && i == j) {
+                s.via[j][1] = s.net;
+            }
+        }
+    }
+    /// First via of the path that has another one too close to it.
+    fn crowded_via(&self, x: usize, path: &[u32]) -> Option<usize> {
+        let (g, n) = (self.g, self.g.plane());
+        let rules = &self.classes[self.nets[x].class].rules;
+        let steps = path.windows(2).map(|w| (w[0] as usize, w[1] as usize));
+        let vias: Vec<usize> = steps
+            .filter(|w| w.0 / n != w.1 / n)
+            .map(|w| w.1 % n)
+            .collect();
+        let drill = |i: usize| rules.via[g.ctx[i]].1.0 as f64;
+        vias.iter().enumerate().find_map(|(k, &a)| {
+            let close =
+                |&b: &usize| dist(g.pt(a), g.pt(b)) < HOLE_GAP + (drill(a) + drill(b)) / 2.0;
+            vias[k + 1..].iter().any(close).then_some(a)
+        })
+    }
+    /// Branches of the net's wire that are free of conflicts and hang on nothing that is not.
+    fn sound(&self, x: usize) -> Vec<Branch> {
+        let net = &self.nets[x];
+        let Some(w) = net.wire.as_ref().filter(|w| w.version == net.version) else {
+            return vec![];
+        };
+        let fixed = net.parts.len() as u32;
+        let mut moved: Vec<Option<u32>> = Vec::new();
+        let mut out: Vec<Branch> = Vec::new();
+        for b in &w.branches {
+            let host = |h: u32| {
+                if h < fixed {
+                    Some(h)
+                } else {
+                    moved.get((h - fixed) as usize).copied().flatten()
+                }
+            };
+            let ends = (host(b.ends[0]), host(b.ends[1]));
+            let (nodes, holes) = self.shared(net.class, b);
+            if let ((Some(p), Some(q)), true, 0) = (ends, nodes.is_empty(), holes) {
+                moved.push(Some(fixed + out.len() as u32));
+                out.push(Branch {
+                    ends: [p, q],
+                    ..b.clone()
+                });
+            } else {
+                moved.push(None);
+            }
+        }
+        out
+    }
+    /// Routes one net. With `mood.keep`, the good branches of its present wire stay; otherwise it is ignored.
+    fn wire(&self, x: usize, s: &mut Scratch, mood: Mood) -> Result<Wire, String> {
+        let (g, n) = (self.g, self.g.plane());
+        let net = &self.nets[x];
+        let class = &self.classes[net.class];
+        s.at.resize(n * g.cu.len(), Visit::default());
+        s.via.resize(n, [0; 2]);
+        s.net += 1;
+        if let Some(old) = &net.wire {
+            for &(i, bits) in &old.marks[net.class] {
+                if bits == VIA_BIT {
+                    s.via[i as usize - n * g.cu.len()][0] = s.net;
+                } else {
+                    let v = &mut s.at[i as usize];
+                    (v.mine, v.bits) = (s.net, bits);
+                }
+            }
+        }
+        let mut out = Wire {
+            version: net.version,
+            ..Default::default()
+        };
+        let mut parts = net.parts.clone();
+        for b in if mood.keep { self.sound(x) } else { vec![] } {
+            let at = |h: u32| parts.iter().position(|p| p.hosts.contains(&h));
+            if let (Some(p), Some(q)) = (at(b.ends[0]), at(b.ends[1])) {
+                b.holes
+                    .iter()
+                    .for_each(|h| self.block_holes(x, *h as usize, false, s));
+                join(
+                    &mut parts,
+                    p,
+                    q,
+                    (net.parts.len() + out.branches.len()) as u32,
+                    &b.nodes,
+                );
+                out.branches.push(b);
+            }
+        }
+        while parts.iter().filter(|p| p.pad).count() > 1 {
+            // The nearest copper of any part belongs to the shortest tree, so start with the smallest one.
+            let size = |p: &(usize, &Part)| (!p.1.fills.is_empty(), p.1.nodes.len(), p.0);
+            let pads = parts.iter().enumerate().filter(|p| p.1.pad);
+            let from = pads.min_by_key(size).map_or(0, |p| p.0);
+            let mut tries = 0;
+            let path = loop {
+                let Some(path) = self.path(x, &parts, from, s, mood) else {
+                    return Err(if self.cancel.is_cancelled() {
+                        "cancelled".into()
+                    } else {
+                        "no path found that meets the clearance rules".into()
+                    });
+                };
+                match self.crowded_via(x, &path) {
+                    None => break path,
+                    Some(_) if tries == 64 => {
+                        return Err(
+                            "no path found that keeps the hole spacing between its vias".into()
+                        );
+                    }
+                    Some(node) => self.block_holes(x, node, true, s),
+                }
+                tries += 1;
+            };
+            let (first, last) = (path[0], path[path.len() - 1]);
+            let find = |p: &Part, i: u32| p.nodes.iter().find(|e| e.0 == i).map(|e| (e.1, e.2));
+            let start = find(&parts[from], first);
+            let hit = (parts.iter().enumerate())
+                .filter(|p| p.0 != from)
+                .find_map(|(k, p)| find(p, last).map(|at| (k, Some(at))));
+            let (to, end) = hit.unwrap_or_else(|| {
+                let cover = (self.covers.iter())
+                    .find(|c| c.net == x && c.layer == last as usize / n)
+                    .map_or(0, |c| c.piece[last as usize % n] as usize);
+                let k = parts
+                    .iter()
+                    .position(|p| p.fills.iter().any(|f| f + 1 == cover));
+                (k.unwrap_or(from), None)
+            });
+            // A start without an exact point lies in a fill, and fills belong to the fixed parts.
+            let host = |k: usize, at: Option<(Pt, u32)>| {
+                let filled = net
+                    .parts
+                    .iter()
+                    .position(|p| p.fills.iter().any(|f| parts[k].fills.contains(f)));
+                at.map_or(filled.unwrap_or(0) as u32, |a| a.1)
+            };
+            let mut branch = Branch {
+                ends: [host(from, start), host(to, end)],
+                ..Default::default()
+            };
+            if to == from {
+                return Err("no path found that meets the clearance rules".into());
+            }
+            let mut layer = first as usize / n;
+            let mut line = Line {
+                net: net.name,
+                layer: g.cu[layer],
+                pts: vec![],
+                limits: Limits::default(),
+                neck: false,
+            };
+            let mut before = PREF;
+            if let Some((a, _)) = start {
+                let (level, bend) = self.stub(x, a, first as usize);
+                before = level;
+                line.pts.push(a);
+                if let Some(k) = bend {
+                    line.push(k, level == NECK, &s.drc, &mut branch.tracks);
+                }
+            }
+            for (k, &j) in path.iter().enumerate() {
+                let (j, p) = (j as usize, g.pt(j as usize));
+                let level = self
+                    .enter(net, x as u16 + 1, j, &s.at[j], s.net, mood)
+                    .map_or(NECK, |e| e.1);
+                if j / n != layer {
+                    line.flush(&mut branch.tracks);
+                    layer = j / n;
+                    line.layer = g.cu[layer];
+                    let (size, drill) = class.rules.via[g.ctx[j % n]];
+                    branch.vias.push(Via {
+                        net: Some(net.name.clone()),
+                        at: p,
+                        size,
+                        drill,
+                        from: g.cu[0],
+                        to: g.cu[g.cu.len() - 1],
+                        locked: false,
+                    });
+                    branch.holes.push((j % n) as u32);
+                    self.block_holes(x, j, false, s);
+                    // The via reaches every layer, so later branches can leave from it on any of them.
+                    let free =
+                        |j: &usize| [FREE, x as u16 + 1].contains(&class.cells[*j].own[NECK]);
+                    let all = (0..g.cu.len()).map(|l| l * n + j % n).filter(free);
+                    branch.nodes.extend(all.map(|j| (j as u32, p)));
+                }
+                // The first step from the exact point is judged by its own check, the others by both ends.
+                let step = if k == 0 { before } else { before.max(level) };
+                line.push(p, step == NECK, &s.drc, &mut branch.tracks);
+                branch.path.push((j as u32, level));
+                branch.nodes.push((j as u32, p));
+                before = level;
+            }
+            if let Some((b, _)) = end {
+                let (level, bend) = self.stub(x, b, last as usize);
+                if let Some(k) = bend {
+                    line.push(k, level == NECK, &s.drc, &mut branch.tracks);
+                }
+                line.push(b, level == NECK, &s.drc, &mut branch.tracks);
+            }
+            line.flush(&mut branch.tracks);
+            join(
+                &mut parts,
+                from,
+                to,
+                (net.parts.len() + out.branches.len()) as u32,
+                &branch.nodes,
+            );
+            out.branches.push(branch);
+        }
+        self.mark(x, &mut out);
+        Ok(out)
+    }
+    /// Works out what the copper of the wire takes from every class.
+    fn mark(&self, x: usize, w: &mut Wire) {
+        let shapes = wire_shapes(w, &self.g.cu);
+        w.marks = (self.classes.iter())
+            .map(|c| {
+                let mut list = Vec::new();
+                for s in &shapes {
+                    let table = if s.kind == Kind::Hole {
+                        0
+                    } else {
+                        self.nets[x].table
+                    };
+                    c.raster(self.g, s, table, &mut |i, bits| list.push((i, bits)));
+                }
+                list.sort_unstable();
+                list.dedup_by(|b, a| {
+                    a.0 == b.0 && {
+                        a.1 |= b.1;
+                        true
+                    }
+                });
+                list
+            })
+            .collect();
+    }
+    fn put(&mut self, x: usize, wire: Option<Wire>) {
+        let all = self.g.plane() * self.g.cu.len();
+        let old = std::mem::replace(&mut self.nets[x].wire, wire);
+        for (w, up) in [(old.as_ref(), false), (self.nets[x].wire.as_ref(), true)] {
+            let Some(w) = w else { continue };
+            for (c, marks) in self.classes.iter_mut().zip(&w.marks) {
+                let step = |v: &mut u16| {
+                    *v = if up {
+                        v.saturating_add(1)
+                    } else {
+                        v.saturating_sub(1)
+                    }
+                };
+                for &(i, bits) in marks {
+                    if bits == VIA_BIT {
+                        step(&mut c.spots[i as usize - all].1);
+                        continue;
+                    }
+                    for k in (0..3).filter(|k| bits >> k & 1 == 1) {
+                        step(&mut c.cells[i as usize].used[k]);
+                    }
+                }
+            }
+        }
+    }
+    /// Track nodes and via places of the branch where another routed net is too close.
+    fn shared(&self, class: usize, b: &Branch) -> (Vec<u32>, usize) {
+        let c = &self.classes[class];
+        let path = (b.path.iter()).filter(|(j, level)| c.cells[*j as usize].used[*level] > 1);
+        let holes = b.holes.iter().filter(|i| c.spots[**i as usize].1 > 1);
+        (path.map(|e| e.0).collect(), holes.count())
+    }
+    fn conflicts(&self, x: usize) -> (Vec<u32>, usize) {
+        let net = &self.nets[x];
+        let all = net.wire.iter().flat_map(|w| &w.branches);
+        all.map(|b| self.shared(net.class, b))
+            .fold((vec![], 0), |mut a, b| {
+                a.0.extend(b.0);
+                (a.0, a.1 + b.1)
+            })
+    }
+    fn clash(&self, x: usize) -> bool {
+        let (a, b) = self.conflicts(x);
+        !a.is_empty() || b > 0
+    }
+    /// Next nets to search side by side: far apart if possible, so that they do not fight for the same space.
+    fn batch(&self, todo: &mut Vec<usize>, fill: bool) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let mut k = 0;
+        while k < todo.len().min(4 * BATCH) && out.len() < BATCH {
+            let a = &self.nets[todo[k]];
+            let apart = |b: &usize| {
+                let b = &self.nets[*b];
+                a.hi.x < b.lo.x || b.hi.x < a.lo.x || a.hi.y < b.lo.y || b.hi.y < a.lo.y
+            };
+            if out.iter().all(apart) {
+                out.push(todo.remove(k));
+            } else {
+                k += 1;
+            }
+        }
+        if fill {
+            let more = (BATCH - out.len()).min(todo.len());
+            out.extend(todo.drain(..more));
+        }
+        out
+    }
+    fn search(
+        &self,
+        nets: &[usize],
+        pool: &mut [Scratch],
+        mood: Mood,
+    ) -> Vec<Result<Wire, String>> {
+        let next = AtomicUsize::new(0);
+        let work = |s: &mut Scratch| {
+            let mut out = Vec::new();
+            while let Some(&x) = nets.get(next.fetch_add(1, Ordering::Relaxed)) {
+                out.push((x, self.wire(x, s, mood)));
+            }
+            out
+        };
+        let mut found = BTreeMap::new();
+        if nets.len() == 1 || pool.len() == 1 {
+            found.extend(pool.first_mut().map(work).unwrap_or_default());
+        } else {
+            std::thread::scope(|t| {
+                let threads: Vec<_> = pool
+                    .iter_mut()
+                    .take(nets.len())
+                    .map(|s| t.spawn(|| work(s)))
+                    .collect();
+                for h in threads {
+                    // A thread that died leaves its nets out; they are reported below.
+                    found.extend(h.join().unwrap_or_default());
+                }
+            });
+        }
+        let lost = || Err("the search stopped with an internal error".to_string());
+        nets.iter()
+            .map(|x| found.remove(x).unwrap_or_else(lost))
+            .collect()
+    }
+
+    /// Routes all nets; afterwards every wire is free of conflicts and the other nets have a reason.
+    pub fn run(&mut self, passes: u32, progress: &mut dyn FnMut(f32)) {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let bytes = self.history.len() * size_of::<Visit>();
+        let threads = cores.min(BATCH).min(400_000_000 / bytes.max(1)).max(1);
+        let mut pool: Vec<Scratch> = (0..threads).map(|_| Scratch::new(&self.rules)).collect();
+        let total = self.nets.len().max(1) as f32;
+        let mut done = 0.0f32;
+        let mut tell = |v: f32| {
+            done = done.max(v);
+            progress(done);
+        };
+        let ready = |r: &Self, x: &usize| r.nets[*x].fail.is_none();
+        let mut todo: Vec<usize> = (0..self.nets.len()).filter(|x| ready(self, x)).collect();
+        let mut share = 4u32;
+        // Fewest nets in conflict so far, and the pass that got there.
+        let mut best = (usize::MAX, 0);
+        for pass in 0..passes {
+            let first = todo.len().max(1) as f32;
+            while !todo.is_empty() && !self.cancel.is_cancelled() {
+                // Rivals in one batch would dodge each other's old place and meet again.
+                let mut batch = self.batch(&mut todo, first > 2.0 * BATCH as f32);
+                // Somebody else may have made way in the meantime.
+                batch.retain(|x| self.nets[*x].wire.is_none() || self.clash(*x));
+                let mood = Mood {
+                    share,
+                    strict: false,
+                    keep: true,
+                };
+                for (x, w) in batch.iter().zip(self.search(&batch, &mut pool, mood)) {
+                    match w {
+                        Ok(w) => self.put(*x, Some(w)),
+                        Err(e) => {
+                            self.put(*x, None);
+                            self.nets[*x].fail = Some(e);
+                        }
+                    }
+                }
+                let part = 1.0 - todo.len() as f32 / first;
+                tell(if pass == 0 {
+                    0.4 * part
+                } else {
+                    0.4 + 0.4 * (pass as f32 - 1.0 + part) / passes as f32
+                });
+            }
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            for x in 0..self.nets.len() {
+                let (nodes, holes) = self.conflicts(x);
+                if !nodes.is_empty() || holes > 0 {
+                    todo.push(x);
+                }
+                for j in nodes {
+                    self.history[j as usize] = self.history[j as usize].saturating_add(4);
+                }
+            }
+            tell(0.4 + 0.4 * (1.0 - todo.len() as f32 / total) * 0.9);
+            if todo.len() < best.0 {
+                best = (todo.len(), pass);
+            }
+            // What is left now is a few knots; `settle` unties those.
+            if pass >= best.1 + PATIENCE {
+                todo.clear();
+            }
+            if todo.is_empty() {
+                todo = self.cut_off();
+                if todo.is_empty() {
+                    break;
+                }
+            }
+            share = (share * 3 / 2 + 1).min(400);
+        }
+        self.settle(&mut pool);
+        tell(0.8);
+        self.tidy(&mut pool, &mut tell);
+    }
+    /// Takes out the nets whose pour the new tracks cut apart, and returns those that can be routed again.
+    fn cut_off(&mut self) -> Vec<usize> {
+        if self.poured.is_empty() {
+            return vec![];
+        }
+        let fills = self.fills_now();
+        let mut lost: Vec<usize> = (0..self.nets.len())
+            .filter(|&x| self.nets[x].wire.is_some() && !self.joined(x, &fills))
+            .collect();
+        if !lost.is_empty() {
+            self.set_fills(&fills);
+        }
+        lost.iter().for_each(|&x| self.put(x, None));
+        lost.retain(|&x| self.nets[x].fail.is_none());
+        lost
+    }
+    fn fills_now(&self) -> Vec<Fill> {
+        let mut fills = self.poured.to_vec();
+        let wires = self.nets.iter().filter_map(|n| n.wire.as_ref());
+        let shapes: Vec<Shape> = wires.flat_map(|w| wire_shapes(w, &self.g.cu)).collect();
+        cut_fills(&mut fills, &shapes, &Drc::new(&self.rules));
+        fills
+    }
+    /// Are all pads of the net connected through its copper and the pours?
+    fn joined(&self, x: usize, fills: &[Fill]) -> bool {
+        let net = &self.nets[x];
+        if !fills.iter().any(|f| f.net == *net.name) {
+            return true;
+        }
+        let mut shapes: Vec<Shape> = self
+            .fixed
+            .iter()
+            .filter(|s| s.net.as_ref() == Some(net.name))
+            .cloned()
+            .collect();
+        shapes.extend(net.wire.iter().flat_map(|w| wire_shapes(w, &self.g.cu)));
+        let (own, group, _) = groups(&shapes, fills, net.name);
+        pad_groups(&own, &group).len() < 2
+    }
+    /// Takes out nets until no conflict is left, then gives each a last try in the space that remains.
+    fn settle(&mut self, pool: &mut [Scratch]) {
+        let mut out: Vec<(usize, String)> = Vec::new();
+        while !self.cancel.is_cancelled() {
+            let score = |x: usize| {
+                let (nodes, holes) = self.conflicts(x);
+                (nodes.len() + 10 * holes, x)
+            };
+            let Some((1.., x)) = (0..self.nets.len()).map(score).max() else {
+                break;
+            };
+            let why = self.rivals(x);
+            self.put(x, None);
+            out.push((x, why));
+        }
+        for (x, why) in out.into_iter().rev() {
+            match self.search(&[x], pool, STRICT).pop() {
+                Some(Ok(w)) => self.put(x, Some(w)),
+                _ if self.make_way(x, pool) => {}
+                _ => self.nets[x].fail = Some(why),
+            }
+        }
+    }
+    /// Lays the net across others, takes those out and routes them the same way, until nobody is left out.
+    /// If that does not end soon, everything stays as it was.
+    fn make_way(&mut self, x: usize, pool: &mut [Scratch]) -> bool {
+        let mut before: BTreeMap<usize, Option<Wire>> = BTreeMap::new();
+        let mut queue = std::collections::VecDeque::from([x]);
+        let mood = Mood {
+            share: 100,
+            strict: false,
+            keep: true,
+        };
+        for _ in 0..self.budget.min(100) {
+            self.budget -= 1;
+            let Some(y) = queue.pop_front() else {
+                return true;
+            };
+            let Some(Ok(w)) = self.search(&[y], pool, mood).pop() else {
+                break;
+            };
+            before.entry(y).or_insert(None);
+            self.put(y, Some(w));
+            for j in self.conflicts(y).0 {
+                self.history[j as usize] = self.history[j as usize].saturating_add(10);
+            }
+            for z in 0..self.nets.len() {
+                if z != y && self.clash(z) {
+                    before.entry(z).or_insert_with(|| self.nets[z].wire.clone());
+                    self.put(z, None);
+                    queue.push_back(z);
+                }
+            }
+        }
+        if queue.is_empty() {
+            return true;
+        }
+        for &y in before.keys() {
+            self.put(y, None);
+        }
+        for (y, w) in before {
+            self.put(y, w);
+        }
+        false
+    }
+    fn rivals(&self, x: usize) -> String {
+        let (nodes, holes) = self.conflicts(x);
+        let class = self.nets[x].class;
+        let places: BTreeSet<u32> = nodes.into_iter().collect();
+        let vias: BTreeSet<u32> = (self.nets[x].wire.iter().filter(|_| holes > 0))
+            .flat_map(|w| {
+                w.branches
+                    .iter()
+                    .flat_map(|b| &b.holes)
+                    .map(|h| h + self.history.len() as u32)
+            })
+            .collect();
+        let near = |n: &&Net| {
+            let marks = n.wire.iter().flat_map(|w| &w.marks[class]);
+            marks
+                .into_iter()
+                .any(|m| (m.1 & 3 != 0 && places.contains(&m.0)) || vias.contains(&m.0))
+        };
+        let others = self
+            .nets
+            .iter()
+            .enumerate()
+            .filter(|n| n.0 != x)
+            .map(|n| n.1);
+        let names: Vec<&str> = others
+            .filter(near)
+            .map(|n| n.name.0.as_str())
+            .take(4)
+            .collect();
+        format!(
+            "no room left: the only way crosses the tracks of {}",
+            names.join(", ")
+        )
+    }
+    /// Routes each net once more in the space that is really free: detours and vias from the negotiation go away.
+    fn tidy(&mut self, pool: &mut [Scratch], tell: &mut dyn FnMut(f32)) {
+        let via = self.via_cost as f64 / 10.0 * self.g.cell as f64;
+        let price = |w: &Wire| {
+            let len = |t: &Track| match t.seg {
+                Seg::Line { a, b } | Seg::Arc { a, b, .. } => dist(a, b),
+            };
+            w.tracks().map(len).sum::<f64>() + via * w.vias().count() as f64
+        };
+        const ROUNDS: usize = 2;
+        for round in 0..ROUNDS {
+            let mut todo: Vec<usize> = (0..self.nets.len())
+                .filter(|x| self.nets[*x].wire.is_some())
+                .collect();
+            let all = todo.len().max(1) as f32;
+            while !todo.is_empty() && !self.cancel.is_cancelled() {
+                let batch = self.batch(&mut todo, true);
+                for (&x, w) in batch.iter().zip(self.search(&batch, pool, STRICT)) {
+                    let (Ok(new), Some(old)) = (w, self.nets[x].wire.clone()) else {
+                        continue;
+                    };
+                    if price(&new) > price(&old) - 1.0 {
+                        continue;
+                    }
+                    self.put(x, Some(new));
+                    if self.clash(x) {
+                        self.put(x, Some(old));
+                    }
+                }
+                let part = 1.0 - todo.len() as f32 / all;
+                tell(0.8 + 0.15 * (round as f32 + part) / ROUNDS as f32);
+            }
+        }
+        if self.cancel.is_cancelled() || self.poured.is_empty() {
+            return;
+        }
+        // The tracks have moved: nets whose pour is cut now get new tracks, and those may cut the next pour.
+        for last in (0..8).map(|round| round == 7) {
+            let lost = self.cut_off();
+            if lost.is_empty() {
+                break;
+            }
+            for x in lost {
+                match self.search(&[x], pool, STRICT).pop() {
+                    Some(Ok(w)) if !last => self.put(x, Some(w)),
+                    _ if !last && self.make_way(x, pool) => {}
+                    _ => {
+                        let why =
+                            "new tracks cut its zone apart; fill the zones and route it again";
+                        self.nets[x].fail = Some(why.into());
+                    }
+                }
+            }
+        }
+    }
+}
+/// Lower bound of the cost to a goal for blocks of `Blocks::SIDE` x `Blocks::SIDE` nodes.
+struct Blocks {
+    w: usize,
+    cost: Vec<u32>,
+}
+impl Blocks {
+    const SIDE: i64 = 8;
+    fn new(g: &Grid) -> Self {
+        let w = (g.w / Self::SIDE + 1) as usize;
+        let h = (g.h / Self::SIDE + 1) as usize;
+        Blocks {
+            w,
+            cost: vec![u32::MAX / 2; w * h],
+        }
+    }
+    fn goal(&mut self, (x, y): (i64, i64)) {
+        self.cost[(y / Self::SIDE) as usize * self.w + (x / Self::SIDE) as usize] = 0;
+    }
+    /// Two sweeps give the exact distance on an empty 45-degree grid.
+    fn spread(&mut self) {
+        let (w, h) = (self.w as i64, (self.cost.len() / self.w) as i64);
+        let side = Self::SIDE as u32;
+        let mut sweep = |dirs: [(i64, i64, u32); 4], back: bool| {
+            for k in 0..w * h {
+                let k = if back { w * h - 1 - k } else { k };
+                let (x, y) = (k % w, k / w);
+                for (dx, dy, step) in dirs {
+                    let (u, v) = (x + dx, y + dy);
+                    if u >= 0 && v >= 0 && u < w && v < h {
+                        let via = self.cost[(v * w + u) as usize] + step * side;
+                        self.cost[k as usize] = self.cost[k as usize].min(via);
+                    }
+                }
+            }
+        };
+        sweep([(-1, 0, 10), (0, -1, 10), (-1, -1, 14), (1, -1, 14)], false);
+        sweep([(1, 0, 10), (0, 1, 10), (1, 1, 14), (-1, 1, 14)], true);
+        // The goal may be at the near side of its block and the start at the far side of its own.
+        for c in &mut self.cost {
+            *c = c.saturating_sub(14 * side);
+        }
+    }
+    fn at(&self, (x, y): (i64, i64)) -> u32 {
+        self.cost[(y / Self::SIDE) as usize * self.w + (x / Self::SIDE) as usize]
+    }
+}
+/// Joins two parts with the branch `host` between them.
+fn join(parts: &mut Vec<Part>, a: usize, b: usize, host: u32, nodes: &[(u32, Pt)]) {
+    let old = if a == b {
+        Part::default()
+    } else {
+        std::mem::take(&mut parts[b])
+    };
+    let part = &mut parts[a];
+    part.pad |= old.pad;
+    part.nodes.extend(old.nodes);
+    part.nodes.extend(nodes.iter().map(|n| (n.0, n.1, host)));
+    part.fills.extend(old.fills);
+    part.hosts.extend(old.hosts);
+    part.hosts.push(host);
+    if a != b {
+        parts.remove(b);
+    }
+}
+fn scaled(cost: u32, g: &Grid) -> u32 {
+    (u64::from(cost) * 250_000 / g.cell as u64) as u32
+}
+fn wire_shapes(w: &Wire, cu: &[LayerId]) -> Vec<Shape> {
+    let tracks = w.tracks().filter_map(|t| match t.seg {
+        Seg::Line { a, b } => Some(track_shape(a, b, cu.iter().position(|l| *l == t.layer)?, t)),
+        Seg::Arc { .. } => None,
+    });
+    tracks
+        .chain(w.vias().flat_map(|v| via_shapes(v, cu)))
+        .collect()
+}
+/// Pads that lie closer than `FINE_PITCH` to another pad of their part: centre and the reach of a neck.
+pub(super) fn fine_pads(p: &Project) -> Vec<(Pt, f64)> {
+    let mut out = Vec::new();
+    for f in p.board.iter().flat_map(|b| b.footprints.values()) {
+        // In order of x, so that a part with thousands of pads stays quick.
+        let mut pads: Vec<&Pad> = f.footprint.pads.iter().collect();
+        pads.sort_by_key(|p| p.at);
+        let mut fine = vec![false; pads.len()];
+        for i in 0..pads.len() {
+            for j in i + 1..pads.len() {
+                if (pads[j].at.x - pads[i].at.x).0 as f64 > FINE_PITCH {
+                    break;
+                }
+                let d = dist(pads[i].at, pads[j].at);
+                if d > 0.0 && d <= FINE_PITCH {
+                    (fine[i], fine[j]) = (true, true);
+                }
+            }
+        }
+        for pad in pads.iter().zip(fine).filter(|x| x.1).map(|x| x.0) {
+            let r = (pad.size.x.0 as f64).hypot(pad.size.y.0 as f64) / 2.0 + 500_000.0;
+            out.push((place(pad.at, f.at, f.rot, f.back), r));
+        }
+    }
+    out
+}
+impl Class {
+    /// Places where a via would touch the shape.
+    fn beside(&self, g: &Grid, s: &Shape) -> Vec<usize> {
+        let radius = |i: usize| self.rules.via[g.ctx[i]].0.0 as f64 / 2.0;
+        let most = self
+            .rules
+            .via
+            .iter()
+            .map(|v| v.0.0 as f64 / 2.0)
+            .fold(0.0, f64::max);
+        let Some((lo, hi)) = bounds(s) else {
+            return vec![];
+        };
+        let near = |i: &usize| s.dist_seg(g.pt(*i), g.pt(*i)) < radius(*i);
+        g.window(lo, hi, s.r + most).filter(near).collect()
+    }
+    /// Clearance to the shape for copper at node `i`: the strictest of the rules at both places.
+    fn need(&self, g: &Grid, i: usize, sh: &Shape, table: usize) -> f64 {
+        let t = &self.needs[table];
+        let here = t[g.ctx[i]];
+        if t.len() == 1 {
+            return here;
+        }
+        let Some((lo, hi)) = bounds(sh) else {
+            return here;
+        };
+        let p = g.pt(i);
+        let (x, y) = (p.x.max(lo.x).min(hi.x).0, p.y.max(lo.y).min(hi.y).0);
+        let there = here.max(t[g.ctx[g.near(x, y)]]);
+        if sh.pad {
+            // DRC often reads the rule of a pad at its centre.
+            let mid = |a: Nm, b: Nm| a.0 / 2 + b.0 / 2;
+            return there.max(t[g.ctx[g.near(mid(lo.x, hi.x), mid(lo.y, hi.y))]]);
+        }
+        there
+    }
+    /// Calls `f` with the index and level bits of every place that the shape takes from this class.
+    fn raster(&self, g: &Grid, sh: &Shape, table: usize, f: &mut dyn FnMut(u32, u8)) {
+        let Some((lo, hi)) = bounds(sh) else {
+            return;
+        };
+        let (n, rules) = (g.plane(), &self.rules);
+        let radius = |v: Nm| v.0 as f64 / 2.0;
+        let size = rules.via.iter().map(|v| radius(v.0)).fold(0.0, f64::max);
+        let track = most(&rules.half) + SPARE.max(g.half_diag);
+        let clear = most(&self.needs[table]);
+        let reach = sh.r
+            + match sh.kind {
+                Kind::Hole if sh.layers.is_empty() => HOLE_GAP + size,
+                Kind::Hole => clear.max(HOLE_GAP) + size.max(track),
+                _ => clear + size.max(track),
+            };
+        let mut one = |i: usize| {
+            let p = g.pt(i);
+            let d = match sh.pts[..] {
+                [a] => (dist(p, a) - sh.r).max(0.0),
+                [a, b] => (dist_pt_seg(p, a, b) - sh.r).max(0.0),
+                _ => sh.dist_seg(p, p),
+            };
+            if d >= reach {
+                return;
+            }
+            let ctx = g.ctx[i];
+            let c = self.need(g, i, sh, table);
+            let bits = u8::from(d < (c + rules.half[ctx]).hypot(g.half_diag))
+                | u8::from(d < (c + rules.neck[ctx]).hypot(g.half_diag)) << NECK
+                | u8::from(d < c + rules.half[ctx] + SPARE) << ROOM;
+            if bits != 0 {
+                sh.layers.iter().for_each(|l| f((l * n + i) as u32, bits));
+            }
+            let via = rules.via[ctx];
+            let shut = match sh.kind {
+                Kind::Hole => HOLE_GAP + radius(via.1),
+                _ => c + radius(via.0),
+            };
+            if d < shut {
+                f((n * g.cu.len() + i) as u32, VIA_BIT);
+            }
+        };
+        if let ([a, b], true) = (&sh.pts[..], reach < MAX_MARGIN) {
+            // Row by row along the line: the box around a long diagonal is mostly empty.
+            let (a, b) = if a.y <= b.y { (a, b) } else { (b, a) };
+            let (dx, dy) = ((b.x - a.x).0 as f64, (b.y - a.y).0 as f64);
+            for row in g.rows(a.y, b.y, reach) {
+                let y = g.pt((row * g.w) as usize).y.0 as f64 - a.y.0 as f64;
+                let on = |v: f64| {
+                    a.x.0 as f64
+                        + if dy > 0.0 {
+                            (v / dy).clamp(0.0, 1.0) * dx
+                        } else {
+                            0.0
+                        }
+                };
+                let (mut p, mut q) = (on(y - reach), on(y + reach));
+                if dy == 0.0 {
+                    (p, q) = (a.x.0 as f64, b.x.0 as f64);
+                }
+                let at = |v: f64| Pt::new(v as i64, 0);
+                for col in g.cols(at(p.min(q)).x, at(p.max(q)).x, reach) {
+                    one((row * g.w + col) as usize);
+                }
+            }
+            return;
+        }
+        g.window(lo, hi, reach).for_each(&mut one);
+    }
+}

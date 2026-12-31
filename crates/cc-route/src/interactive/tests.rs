@@ -42,6 +42,7 @@ fn pad(p: &mut Project, n: &str, at: Pt, size: f64) {
     let b = brd(p);
     let id = b.footprints.len() as u128 + 1;
     let pad = Pad {
+        margin: Default::default(),
         number: "1".into(),
         at: Pt::default(),
         rot: Angle(0),
