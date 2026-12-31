@@ -63,6 +63,7 @@ fn pad(p: &mut Project, n: &str, at: Pt, size: f64) {
         back: false,
         locked: false,
         nets: [("1".to_string(), net(n))].into(),
+        not_fitted: false,
     };
     b.footprints.insert(FootprintId(id), f);
 }

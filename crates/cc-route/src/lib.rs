@@ -2,7 +2,9 @@
 use cc_drc::{Drc, art, bare_hole, drilled};
 use cc_geom::{cross, dist, dist_pt_seg, dist_seg_seg, in_ring, ops, place};
 mod auto;
+use auto::why;
 pub mod interactive;
+mod pairs;
 use cc_model::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -33,6 +35,17 @@ pub struct RouteResult {
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
     pub failed: Vec<(NetName, String)>,
+    /// The pins behind `failed`; what could be routed of these nets is in `tracks` and `vias`.
+    pub open: Vec<OpenPin>,
+    /// What the user must know about pairs and lengths.
+    pub messages: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct OpenPin {
+    pub net: NetName,
+    /// Designator and pad, as in `U1.7`.
+    pub pin: String,
+    pub why: String,
 }
 
 /// Grid steps, finest first; large boards and many net classes take a coarser one.
@@ -732,7 +745,6 @@ impl NetRules {
     }
 }
 
-type Routed = (Vec<Track>, Vec<Via>);
 /// Track being laid on one layer; it is split where the design rules change.
 struct Line<'a> {
     net: &'a NetName,
@@ -780,8 +792,11 @@ fn push_line(line: &mut Vec<Pt>, p: Pt) {
     line.push(p);
 }
 
-/// Copper of the routed nets, and the others with the reason.
-type Outcome<'a> = (BTreeMap<&'a NetName, Routed>, Vec<(NetName, String)>);
+/// One attempt: the copper, and the reason for each pad that stayed open.
+type Outcome<'a> = (
+    BTreeMap<&'a NetName, auto::Wire>,
+    BTreeMap<(NetName, Pt), String>,
+);
 
 /// The first of the grids that the board and its net classes fit on.
 fn pick_grid(
@@ -819,10 +834,14 @@ pub fn autoroute(
 ) -> RouteResult {
     let mut res = RouteResult::default();
     let mut pins: BTreeMap<NetName, Vec<Pt>> = BTreeMap::new();
+    let mut names: BTreeMap<Pt, String> = BTreeMap::new();
     for f in p.board.iter().flat_map(|b| b.footprints.values()) {
         for pad in &f.footprint.pads {
+            let at = place(pad.at, f.at, f.rot, f.back);
+            names
+                .entry(at)
+                .or_insert_with(|| format!("{}.{}", f.designator, pad.number));
             if let Some(n) = f.nets.get(&pad.number) {
-                let at = place(pad.at, f.at, f.rot, f.back);
                 pins.entry(n.clone()).or_default().push(at);
             }
         }
@@ -850,9 +869,42 @@ pub fn autoroute(
         .collect();
     cu.sort();
     cu.dedup();
+    let mut poured = fills(board, &cu);
+    let mut with_pairs = p.clone();
+    for (a, b) in pairs::find(p, &pins) {
+        let both = pins.contains_key(&a) && pins.contains_key(&b);
+        let laid = if both {
+            pairs::lay(&mut with_pairs, (&a, &b), &cu, c)
+        } else {
+            Err("only one of them is to be routed".into())
+        };
+        match laid {
+            Ok((tracks, note)) => {
+                res.messages.extend(note);
+                res.tracks.extend(tracks);
+            }
+            Err(why) => {
+                let (a, b) = (&a.0, &b.0);
+                let m = format!("{a} and {b} are routed as separate tracks, not as a pair: {why}");
+                res.messages.push(m);
+            }
+        }
+    }
+    let p = &with_pairs;
+    let Some(board) = &p.board else {
+        return res;
+    };
     let drc = Drc::new(p);
     let base = board_shapes(board, &cu);
-    let poured = fills(board, &cu);
+    if !res.tracks.is_empty() {
+        let at = |t: &Track| cu.iter().position(|l| *l == t.layer);
+        let one = |t: &Track| Some((flatten(&t.seg), at(t)?));
+        let new = res.tracks.iter().filter_map(|t| Some((one(t)?, t)));
+        let new: Vec<Shape> = new
+            .map(|((s, l), t)| track_shape(s[0], s[1], l, t))
+            .collect();
+        cut_fills(&mut poured, &new, &drc);
+    }
     // Nets with a pour last, short nets first; the seed shifts the order a little.
     let mut order: Vec<&NetName> = pins.keys().collect();
     order.sort_by_cached_key(|n| {
@@ -870,13 +922,23 @@ pub fn autoroute(
     } else {
         &[0]
     };
-    let mut best: Option<Outcome> = None;
+    let mut best: Option<((usize, usize), Outcome)> = None;
     let mut last = 0;
     for (k, from) in tries.iter().enumerate() {
         let g = match pick_grid(p, board, &cu, &CELLS[*from..], &drc, &order, c) {
             Ok(g) => g,
             Err(e) => {
-                res.failed.extend(pins.into_keys().map(|n| (n, e.clone())));
+                for (net, at) in pins {
+                    let pin = |p: &Pt| names.get(p).cloned();
+                    res.open
+                        .extend(at.iter().filter_map(pin).map(|pin| OpenPin {
+                            net: net.clone(),
+                            pin,
+                            why: e.clone(),
+                        }));
+                    res.failed.push((net, e.clone()));
+                }
+                res.tracks.clear();
                 return res;
             }
         };
@@ -890,31 +952,20 @@ pub fn autoroute(
         router.run(r.max_passes.max(1), &mut |v| {
             progress((k as f32 + v) * share)
         });
-        let (mut done, mut failed) = (BTreeMap::new(), Vec::new());
-        for n in router.nets {
-            match (n.fail, n.wire) {
-                (None, Some(w)) => {
-                    let copper = (w.tracks().cloned().collect(), w.vias().cloned().collect());
-                    done.insert(n.name, copper);
-                }
-                (why, _) => {
-                    let why = why.unwrap_or_else(|| "cancelled".into());
-                    failed.push((n.name.clone(), why));
-                }
-            }
-        }
-        let clean = failed.is_empty() || c.is_cancelled();
-        if best.as_ref().is_none_or(|b| failed.len() < b.1.len()) {
-            best = Some((done, failed));
+        let clean = router.nets.iter().all(auto::Net::whole) || c.is_cancelled();
+        let score = router.score();
+        if best.as_ref().is_none_or(|b| score < b.0) {
+            let why = router.explain(&names);
+            let done = (router.nets.into_iter()).filter_map(|n| Some((n.name, n.wire?)));
+            best = Some((score, (done.collect(), why)));
         }
         if clean {
             break;
         }
     }
-    let Some((mut done, failed)) = best else {
+    let Some((_, (mut done, mut why))) = best else {
         return res;
     };
-    res.failed.extend(failed);
 
     // DRC has the last word. Every finding is about one or two items, so dropping one net of each new finding is enough.
     let mut trial = p.clone();
@@ -923,18 +974,21 @@ pub fn autoroute(
         // The engine pours again after routing: the old fills do not count.
         b.zones.values_mut().for_each(|z| z.filled_at = None);
         let (mut free_track, mut free_via) = (0.., 0..);
-        for (&n, (ts, vs)) in &done {
-            for (k, t) in ts.iter().enumerate() {
+        let branches = done
+            .iter()
+            .flat_map(|(n, w)| w.branches.iter().enumerate().map(|b| (*n, b)));
+        for (n, (branch, copper)) in branches {
+            for (k, t) in copper.tracks.iter().enumerate() {
                 let id = free_track.find(|i| !b.tracks.contains_key(&TrackId(*i)));
                 let id = TrackId(id.unwrap_or_default());
                 b.tracks.insert(id, t.clone());
-                tracks.insert(id, (n, k));
+                tracks.insert(id, (n, branch, k));
             }
-            for v in vs {
+            for v in &copper.vias {
                 let id = free_via.find(|i| !b.vias.contains_key(&ViaId(*i)));
                 let id = ViaId(id.unwrap_or_default());
                 b.vias.insert(id, v.clone());
-                vias.insert(id, n);
+                vias.insert(id, (n, branch));
             }
         }
     }
@@ -946,19 +1000,20 @@ pub fn autoroute(
             let Some(b) = &mut trial.board else { break };
             let slim = f.subjects.iter().filter_map(|i| {
                 let Item::Track(id) = i else { return None };
-                let (n, k) = *tracks.get(id)?;
+                let (n, branch, k) = *tracks.get(id)?;
                 let t = b.tracks.get(id)?;
                 let Seg::Line { a, b } = t.seg else {
                     return None;
                 };
                 let mid = Pt::new((a.x + b.x).0 / 2, (a.y + b.y).0 / 2);
                 let least = neck(&drc.limits_for(Some(n), t.layer, mid));
-                (least < t.width).then_some((dist(a, b) as i64, *id, n, k, least))
+                (least < t.width).then_some((dist(a, b) as i64, *id, (n, branch, k), least))
             });
-            let Some((_, id, n, k, least)) = slim.min() else {
+            let Some((_, id, (n, branch, k), least)) = slim.min() else {
                 continue;
             };
-            let copy = done.get_mut(n).and_then(|d| d.0.get_mut(k));
+            let copy = done.get_mut(n).and_then(|w| w.branches.get_mut(branch));
+            let copy = copy.and_then(|b| b.tracks.get_mut(k));
             for t in b.tracks.get_mut(&id).into_iter().chain(copy) {
                 t.width = least;
             }
@@ -971,34 +1026,77 @@ pub fn autoroute(
     }
     if c.is_cancelled() {
         // The check is incomplete: nothing can be vouched for.
-        let nets = done.into_keys().map(|n| (n.clone(), "cancelled".into()));
+        let nets = pins.into_keys().map(|n| (n, "cancelled".into()));
         res.failed.extend(nets);
+        res.tracks.clear();
         return res;
     }
-    let mut dropped: BTreeMap<&NetName, String> = BTreeMap::new();
+    let mut dropped: BTreeMap<&NetName, (BTreeSet<usize>, String)> = BTreeMap::new();
+    let mut bad = Vec::new();
     for f in found {
-        let nets: BTreeSet<&NetName> = f
+        if pairs::RULES.contains(&f.code.as_str()) {
+            res.messages.push(f.message);
+            continue;
+        }
+        let ours: BTreeSet<(&NetName, usize)> = f
             .subjects
             .iter()
             .filter_map(|i| match i {
-                Item::Track(id) => tracks.get(id).map(|t| t.0),
+                Item::Track(id) => tracks.get(id).map(|t| (t.0, t.1)),
                 Item::Via(id) => vias.get(id).copied(),
                 _ => None,
             })
             .collect();
-        if let Some(n) = nets
-            .last()
-            .filter(|_| nets.iter().all(|n| !dropped.contains_key(n)))
-        {
-            dropped.insert(n, format!("DRC: {}", f.message));
+        bad.push((ours, f.message));
+    }
+    // First those that leave no choice: they may settle others too.
+    bad.sort_by_key(|b| b.0.len());
+    for (ours, message) in bad {
+        let gone = |b: &(&NetName, usize)| dropped.get(b.0).is_some_and(|d| d.0.contains(&b.1));
+        if let Some((n, branch)) = ours.last().filter(|_| !ours.iter().any(gone)) {
+            let why = || (BTreeSet::new(), format!("DRC: {message}"));
+            dropped.entry(n).or_insert_with(why).0.insert(*branch);
         }
     }
-    for (n, (ts, vs)) in done {
-        if let Some(why) = dropped.remove(n) {
+    for (n, (branches, _)) in &dropped {
+        done.entry(n).and_modify(|w| w.cut(branches));
+    }
+    let shapes: Vec<Shape> = done.values().flat_map(|w| w.shapes(&cu)).collect();
+    cut_fills(&mut poured, &shapes, &drc);
+    let all: Vec<Shape> = base.iter().cloned().chain(shapes).collect();
+    for (n, at) in &pins {
+        let open: Vec<Pt> = (why::islands(&all, &poured, n).into_iter())
+            .flatten()
+            .map(|p| p.0)
+            .collect();
+        let mut seen = BTreeSet::new();
+        for at in &open {
+            let why = why.remove(&(n.clone(), *at));
+            let why = why.or_else(|| dropped.get(n).map(|d| d.1.clone()));
+            let pin = names.get(at).cloned().unwrap_or_default();
+            if seen.insert(pin.clone()) {
+                res.open.push(OpenPin {
+                    net: n.clone(),
+                    pin,
+                    why: why.unwrap_or_else(|| "new tracks cut its zone apart".into()),
+                });
+            }
+        }
+        let first = res.open.len() - seen.len();
+        if let Some(o) = res.open.get(first) {
+            let why = match seen.len() {
+                k if k < at.len() => {
+                    format!("{k} of {} pins stay open, {}: {}", at.len(), o.pin, o.why)
+                }
+                _ => o.why.clone(),
+            };
             res.failed.push((n.clone(), why));
-        } else {
-            res.tracks.extend(ts);
-            res.vias.extend(vs);
+        }
+    }
+    for w in done.into_values() {
+        for b in w.branches {
+            res.tracks.extend(b.tracks);
+            res.vias.extend(b.vias);
         }
     }
     progress(1.0);
@@ -1063,6 +1161,7 @@ mod tests {
                     back: false,
                     locked: false,
                     nets: [("1".to_string(), NetName(net.to_string()))].into(),
+                    not_fitted: false,
                 },
             );
         }
@@ -1517,7 +1616,7 @@ mod tests {
         };
         rule(&mut p, Scope::Area(square(10.03, 0., 0.04, 10.)), far);
         let r = run(&p);
-        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
         assert_eq!(r.failed[0].0, NetName("A".into()));
         assert!(r.failed[0].1.starts_with("DRC: "), "{:?}", r.failed);
         assert!(
@@ -1581,6 +1680,7 @@ mod tests {
                 back: i % 15 == 7,
                 locked: false,
                 nets: Default::default(),
+                not_fitted: false,
             };
             b.footprints.insert(FootprintId(id), placed);
         }

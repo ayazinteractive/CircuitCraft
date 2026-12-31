@@ -65,7 +65,7 @@ fn length(s: &Seg) -> f64 {
 }
 
 /// What the design rules and the connectivity need; fills and artwork are left out for speed.
-fn strip(p: &Project) -> Result<Project, String> {
+pub(crate) fn strip(p: &Project) -> Result<Project, String> {
     let b = p.board.as_ref().ok_or("The project has no board")?;
     let bare = |f: &Placed| Placed {
         symbol: f.symbol,
@@ -103,6 +103,7 @@ fn strip(p: &Project) -> Result<Project, String> {
                 .map(|(k, z)| (*k, outline(z)))
                 .collect(),
             drawings: edges.map(|(k, d)| (*k, d.clone())).collect(),
+            dimensions: Vec::new(),
         }),
         classes: p.classes.clone(),
         rules: p.rules.clone(),

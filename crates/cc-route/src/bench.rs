@@ -95,6 +95,7 @@ impl Bench {
             back: false,
             locked: false,
             nets: own.map(|(l, n)| (l.0.clone(), net(n))).collect(),
+            not_fitted: false,
         };
         let b = self.p.board.as_mut().unwrap();
         b.footprints.insert(FootprintId(self.next), placed);
@@ -776,6 +777,42 @@ fn askew(r: &RouteResult) -> usize {
     };
     r.tracks.iter().filter(bad).count()
 }
+/// Corners between two tracks, and places where two tracks of a net meet at less than 90 degrees, both outside
+/// pads and vias.
+fn corners(p: &Project, r: &RouteResult) -> (usize, usize) {
+    let b = p.board.as_ref().unwrap();
+    let cu: Vec<LayerId> = b.layers.iter().map(|l| l.id).collect();
+    let pads: Vec<Shape> = board_shapes(b, &cu).into_iter().filter(|s| s.pad).collect();
+    let mut at: BTreeMap<(LayerId, Pt), Vec<(i64, i64)>> = BTreeMap::new();
+    for t in &r.tracks {
+        let e = flatten(&t.seg);
+        for (a, b) in [(e[0], e[1]), (e[1], e[0])] {
+            let way = ((b.x - a.x).0, (b.y - a.y).0);
+            at.entry((t.layer, a)).or_default().push(way);
+        }
+    }
+    at.retain(|(l, p), _| {
+        !r.vias.iter().any(|v| v.at == *p)
+            && !pads
+                .iter()
+                .any(|s| s.layers.iter().any(|i| cu[*i] == *l) && s.dist_seg(*p, *p) == 0.)
+    });
+    let dot = |a: &(i64, i64), b: &(i64, i64)| {
+        i128::from(a.0) * i128::from(b.0) + i128::from(a.1) * i128::from(b.1)
+    };
+    let turn = |v: &&Vec<(i64, i64)>| {
+        v.len() == 2 && {
+            let c =
+                i128::from(v[0].0) * i128::from(v[1].1) - i128::from(v[0].1) * i128::from(v[1].0);
+            c != 0
+        }
+    };
+    let sharp = |v: &&Vec<(i64, i64)>| (0..v.len()).any(|i| (0..i).any(|j| dot(&v[i], &v[j]) > 0));
+    (
+        at.values().filter(turn).count(),
+        at.values().filter(sharp).count(),
+    )
+}
 struct Score {
     failed: usize,
     /// Track length over the spanning tree length, for the routed nets without a pour.
@@ -812,15 +849,22 @@ fn measure(name: &str, p: &Project) -> Score {
     let bound = spanning(p, &ours);
     let ratio = len(false) / bound;
     println!(
-        "{name:<14} {}/{total} nets, {} vias, {} tracks, {:.0} mm ({:.0} on nets without a pour, MST {bound:.0}, ratio {ratio:.3}), {time:.2?}, {} new findings, {} askew",
+        "{name:<14} {}/{total} nets, {} vias, {} tracks, {:.0} mm ({:.0} on nets without a pour, MST {bound:.0}, ratio {ratio:.3}), {time:.2?}, {} new findings, {} askew, {:?} (corners, acute)",
         total - failed.len(),
         r.vias.len(),
         r.tracks.len(),
         len(true),
         len(false),
         new.len(),
-        askew(&r)
+        askew(&r),
+        corners(p, &r)
     );
+    for o in r.open.iter().take(6) {
+        println!("    {} {}: {}", o.net.0, o.pin, o.why);
+    }
+    for m in &r.messages {
+        println!("    {m}");
+    }
     for f in r.failed.iter().take(12) {
         println!("    {}: {}", f.0.0, f.1);
     }
@@ -1005,13 +1049,17 @@ fn large() -> Project {
 #[ignore = "slow without --release"]
 fn bench_large() {
     assert_eq!(measure("large", &large()).new, vec![]);
+    assert_eq!(measure("dense", &tests::dense()).new, vec![]);
+    assert_eq!(measure("usb pairs", &usb(0.2, None)).new, vec![]);
+    assert_eq!(measure("bga 0.5 mm", &hopeless()).new, vec![]);
 }
 #[test]
 #[ignore = "slow without --release"]
 fn cancel_is_quick() {
-    let p = mcu(&[F_CU, B_CU]);
     let mut worst = 0.0f64;
-    for ms in [1, 20, 50, 100, 200, 400, 600, 800, 1000, 1200, 1500] {
+    let boards = [mcu(&[F_CU, B_CU]), hopeless(), usb(0.2, None)];
+    let times = [1, 20, 50, 100, 200, 400, 600, 800, 1000, 1200, 1500];
+    for (p, ms) in boards.iter().flat_map(|p| times.map(|ms| (p, ms))) {
         let c = Cancel::default();
         let (d, start) = (c.clone(), Instant::now());
         let timer = std::thread::spawn(move || {
@@ -1019,7 +1067,7 @@ fn cancel_is_quick() {
             d.cancel();
             Instant::now()
         });
-        let r = autoroute(&p, &RouteRequest::default(), &mut |_| {}, &c);
+        let r = autoroute(p, &RouteRequest::default(), &mut |_| {}, &c);
         let end = Instant::now();
         let at = timer.join().unwrap();
         if end > at {
@@ -1029,7 +1077,7 @@ fn cancel_is_quick() {
         println!("cancel at {ms} ms, whole run {:.0?}", start.elapsed());
     }
     println!("longest wait after cancel: {worst:.1} ms");
-    assert!(worst < 100.0);
+    assert!(worst < 50.0);
 }
 #[test]
 #[ignore = "slow without --release"]
@@ -1039,4 +1087,211 @@ fn bench_all() {
         assert_eq!((s.failed, s.new), (0, vec![]), "{name}");
         assert!(s.ratio < 1.2, "{name}: {}", s.ratio);
     }
+}
+
+/// A BGA with 8 x 8 balls at 0.5 mm: nothing fits between its balls with these rules.
+fn hopeless() -> Project {
+    let limits = Limits {
+        clearance: Some(Nm::mm(0.1)),
+        width: Some((Nm::mm(0.1), Nm::mm(0.1), Nm::mm(3.))),
+        via: Some((Nm::mm(0.45), Nm::mm(0.2))),
+        ..Default::default()
+    };
+    let mut b = Bench::new(30., 24., &[F_CU, G1, P2, B_CU], limits);
+    let name = |i: usize| format!("S{i}");
+    let at = |i: usize| (i as f64 - 3.5) * 0.5;
+    let balls: Vec<Land> = (0..64)
+        .map(|i| (format!("{}", i + 1), at(i % 8), at(i / 8), 0.3, 0.3, None))
+        .collect();
+    let nets: Vec<String> = (0..64).map(name).collect();
+    let nets: Vec<&str> = nets.iter().map(String::as_str).collect();
+    b.put(&balls, (8., 10.), 0, &nets);
+    b.header((18., 3.), 4, &nets[..32]);
+    b.p
+}
+
+#[test]
+fn a_hopeless_bga_says_what_does_not_fit() {
+    let p = hopeless();
+    let r = tests::run(&p);
+    assert_eq!(tests::apply(&p, &r).1, vec![]);
+    // The outer balls get out, the inner ones do not.
+    let open: BTreeSet<&str> = r.open.iter().map(|o| o.net.0.as_str()).collect();
+    let inner = |i: usize| (1..7).contains(&(i % 8)) && (1..7).contains(&(i / 8));
+    for i in 0..32 {
+        let mine: Vec<_> = r
+            .open
+            .iter()
+            .filter(|o| o.net == net(&format!("S{i}")))
+            .collect();
+        assert_eq!(
+            open.contains(format!("S{i}").as_str()),
+            inner(i),
+            "S{i}: {mine:?}"
+        );
+    }
+    let one = r.open.iter().find(|o| o.pin == "X1.19").unwrap();
+    println!("{}", one.why);
+    assert!(
+        one.why
+            .contains("a 0.1 mm track with 0.1 mm clearance needs 0.3 mm"),
+        "{one:?}"
+    );
+    assert!(one.why.contains("are 0.2 mm apart"), "{one:?}");
+    assert!(
+        one.why
+            .contains("no via fits beside the pad: a 0.46 mm/0.2 mm via"),
+        "{one:?}"
+    );
+}
+/// A USB connector, a part on the way and a controller, with other nets around the pair.
+fn usb(gap: f64, length: Option<(Nm, Nm)>) -> Project {
+    let mut b = Bench::new(50., 30., &[F_CU, B_CU], Limits::default());
+    b.class(&["VBUS"], (0.2, 0.5, 3.));
+    let row = |n: usize| -> Vec<Land> {
+        (0..n)
+            .map(|i| (format!("{}", i + 1), 0., i as f64 * 0.5, 1.2, 0.3, None))
+            .collect()
+    };
+    b.put(&row(5), (4., 6.), 0, &["VBUS", "D_N", "D_P", "ID", "GND"]);
+    b.tiny((14., 12.), 0, "D_N", "DM");
+    b.tiny((14., 11.), 0, "D_P", "DP");
+    b.put(
+        &row(8),
+        (40., 20.),
+        0,
+        &["A", "B", "DM", "DP", "C", "GND", "VBUS", "ID"],
+    );
+    b.header((20., 25.), 4, &["A", "B", "C", "VBUS"]);
+    for (x, y) in [("D_N", "D_P"), ("DM", "DP")] {
+        let limits = Limits {
+            pair_gap: Some(Nm::mm(gap)),
+            length,
+            ..Default::default()
+        };
+        let id = RuleId(b.p.rules.len() as u128 + 1);
+        let scope = Scope::Pair(net(x), net(y));
+        b.p.rules.insert(
+            id,
+            Rule {
+                name: x.into(),
+                scope,
+                limits,
+            },
+        );
+    }
+    b.p
+}
+#[test]
+fn a_pair_is_routed_side_by_side() {
+    let p = usb(0.2, Some((Nm::mm(1.), Nm::mm(100.))));
+    let s = measure("usb", &p);
+    assert_eq!((s.failed, s.new), (0, vec![]));
+    let r = tests::run(&p);
+    assert_eq!(r.messages, Vec::<String>::new());
+    let again = tests::run(&p);
+    assert_eq!((&r.tracks, &r.vias), (&again.tracks, &again.vias));
+}
+#[test]
+fn the_shorter_track_of_a_pair_gets_a_meander() {
+    // The ways are 14.18 / 15.68 mm and 32.25 / 33.75 mm long.
+    let mut p = usb(0.2, Some((Nm::mm(33.2), Nm::mm(33.8))));
+    let first = p.rules.values_mut().find(|r| r.name == "D_N").unwrap();
+    first.limits.length = Some((Nm::mm(15.2), Nm::mm(15.8)));
+    let s = measure("usb, equal", &p);
+    assert_eq!((s.failed, s.new), (0, vec![]));
+}
+
+#[test]
+fn a_pair_far_from_the_origin_is_routed_the_same_way() {
+    let near = usb(0.2, None);
+    let by = Pt::new(1_000_000_000_000, -1_000_000_000_000);
+    let mut far = near.clone();
+    let b = far.board.as_mut().unwrap();
+    b.footprints.values_mut().for_each(|f| f.at = f.at + by);
+    if let DrawingKind::Poly(p) = &mut b.outline[0].kind {
+        p.outer.iter_mut().for_each(|p| *p = *p + by);
+    }
+    let (a, z) = (tests::run(&near), tests::run(&far));
+    assert_eq!((&a.failed, &a.messages), (&vec![], &vec![]));
+    assert_eq!((&z.failed, &z.messages), (&vec![], &vec![]));
+    assert_eq!(
+        (a.tracks.len(), a.vias.len()),
+        (z.tracks.len(), z.vias.len())
+    );
+    assert_eq!(tests::apply(&far, &z).1, vec![]);
+}
+/// Two pairs that no rule can serve: the pads of one end are on the other side of the board, or the gap is too narrow.
+#[test]
+fn a_pair_without_a_way_is_routed_as_two_tracks_and_says_so() {
+    let mut p = usb(0.2, None);
+    let b = p.board.as_mut().unwrap();
+    b.footprints.values_mut().next().unwrap().back = true;
+    let r = tests::run(&p);
+    assert!(r.failed.is_empty(), "{:?}", r.open);
+    let m = "D_N and D_P are routed as separate tracks, not as a pair: their ends are on different layers";
+    assert!(r.messages[0].starts_with(m), "{:?}", r.messages);
+    // By name, in a class with a gap.
+    let mut p = usb(0.2, None);
+    p.rules.retain(|_, r| !matches!(r.scope, Scope::Pair(..)));
+    assert_eq!(
+        pairs::find(&p, &[(net("DP"), vec![]), (net("DM"), vec![])].into()),
+        vec![]
+    );
+    let class = NetClass {
+        name: "usb".into(),
+        nets: vec![net("D_P"), net("D_N"), net("DP"), net("DM")],
+        limits: Limits {
+            pair_gap: Some(Nm::mm(0.2)),
+            ..Default::default()
+        },
+    };
+    p.classes.insert(ClassId(1), class);
+    let all = ["D_P", "D_N", "DP", "DM"].map(|n| (net(n), vec![])).into();
+    let want = vec![(net("DP"), net("DM")), (net("D_P"), net("D_N"))];
+    assert_eq!(pairs::find(&p, &all), want);
+}
+#[test]
+fn what_can_be_routed_of_a_net_is_routed() {
+    // The third pad of A stands in a fence on both layers.
+    let mut b = Bench::new(30., 20., &[F_CU, B_CU], Limits::default());
+    for x in [4., 10.] {
+        b.chip((x, 4.), 0, "A", "");
+    }
+    b.chip((22., 14.), 0, "A", "");
+    for (x, y, w, h) in [
+        (21.5, 11.6, 5., 0.5),
+        (21.5, 16.4, 5., 0.5),
+        (19., 14., 0.5, 5.),
+        (24., 14., 0.5, 5.),
+    ] {
+        b.put(
+            &[("1".into(), 0., 0., w, h, Some(0.3))],
+            (x, y),
+            0,
+            &["GND"],
+        );
+    }
+    let b = &mut b;
+    b.p.board
+        .as_mut()
+        .unwrap()
+        .footprints
+        .values_mut()
+        .skip(3)
+        .for_each(|f| {
+            f.nets.values_mut().for_each(|n| *n = net("W"));
+        });
+    let r = tests::run(&b.p);
+    let open: Vec<&str> = r
+        .open
+        .iter()
+        .filter(|o| o.net == net("A"))
+        .map(|o| o.pin.as_str())
+        .collect();
+    assert_eq!(open, ["X3.1"], "{:?}", r.open);
+    let a = r.failed.iter().find(|f| f.0 == net("A")).unwrap();
+    assert!(a.1.starts_with("1 of 3 pins stay open, X3.1: "), "{a:?}");
+    assert!(r.tracks.iter().any(|t| t.net == Some(net("A"))));
+    assert_eq!(tests::apply(&b.p, &r).1, vec![]);
 }
