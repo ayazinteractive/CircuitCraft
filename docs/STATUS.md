@@ -57,7 +57,7 @@ With KiCad 10.0.9 and ngspice 47 on macOS:
 
 One run may write 512 MB and use 2 GB of memory, all runs together 4 GB; a larger one stops and says what to change. When
 CircuitCraft ends, however that happens, its ngspice processes and temporary folders go too (on Windows the folders go at the
-next start). THD needs at least 5 periods for the Hanning, Hamming and Blackman windows and 10 for flat top.
+next start if PowerShell is blocked). THD needs at least 5 periods for the Hanning, Hamming and Blackman windows and 10 for flat top.
 
 ## Where things are kept
 
@@ -89,20 +89,21 @@ The file and terminal tools of the agent itself do not pass CircuitCraft's permi
 ## Remaining work
 
 1. The assistant panel has not been tried with a real ACP agent; see above.
-2. Windows and Linux have not been tried by hand, and their packages have never been built to the end.
+2. Windows, Linux and macOS packages are built and tried by GitHub: each starts, exports a board and shows its window.
+   Nobody has used the Windows and Linux ones by hand.
 3. On macOS a double click in Finder does not open a project: that needs `unsafe` code, which the project forbids so far.
-   The macOS package is signed ad hoc, not notarised.
-4. IPC-2581, ODB++ and panels have not been opened in a CAM program. A panel has no IPC-2581 or ODB++, and its distances to
-   cuts are typical values: compare them with your manufacturer's.
+   The macOS package is signed ad hoc, not notarized; the Windows package is not signed.
+4. IPC-2581, ODB++ and panels are compared with the Gerbers by readers of our own, but no CAM program has opened them.
+   The current schema of IPC-2581 could not be read. Distances to panel cuts are typical values: ask your manufacturer.
 5. The footprint wizard follows IPC-7351 from memory and public summaries and matches KiCad's footprints closely. Its
    numbers have not been checked against the standard.
 6. Altium's own files (`.SchDoc`, `.PcbDoc`, `.SchLib`, `.PcbLib`) are not read; go through KiCad's importer.
-7. No harnesses, rigid-flex, embedded parts, live stock and prices, or signal integrity.
-8. Channels differ only through a variant, and a channel cannot be turned into a sheet of its own.
-9. Unsaved drafts in the part editor are not in the recovery copies.
-10. A via is always covered with solder mask; tenting cannot be chosen for one via.
-11. LAPLACE and FREQ sources fail in ngspice itself; model cards with XSPICE parts are refused on purpose. No sweep over two
-    parameters.
-12. The autorouter lays a differential pair on one layer only, and before all other nets.
-13. KiCad judges a whole track where we judge the part inside a stricter area, so it can report a few places more.
-14. Colliding bodies in the 3D view are found by geometry only; overhang is measured from the box around the board.
+7. No rigid-flex, embedded parts, or live stock and prices.
+8. The last channel of a box cannot become a sheet of its own, and channels share one footprint and SPICE model.
+9. LAPLACE sources with delays or roots, and FREQ tables, are refused with the reason, for ngspice cannot run them.
+   Model cards with XSPICE parts are refused on purpose.
+10. The current limits follow a published fit of the IPC-2152 chart, not the standard. Crosstalk is right to about a factor
+    of 2. No eye diagram of a track, IBIS models or field solver.
+11. The router does not know "match within x mm", only lengths from and to.
+12. KiCad judges a whole track where we judge the part inside a stricter area; the note of the export names these areas.
+13. Parts dragged very often leave some short track pieces behind.

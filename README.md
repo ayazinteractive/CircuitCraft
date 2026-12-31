@@ -24,13 +24,16 @@
   footprint, its 3D model and, where you attach one, its SPICE model. Draw your own symbols, let the wizard
   make a footprint from the datasheet's dimensions, and keep both in libraries of your own.
 - **Schematic:** sheets inside sheets, one sheet drawn once and used for many channels, buses, parts in several units, design
-  variants, electrical rule checks, and a parts table that copies to and from a spreadsheet.
+  variants, signal harnesses, electrical rule checks, and a parts table that copies to and from a spreadsheet.
 - **Simulation:** operating point, transient, AC, DC sweep, noise and FFT on a real
-  [ngspice](https://ngspice.sourceforge.io/) engine, with parameter sweeps, Monte Carlo runs and saved measurements.
+  [ngspice](https://ngspice.sourceforge.io/) engine, with sweeps over one or two values, Monte Carlo runs, saved measurements, and a search for the value that
+  reaches a goal.
 - **PCB:** push routing, differential pairs, length tuning, zones, via stitching, teardrops, stackup with impedance, net
   classes and area rules, checked in the background as you work. Move a part and its tracks follow.
+- **Power and signals:** voltage drop and current in tracks, vias and zones, solved on the real copper, and estimates of
+  impedance, skew and crosstalk.
 - **Placement:** new parts arrive in groups that follow the schematic, and automatic placement gives you a starting point.
-- **Autorouter:** routes boards with fine-pitch parts such as an LQFP-64 completely. It can be cancelled, and nets it
+- **Autorouter:** routes boards with fine-pitch parts such as an LQFP-64 or a BGA-256 completely. It can be cancelled, and nets it
   cannot route are reported with the reason.
 - **3D view:** the finished board with the real bodies of its parts, drawn on the graphics card. Measure, and check heights and
   collisions.
@@ -49,9 +52,15 @@
 
 ## Getting started
 
-You need [Rust](https://rustup.rs). [ngspice](https://ngspice.sourceforge.io/) is needed for simulation, and the libraries
+The [user guide](docs/guide/README.md) explains everything step by step.
+
+Packages for macOS, Windows and Linux are built from every change: open the newest green run under
+[Build](https://github.com/ayazinteractive/CircuitCraft/actions/workflows/build.yml?query=branch%3Amain) and look for
+**Artifacts** (GitHub asks you to sign in). They are not signed, so your system warns at the first start.
+
+To build it yourself you need [Rust](https://rustup.rs). [ngspice](https://ngspice.sourceforge.io/) is needed for simulation, and the libraries
 of an installed [KiCad](https://www.kicad.org) give you thousands of parts; both are optional. CircuitCraft is developed on
-macOS with Apple silicon; the tests also run on Linux.
+macOS with Apple silicon; the tests also run on Linux and Windows.
 
 ```bash
 brew install ngspice
@@ -127,7 +136,7 @@ same ones.
 |---|---|
 | Foundation | `cc-geom` (integer nanometre geometry), `cc-model` (project and file format) |
 | Rules | `cc-net` (connectivity, ERC), `cc-drc` (design rules) |
-| Work | `cc-spice`, `cc-route`, `cc-pour`, `cc-kicad`, `cc-library`, `cc-step`, `cc-fab` |
+| Work | `cc-spice`, `cc-route`, `cc-pour`, `cc-kicad`, `cc-library`, `cc-step`, `cc-fab`, `cc-si` |
 | Commands | `cc-engine` (commands, undo, permissions), `cc-mcp`, `cc-agent` |
 | Interface | `cc-look`, `cc-ui`, `cc-canvas`, `cc-app` |
 
@@ -144,7 +153,8 @@ Design documents: [specification](docs/SPEC.md), [interface](docs/DESIGN.md), [c
 
 - A trial of the assistant panel with a real agent
 - Testing by hand on Windows and Linux
-- Altium's own file formats, rigid-flex, multi-channel design
+- Altium's own file formats, rigid-flex, live stock and prices
+- Signed packages
 
 The full list is in [`docs/STATUS.md`](docs/STATUS.md).
 

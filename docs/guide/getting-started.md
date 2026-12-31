@@ -2,7 +2,10 @@
 
 ## Install CircuitCraft
 
-If the [releases page](https://github.com/ayazinteractive/CircuitCraft/releases) has a package for your system:
+Take the package for your system from the [releases page](https://github.com/ayazinteractive/CircuitCraft/releases). If
+there is none yet, sign in to GitHub, open the newest green run under
+[Build](https://github.com/ayazinteractive/CircuitCraft/actions/workflows/build.yml?query=branch%3Amain), and look for
+*Artifacts*:
 
 | System | What to do |
 |---|---|

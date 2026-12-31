@@ -21,6 +21,12 @@ files.
 
 Most makers want the folder `gerber` as one ZIP file.
 
+A part that is not fitted gets no solder paste here. KiCad does plot paste for it, so the paste layers of the two
+programs differ on such a board.
+
+The answer of an export names older files of ours that are still in the folder. Delete them before you send it: a layer
+that the board no longer has would be made with the others.
+
 ## Before you order
 
 An error on a board costs money and weeks. Check these every time:
@@ -35,7 +41,8 @@ An error on a board costs money and weeks. Check these every time:
 5. *Polarity*: pin 1, diodes, electrolytic capacitors, and the order of the pins of transistors and connectors.
 6. *The parts list*: every part has a part number that you can buy, and its package fits the footprint.
 7. *Pick and place*: compare a few positions and rotations in the preview of the assembler. Assemblers count rotations
-   in different ways.
+   in different ways. Ours are those of KiCad: counterclockwise, seen from the top. A top part at 0 degrees lies as it is
+   drawn in the library. A bottom part at 0 degrees lies as if it was flipped over its top edge.
 8. *Mechanics*: hole positions and heights fit the enclosure.
 9. *The order form*: number of layers, thickness, copper weight and color match your **Layer stack**.
 

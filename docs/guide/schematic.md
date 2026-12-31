@@ -20,7 +20,7 @@
 4. A pin that stays open on purpose gets **No connect**.
 
 A bus is a wire named like `D[0..7]`. A wire that touches it and is named `D3` belongs to it. For signals with different
-names, define a harness: click an empty place, and under **Harnesses** enter a name such as `SPI` and its signals. A wire
+names, define a harness: click an empty place, open **Harnesses** and enter a name such as `SPI` and its signals. A wire
 named `FLASH{SPI}` then carries `FLASH.SCK` and the others.
 
 When you move a part, its wires follow. The program refuses a move that would join or cut a net.

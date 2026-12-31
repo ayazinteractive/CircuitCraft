@@ -53,6 +53,7 @@ Under **Repeat**, set **Runs** to:
 
 - **Sweep**: choose the part to **Vary**, then **From**, **To** and **Points**. The range starts around the present
   value. The temperature can be swept too, and **Vary a second value too** runs every pair of two values.
+  For a part with a model, **Parameter** varies one figure of the model, such as `BF` of a transistor.
 - **Monte Carlo**: each run gives every part a random value within its tolerance. A part takes it from its field
   `tolerance`, such as `1%`. Without one, resistors vary by 1 %, capacitors by 10 % and inductors by 20 %. The same
   **Seed** gives the same circuits again.

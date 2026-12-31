@@ -16,6 +16,7 @@ other than `cc-look`, `cc-ui`, `cc-canvas` and `cc-app` may depend on `egui`. `t
 | 3 | `cc-net` | Connectivity extraction, net names, ERC, ratsnest, schematic–board diff |
 | 3 | `cc-drc` | Clearance query and full DRC |
 | 4 | `cc-spice` | Netlist, ngspice process, rawfile, playback |
+| 4 | `cc-si` | Voltage drop and current of the copper, impedance, delay and crosstalk of nets |
 | 4 | `cc-route` | Interactive routing and autorouter |
 | 4 | `cc-pour` | Copper pour |
 | 4 | `cc-kicad` | Reading KiCad symbols, footprints and whole projects, writing `.kicad_pcb` |
