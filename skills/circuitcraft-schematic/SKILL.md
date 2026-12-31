@@ -72,6 +72,19 @@ call_command {"id": "net.rename", "params": {"sheet": "$load", "wire": "$in", "n
 call_command {"id": "erc.run"}
 ```
 
+The same circuit several times: `schematic.sheet_set {"sheet": "Load", "channels": 4}` turns one box into four channels, whose parts
+are called `R2_Load1` to `R2_Load4`. A port named `Repeat(in)` gives each channel its own net, the bus `in[1..4]`
+outside; any other port joins all of them. `channel.assign` gives one channel its own values, `board.copy_layout` copies the
+finished layout of one to the others.
+
+A bus is a wire named `D[0..7]`. `harness.set` groups different signals: a wire or port `FLASH{SPI}` then carries `FLASH.SCK` and so on.
+
+```
+call_command {"id": "harness.set", "params": {"name": "SPI", "members": ["SCK", "MOSI", "MISO", "CS"]}}
+call_command {"id": "schematic.sheet_set", "params": {"sheet": "$load", "channels": 2}}
+call_command {"id": "net.list"}
+```
+
 ## Installed libraries
 
 `library.search` also looks through the KiCad libraries on this computer; `installed_error` says why if it could not.
@@ -134,5 +147,10 @@ on `board.update_from_schematic`. `describe_command` shows every field.
 ```
 $sensor = call_command {"id": "library.part_save", "params": {"part": {"name": "Sensor", "prefix": "U", "pins": [{"number": "1", "name": "OUT", "at": {"x": 0, "y": 0}, "dir": 0, "kind": "Output"}], "drawings": [], "fields": {}}}}
 ```
+
+`library.footprint_wizard` makes a footprint from the dimensions in the datasheet. Give the tolerances as ranges, read `assumed` in
+the reply, and compare the pads with the land pattern of the datasheet: tell the user that you did, or that it is still to do.
+`library.check` judges a part. `library.create` and `library.store` keep it for other projects, `library.compare` and
+`library.update` bring later changes back.
 
 Next: `skill_reference {"skill": "checking"}`, then `{"skill": "pcb"}`.

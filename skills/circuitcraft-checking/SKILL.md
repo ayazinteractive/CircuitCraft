@@ -67,7 +67,30 @@ call_command {"id": "sim.deck", "params": {"analysis": "Op"}}
 Parts without a model are skipped, and `warnings` names them. `schematic.set_model` gives a part a model from text or a file; a
 source for `Ac` needs `AC 1`, for example `.subckt GEN P N`, `V1 P N DC 0 AC 1`, `.ends` on the input connector.
 
+`measure.set` keeps a figure in the project; every later run reports it. `sim.sweep` varies one part, `sim.monte_carlo` all of
+them within the field `tolerance` (else R 1 %, C 10 %, L 20 %). Judge a design by its worst run, not by the nominal one.
+`sim.set_analysis` stores the analysis that the window shows and that a run without one uses.
+
+```
+call_command {"id": "measure.set", "params": {"name": "Output", "kind": "max", "signal": "v(out)"}}
+call_command {"id": "sim.set_analysis", "params": {"analysis": {"Transient": {"step": 0.00001, "stop": 0.001, "start": 0}}}}
+call_command {"id": "sim.monte_carlo", "params": {"analysis": {"Transient": {"step": 0.00001, "stop": 0.001, "start": 0}}, "runs": 20, "seed": 1}}
+call_command {"id": "sim.sweep", "params": {"analysis": "Op", "vary": "R1", "from": 1000, "to": 10000, "points": 4}}
+```
+
 If ngspice is missing the call fails. Say so; do not estimate the result.
+
+## Currents and fast signals on the board
+
+`pi.set` says where current enters and leaves a net; `pi.drop` then solves its copper: the voltage at each load, and tracks and
+vias near their current limit. Set the ground net too, or the return path is not counted. `si.report` estimates impedance, delay,
+stubs and crosstalk with formulas: good for finding a mistake, not a proof.
+
+```
+call_command {"id": "pi.set", "params": {"net": "in", "sources": [{"pad": "V1.1", "volts": 5}], "loads": [{"pad": "R1.1", "amps": 0.1}]}}
+call_command {"id": "pi.drop"}
+call_command {"id": "si.report", "params": {"nets": ["out"]}}
+```
 
 ## Order of work
 

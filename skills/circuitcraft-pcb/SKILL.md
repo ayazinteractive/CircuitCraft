@@ -53,6 +53,16 @@ layout of one channel to the others, `board.dimension` draws a dimension that fo
 width, layer or drill of tracks and vias in place, `route.connected` lists the copper that touches one piece. `pour.thermal`
 puts vias under the exposed pad of a part. A reply with `stale_zones` asks for `pour.fill` before `check`.
 
+`board.hole` places a mounting hole, `board.outline_path` sets any shape with cut-outs, `board.finish` the solder mask, the pads and
+how vias are covered. `board.impedance` gives the width for a target impedance. After routing, `pour.stitch` joins ground zones with
+vias and `route.teardrops` widens tracks at pads; fill again afterwards.
+
+```
+call_command {"id": "board.hole", "params": {"at": {"x": 3000000, "y": 3000000}, "drill": 3200000}}
+call_command {"id": "board.impedance", "params": {"layer": 0, "width": 250000, "target": 50}}
+call_command {"id": "board.finish", "params": {"mask": "green", "pads": "gold"}}
+```
+
 `panel.auto` picks a panel for a largest size, `panel.check` judges it, and `export.all` then writes it into `panel/`.
 
 ## Rules before copper
@@ -99,7 +109,8 @@ call_command {"id": "export.kicad_pcb", "params": {"path": "out/board.kicad_pcb"
 call_command {"id": "project.save", "params": {"path": "out/project"}}
 ```
 
-`export.all` writes everything a manufacturer needs into one folder, and refuses while `check` is not `clean`.
+`export.all` writes everything a manufacturer needs into one folder, and refuses while `check` is not `clean`. Single files:
+`export.step`, `export.pdf`, `export.pick_place`, `export.ipc2581`, `export.odb` and `export.ipc356`.
 
 ```
 check {}
