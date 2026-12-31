@@ -28,6 +28,7 @@ cc-drc = { path = "crates/cc-drc" }
 cc-spice = { path = "crates/cc-spice" }
 cc-route = { path = "crates/cc-route" }
 cc-pour = { path = "crates/cc-pour" }
+cc-step = { path = "crates/cc-step" }
 cc-library = { path = "crates/cc-library" }
 cc-kicad = { path = "crates/cc-kicad" }
 cc-fab = { path = "crates/cc-fab" }

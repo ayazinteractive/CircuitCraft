@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 /// Folders that hold `.kicad_sym` files and `.pretty` folders. A single library may be listed too.
@@ -449,6 +449,55 @@ static SHARED: RwLock<Option<Arc<Index>>> = RwLock::new(None);
 pub fn shared() -> Option<Arc<Index>> {
     let index = SHARED.read().unwrap_or_else(|e| e.into_inner());
     index.clone()
+}
+/// The STEP file a footprint's model path means, with KiCad's path variables resolved. `None` if it is not installed.
+// shortcut: path variables from KiCad's own settings are not known here, only those of the environment and the
+// installed libraries; share `folders::variables` when users keep models elsewhere
+pub fn model_file(path: &str) -> Option<PathBuf> {
+    static FOLDERS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    let find = |path: PathBuf| {
+        // Many footprints name the VRML file that lies next to the STEP file.
+        let step = |e: &str| path.with_extension(e);
+        let known = path.extension().is_some_and(|e| {
+            ["step", "stp", "wrl"].contains(&e.to_string_lossy().to_lowercase().as_str())
+        });
+        let own = Some(path.clone()).filter(|p| {
+            p.extension()
+                .is_some_and(|e| !e.eq_ignore_ascii_case("wrl"))
+        });
+        let all = own.into_iter().chain([step("step"), step("stp")]);
+        all.filter(|p| known && p.is_absolute())
+            .find(|p| p.is_file())
+    };
+    let Some((name, rest)) = path.strip_prefix("${").and_then(|p| p.split_once('}')) else {
+        return find(PathBuf::from(path));
+    };
+    let rest = rest.trim_start_matches(['/', '\\']);
+    if let Some(dir) = std::env::var_os(name).filter(|_| name.starts_with("KI"))
+        && let Some(file) = find(PathBuf::from(dir).join(rest))
+    {
+        return Some(file);
+    }
+    let folders = FOLDERS.get_or_init(|| Folders::detect().footprints);
+    // Any version of the library will do: the project may come from another KiCad.
+    if name.ends_with("3DMODEL_DIR") || name == "KISYS3DMOD" {
+        let models = folders
+            .iter()
+            .filter_map(|f| Some(f.parent()?.join("3dmodels")));
+        models.into_iter().find_map(|d| find(d.join(rest)))
+    } else if name.ends_with("_3RD_PARTY") {
+        let own = |f: &PathBuf| {
+            f.ancestors()
+                .find(|a| a.ends_with("3rdparty"))
+                .map(Path::to_path_buf)
+        };
+        folders
+            .iter()
+            .filter_map(own)
+            .find_map(|d| find(d.join(rest)))
+    } else {
+        None
+    }
 }
 /// Builds or loads the shared index; blocks, so call it from a worker thread.
 /// Call it again with other folders to replace the index.

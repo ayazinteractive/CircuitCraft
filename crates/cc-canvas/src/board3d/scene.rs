@@ -1,6 +1,6 @@
 //! Turns the board into triangles and one flag texture per side.
-use super::bodies;
-use super::raster::{BOARD, COPPER, Mask, OPEN, Paint, SILK, Tri};
+use super::raster::{BOARD, COPPER, Mask, OPEN, Paint, Part, SILK, Tri};
+use super::{bodies, models};
 use cc_fab::font;
 use cc_geom::{dist, place};
 use cc_model::*;
@@ -22,14 +22,38 @@ pub struct Scene {
     pub tris: Vec<Tri>,
     /// The inner copper layers, only visible through a transparent board.
     pub inner: Vec<Tri>,
-    /// The triangles from here on are part bodies.
-    pub parts_from: usize,
     /// Front, back, then the inner copper layers from the top.
     pub masks: Vec<Mask>,
     /// Width, height and thickness in mm.
     pub size: [f32; 3],
+    /// Centre of the outline in board coordinates, nm.
+    mid: (f64, f64),
     /// Length of the board's diagonal in mm; 0 if there is nothing to draw.
     pub diagonal: f32,
+    pub notes: Vec<&'static str>,
+}
+impl Scene {
+    fn empty(notes: Vec<&'static str>) -> Self {
+        Scene {
+            tris: Vec::new(),
+            inner: Vec::new(),
+            masks: Vec::new(),
+            size: [0.0; 3],
+            mid: (0.0, 0.0),
+            diagonal: 0.0,
+            notes,
+        }
+    }
+    /// Board coordinates in nm to millimetres in the scene.
+    pub fn at(&self, p: (f64, f64)) -> [f64; 2] {
+        [(p.0 - self.mid.0) / 1e6, (self.mid.1 - p.1) / 1e6]
+    }
+}
+/// The parts on a board: simple shapes, and the bodies read from files.
+#[derive(Default)]
+pub struct Bodies {
+    pub simple: Vec<Tri>,
+    pub real: Vec<Part>,
     pub notes: Vec<&'static str>,
 }
 
@@ -201,8 +225,6 @@ fn close(mut edges: Vec<Edge>) -> Option<Vec<Edge>> {
 }
 
 pub(super) struct Builder {
-    /// Centre of the outline.
-    mid: (f64, f64),
     half: (f64, f64),
     /// Texels per nm.
     res: f64,
@@ -225,8 +247,7 @@ impl Builder {
         })
     }
     pub fn at(&self, p: Pt, z: f32) -> [f32; 3] {
-        let x = (p.x.0 as f64 - self.mid.0) / 1e6;
-        let y = (self.mid.1 - p.y.0 as f64) / 1e6;
+        let [x, y] = self.out.at((p.x.0 as f64, p.y.0 as f64));
         [x as f32, y as f32, z]
     }
     pub fn tri(&mut self, at: [[f32; 3]; 3], paint: Paint) {
@@ -255,7 +276,7 @@ impl Builder {
         self.quad(q, [[0.0; 2]; 4], paint);
     }
     fn paint(&mut self, side: usize, edges: impl IntoIterator<Item = Edge>, set: u8, clear: u8) {
-        let (mid, half, res) = (self.mid, self.half, self.res);
+        let (mid, half, res) = (self.out.mid, self.half, self.res);
         let t = |p: Pt| {
             (
                 (p.x.0 as f64 - mid.0 + half.0) * res,
@@ -330,15 +351,6 @@ pub(super) fn to_board(p: Pt, f: &Placed) -> Pt {
 }
 /// `texels` is the texture size along the longer side of the board.
 pub fn build(b: &Board, texels: usize) -> Scene {
-    let empty = |notes| Scene {
-        tris: Vec::new(),
-        inner: Vec::new(),
-        parts_from: 0,
-        masks: Vec::new(),
-        size: [0.0; 3],
-        diagonal: 0.0,
-        notes,
-    };
     let mut edges: Vec<Edge> = b.outline.iter().flat_map(|d| lines(&d.kind)).collect();
     edges.extend(
         b.drawings
@@ -354,14 +366,14 @@ pub fn build(b: &Board, texels: usize) -> Scene {
         );
     }
     let Some((lo, hi)) = bounds(edges.iter().flat_map(|e| [e.0, e.1])) else {
-        return empty(vec!["No board outline"]);
+        return Scene::empty(vec!["No board outline"]);
     };
     let Some(edges) = close(edges) else {
-        return empty(vec!["Board outline is not closed"]);
+        return Scene::empty(vec!["Board outline is not closed"]);
     };
     let (w, h) = (hi.x.0 as f64 - lo.x.0 as f64, hi.y.0 as f64 - lo.y.0 as f64);
     if w <= 0.0 || h <= 0.0 {
-        return empty(vec!["Board outline has no area"]);
+        return Scene::empty(vec!["Board outline has no area"]);
     }
     let res = texels as f64 / w.max(h);
     let size = |v: f64| ((v * res).ceil() as usize).clamp(1, texels.max(1));
@@ -370,13 +382,13 @@ pub fn build(b: &Board, texels: usize) -> Scene {
     let z = if sum > 0.0 { sum } else { DEFAULT_THICKNESS } as f32 / 2.0;
     let inner = inner_layers(b, z);
     let mut s = Builder {
-        mid: (lo.x.0 as f64 + w / 2.0, lo.y.0 as f64 + h / 2.0),
         half: (w / 2.0, h / 2.0),
         res,
         z,
         inner: inner.iter().map(|l| l.0).collect(),
         out: Scene {
             diagonal: (w.hypot(h) / 1e6) as f32,
+            mid: (lo.x.0 as f64 + w / 2.0, lo.y.0 as f64 + h / 2.0),
             masks: (0..2 + inner.len())
                 .map(|_| Mask {
                     width: tw,
@@ -385,7 +397,7 @@ pub fn build(b: &Board, texels: usize) -> Scene {
                 })
                 .collect(),
             size: [(w / 1e6) as f32, (h / 1e6) as f32, z * 2.0],
-            ..empty(Vec::new())
+            ..Scene::empty(Vec::new())
         },
     };
     let corners = [lo, Pt { x: hi.x, y: lo.y }, hi, Pt { x: lo.x, y: hi.y }];
@@ -520,16 +532,36 @@ pub fn build(b: &Board, texels: usize) -> Scene {
     for (ring, plated) in holes {
         s.hole(&ring, plated);
     }
-    s.out.parts_from = s.out.tris.len();
+    s.out
+}
+/// Real bodies where their files are read, simple ones for the others. Without a tolerance all are simple.
+pub fn bodies(b: &Board, scene: &Scene, tolerance: Option<f64>) -> Bodies {
+    let mut out = Bodies::default();
+    let mut s = Builder {
+        half: (0.0, 0.0),
+        res: 0.0,
+        z: scene.size[2] / 2.0,
+        inner: Vec::new(),
+        out: Scene {
+            mid: scene.mid,
+            ..Scene::empty(Vec::new())
+        },
+    };
     let yard = |l: LayerId| {
         b.layers
             .iter()
             .any(|x| x.id == l && x.kind == LayerKind::Courtyard)
     };
     for f in b.footprints.values() {
-        body(&mut s, f, yard);
+        let found = tolerance.map(|t| models::parts(f, scene, t, &mut out.real));
+        let (real, note) = found.unwrap_or_default();
+        out.notes.extend(note.filter(|n| !out.notes.contains(n)));
+        if !real {
+            body(&mut s, f, yard);
+        }
     }
-    s.out
+    out.simple = s.out.tris;
+    out
 }
 /// The inner copper layers from the top, and their height above the middle of the board.
 fn inner_layers(b: &Board, half: f32) -> Vec<(LayerId, f32)> {
@@ -703,6 +735,7 @@ mod tests {
             footprint: Footprint {
                 name: "MountingHole_3.2mm".into(),
                 pads: vec![Pad {
+                    margin: Default::default(),
                     number: "1".into(),
                     at: Pt::default(),
                     rot: Angle(0),
@@ -760,7 +793,8 @@ mod tests {
         };
         b.zones.insert(ZoneId(1), zone);
         let s = build(&b, 1000);
-        assert_eq!(s.parts_from, s.tris.len(), "a mounting hole has a body");
+        let none = |b: &Board, s: &Scene| super::bodies(b, s, None).simple.is_empty();
+        assert!(none(&b, &s), "a mounting hole has a body");
         let hits = [
             at(&s, 0, 2.0, 1.0),
             at(&s, 0, 2.0, 2.0),
@@ -778,11 +812,12 @@ mod tests {
         let f = b.footprints.get_mut(&FootprintId(1)).unwrap();
         f.symbol = Some(SymbolId(1));
         let s = build(&b, 1000);
-        assert!(s.parts_from < s.tris.len());
+        assert!(!none(&b, &s));
     }
     #[test]
     fn holes_pads_and_back_parts() {
         let pad = |x: f64, drill: Option<Drill>| Pad {
+            margin: Default::default(),
             number: "1".into(),
             at: Pt::mm(x, 0.0),
             rot: Angle(0),
@@ -833,7 +868,7 @@ mod tests {
                 [OPEN, BOARD | COPPER | OPEN]
             );
         }
-        let body = &s.tris[s.parts_from..];
+        let body = super::bodies(&b, &s, None).simple;
         let low = body
             .iter()
             .flat_map(|t| t.at)

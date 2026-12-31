@@ -1,12 +1,14 @@
 //! 3D picture of the board, drawn on the CPU into a texture.
 mod bodies;
+mod models;
 mod raster;
 mod scene;
 use cc_look::{EdaTokens, Tokens};
 use cc_model::Project;
 use egui::{Align2, Color32, FontId, PointerButton, Pos2, Rect, Stroke, vec2};
+pub use models::Locate;
 use raster::{COPPER, Camera, Colors, OPEN, SILK};
-use scene::Scene;
+use scene::{Bodies, Scene};
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -43,6 +45,12 @@ impl MaskColor {
 
 /// The note about areas that are not drawn because their fill is out of date.
 pub const STALE: &str = "Zone fill is stale";
+/// The note while files of real bodies are read.
+pub const LOADING: &str = "Loading 3D models";
+/// The note about parts whose real body is not installed or not readable.
+pub const MISSING: &str = "Some 3D models are missing, simple shapes are shown";
+/// From this many pixels per mm on, bodies are read with more detail.
+const CLOSE: f32 = 12.0;
 const TEXELS: (usize, usize) = (1024, 4096);
 
 #[derive(Clone, Debug)]
@@ -63,6 +71,8 @@ pub struct State {
     pub notes: Vec<&'static str>,
     /// Width, height and thickness of the board in mm; zero without a board.
     pub size: [f32; 3],
+    /// Finds the file of a 3D model; without it only simple shapes are drawn.
+    pub locate: Option<Locate>,
     cache: Cache,
 }
 impl Default for State {
@@ -78,6 +88,7 @@ impl Default for State {
             transparent: false,
             notes: Vec::new(),
             size: [0.0; 3],
+            locate: None,
             cache: Cache::default(),
         }
     }
@@ -100,6 +111,8 @@ struct Key {
 struct Cache {
     /// Holding the project keeps its address unique, so comparing pointers is safe.
     scene: Option<(Arc<Project>, usize, Arc<Scene>)>,
+    /// The parts, the version of the models and the tolerance they were built with.
+    bodies: Option<(u64, f64, Arc<Bodies>)>,
     frame: Option<(Key, egui::TextureHandle)>,
 }
 impl std::fmt::Debug for Cache {
@@ -142,12 +155,15 @@ fn colors(e: &EdaTokens, mask: MaskColor, transparent: bool) -> Colors {
 fn base(size: [f32; 2], s: &Scene) -> f32 {
     size[0].min(size[1]) / s.diagonal
 }
-fn visible(s: &Scene, parts: bool, inner: bool) -> impl Iterator<Item = raster::Tri> {
-    let end = if parts { s.tris.len() } else { s.parts_from };
+fn visible<'a>(
+    s: &'a Scene,
+    simple: &'a [raster::Tri],
+    inner: bool,
+) -> impl Iterator<Item = raster::Tri> {
     let inner = s.inner.iter().filter(move |_| inner);
-    s.tris[..end].iter().chain(inner).copied()
+    s.tris.iter().chain(simple).chain(inner).copied()
 }
-fn fit(s: &mut State, scene: &Scene, size: [f32; 2]) {
+fn fit(s: &mut State, scene: &Scene, bodies: &Bodies, size: [f32; 2]) {
     let cam = Camera {
         yaw: s.yaw,
         pitch: s.pitch,
@@ -155,7 +171,9 @@ fn fit(s: &mut State, scene: &Scene, size: [f32; 2]) {
         pan: [0.0; 2],
     };
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    for p in visible(scene, s.show_parts, false).flat_map(|t| t.at) {
+    let real = bodies.real.iter().flat_map(raster::Part::corners);
+    let all = visible(scene, &bodies.simple, false).flat_map(|t| t.at);
+    for p in all.chain(real) {
         let p = cam.turn(p);
         for k in 0..2 {
             (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
@@ -212,8 +230,33 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     let mut fresh = held.is_none();
     let (_, mut texels, mut scene) =
         held.unwrap_or_else(|| (p.clone(), TEXELS.0, Arc::new(scene::build(b, TEXELS.0))));
-    if s.notes != scene.notes || s.size != scene.size {
-        s.notes.clone_from(&scene.notes);
+    let paths = || {
+        let all = b.footprints.values().flat_map(|f| &f.footprint.models);
+        all.map(|m| m.path.as_str())
+    };
+    // The version is read first: a body that arrives meanwhile causes one more round, not a lost one.
+    let locate = s.locate;
+    let parts = |tolerance: f64| {
+        let version = models::version();
+        if let Some(locate) = locate {
+            let ctx = ui.ctx().clone();
+            models::request(paths(), locate, tolerance, move || ctx.request_repaint());
+        }
+        let known = locate.map(|_| tolerance);
+        (
+            version,
+            tolerance,
+            Arc::new(scene::bodies(b, &scene, known)),
+        )
+    };
+    let held = s.cache.bodies.take();
+    let tolerance = held.as_ref().map_or(models::COARSE, |h| h.1);
+    let held = held.filter(|h| !fresh && h.0 == models::version());
+    fresh |= held.is_none();
+    let mut bodies = held.unwrap_or_else(|| parts(tolerance));
+    let notes = [&scene.notes[..], &bodies.2.notes].concat();
+    if s.notes != notes || s.size != scene.size {
+        s.notes = notes;
         s.size = scene.size;
         // The bars around the picture were drawn before these were known.
         ui.ctx().request_repaint();
@@ -221,13 +264,14 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     if scene.diagonal <= 0.0 {
         s.cache = Cache {
             scene: Some((p.clone(), texels, scene)),
+            bodies: None,
             frame: None,
         };
         return;
     }
     let size = [r.width(), r.height()];
     if s.fit {
-        fit(s, &scene, size);
+        fit(s, &scene, &bodies.2, size);
     }
     let moving = navigate(ui, &resp, s, &scene);
 
@@ -242,6 +286,15 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
         scale: base(size, &scene) * s.zoom * ppp,
         pan: s.pan,
     };
+    let tolerance = if cam.scale < CLOSE {
+        models::COARSE
+    } else {
+        models::FINE
+    };
+    if tolerance != bodies.1 {
+        bodies = parts(tolerance);
+        fresh = true;
+    }
     // One texel per sample while the board fills the view; sharper when zoomed in.
     let want = (cam.scale * scene.diagonal * 2.0) as usize;
     let want = want.clamp(TEXELS.0, TEXELS.1).next_power_of_two();
@@ -259,8 +312,11 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     let texture = match s.cache.frame.take() {
         Some((k, t)) if k == key && !fresh => t,
         old => {
+            let none = Bodies::default();
+            let shown = if key.parts { &*bodies.2 } else { &none };
             let image = raster::render(
-                visible(&scene, key.parts, key.colors.clear > 0.0),
+                visible(&scene, &shown.simple, key.colors.clear > 0.0),
+                &shown.real,
                 &scene.masks,
                 &key.cam,
                 &key.colors,
@@ -282,6 +338,7 @@ pub fn show(ui: &mut egui::Ui, p: &Arc<Project>, s: &mut State) {
     compass(&painter, r, &key.cam, &Tokens::get(ui.ctx()));
     s.cache = Cache {
         scene: Some((p.clone(), texels, scene)),
+        bodies: Some(bodies),
         frame: Some((key, texture)),
     };
     if moving {
@@ -401,7 +458,8 @@ mod tests {
                 pan: [0.0; 2],
             };
             raster::render(
-                visible(&scene, false, false),
+                visible(&scene, &[], false),
+                &[],
                 &scene.masks,
                 &cam,
                 &c,
