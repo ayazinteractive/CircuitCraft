@@ -1,0 +1,998 @@
+//! Fabrication outputs. The Gerber/Excellon y axis points up; it is flipped only when writing.
+mod font;
+use cc_geom::{cross, place};
+use cc_model::*;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+const HAIRLINE: Nm = Nm(100_000);
+
+/// One Gerber layer: aperture table and drawing body.
+#[derive(Default)]
+struct Plot {
+    apertures: BTreeMap<String, usize>,
+    body: String,
+}
+/// In the 4.6 format, mm is exactly nanometres.
+fn xy(p: Pt) -> String {
+    format!("X{}Y{}", p.x.0, -p.y.0)
+}
+fn mm(v: Nm) -> String {
+    let a = v.0.unsigned_abs();
+    let sign = if v.0 < 0 { "-" } else { "" };
+    format!("{sign}{}.{:06}", a / 1_000_000, a % 1_000_000)
+}
+impl Plot {
+    fn line(&mut self, s: &str) {
+        self.body.push_str(s);
+        self.body.push('\n');
+    }
+    fn select(&mut self, def: String) {
+        let next = self.apertures.len() + 10;
+        let d = *self.apertures.entry(def).or_insert(next);
+        self.line(&format!("D{d}*"));
+    }
+    fn pen(&mut self, width: Nm) {
+        let w = if width.0 > 0 { width } else { HAIRLINE };
+        self.select(format!("C,{}", mm(w)));
+    }
+    fn region(&mut self, ring: &[Pt]) {
+        let Some(first) = ring.first().filter(|_| ring.len() > 2) else {
+            return;
+        };
+        self.line("G36*");
+        self.line(&format!("{}D02*\nG01*", xy(*first)));
+        for p in ring.iter().skip(1).chain([first]) {
+            self.line(&format!("{}D01*", xy(*p)));
+        }
+        self.line("G37*");
+    }
+    fn stroke(&mut self, seg: &Seg, width: Nm) {
+        self.pen(width);
+        let (a, b, arc) = match seg {
+            Seg::Line { a, b } => (*a, *b, None),
+            Seg::Arc { a, mid, b } => (
+                *a,
+                *b,
+                centre(*a, *mid, *b).map(|c| (c, cross(*a, *mid, *b) > 0)),
+            ),
+        };
+        self.line(&format!("{}D02*", xy(a)));
+        match arc {
+            None => self.line(&format!("G01*\n{}D01*", xy(b))),
+            Some((c, clockwise)) => {
+                let (g, d) = (if clockwise { "G02" } else { "G03" }, c - a);
+                self.line(&format!("{g}*\n{}I{}J{}D01*\nG01*", xy(b), d.x.0, -d.y.0));
+            }
+        }
+    }
+    fn ring(&mut self, ring: &[Pt], width: Nm) {
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            self.stroke(&Seg::Line { a: *a, b: *b }, width);
+        }
+    }
+    fn drawing(&mut self, d: &Drawing, edge: bool) {
+        match &d.kind {
+            DrawingKind::Seg(s) => self.stroke(s, d.width),
+            DrawingKind::Circle { c, r } if !edge && d.width.0 <= 0 => {
+                self.select(format!("C,{}", mm(Nm(r.0 * 2))));
+                self.line(&format!("{}D03*", xy(*c)));
+            }
+            DrawingKind::Circle { c, r } => {
+                let (l, r) = (*c - Pt { x: *r, y: Nm(0) }, *c + Pt { x: *r, y: Nm(0) });
+                let (up, down) = (
+                    *c - Pt {
+                        x: Nm(0),
+                        y: r.x - c.x,
+                    },
+                    *c + Pt {
+                        x: Nm(0),
+                        y: r.x - c.x,
+                    },
+                );
+                self.stroke(
+                    &Seg::Arc {
+                        a: l,
+                        mid: up,
+                        b: r,
+                    },
+                    d.width,
+                );
+                self.stroke(
+                    &Seg::Arc {
+                        a: r,
+                        mid: down,
+                        b: l,
+                    },
+                    d.width,
+                );
+            }
+            // Filled polygons are drawn first, with their holes, in `fills`.
+            DrawingKind::Poly(p) => {
+                if edge || d.width.0 > 0 {
+                    for ring in std::iter::once(&p.outer).chain(&p.holes) {
+                        self.ring(ring, d.width);
+                    }
+                }
+            }
+            // shortcut: only silkscreen text is drawn; add copper text once DRC and pours can see it.
+            DrawingKind::Text { .. } => self.line("G04 text not drawn: not on silkscreen*"),
+        }
+    }
+    /// Largest area first: an island inside a hole is drawn after the LPC that opens the hole.
+    fn fills(&mut self, mut polys: Vec<Poly>) {
+        polys.sort_by_key(|p| std::cmp::Reverse(area(&p.outer)));
+        for p in &polys {
+            self.region(&p.outer);
+            if !p.holes.is_empty() {
+                self.line("%LPC*%");
+                p.holes.iter().for_each(|h| self.region(h));
+                self.line("%LPD*%");
+            }
+        }
+    }
+    fn pad(&mut self, f: &Placed, pad: &Pad) {
+        let to_board = |p: Pt| place(place(p, pad.at, pad.rot, false), f.at, f.rot, f.back);
+        let at = to_board(Pt::default());
+        let straight =
+            (i64::from(f.rot.0) + i64::from(pad.rot.0)) % 90_000 == 0 && f.rot.0 % 90_000 == 0;
+        let corner = to_board(Pt::new(pad.size.x.0 / 2 * 2, pad.size.y.0 / 2 * 2)) - at;
+        let (w, h) = (Nm(corner.x.0.abs()), Nm(corner.y.0.abs()));
+        let round = pad.size.x == pad.size.y;
+        let code = match pad.shape {
+            PadShape::Round | PadShape::Oval if round => Some(format!("C,{}", mm(pad.size.x))),
+            PadShape::Round | PadShape::Oval if straight => Some(format!("O,{}X{}", mm(w), mm(h))),
+            PadShape::Rect if straight => Some(format!("R,{}X{}", mm(w), mm(h))),
+            _ => None,
+        };
+        if let Some(code) = code {
+            self.select(code);
+            self.line(&format!("{}D03*", xy(at)));
+        } else {
+            let ring: Vec<Pt> = outline(pad).into_iter().map(to_board).collect();
+            self.region(&ring);
+        }
+    }
+    fn finish(self, function: &str, negative: bool) -> Vec<u8> {
+        let polarity = if negative { "Negative" } else { "Positive" };
+        let mut out = format!(
+            "%TF.GenerationSoftware,CircuitCraft,cc-fab,{}*%\n%TF.SameCoordinates,Original*%\n%TF.FileFunction,{function}*%\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        if function != "Profile,NP" {
+            let _ = writeln!(out, "%TF.FilePolarity,{polarity}*%");
+        }
+        out.push_str("%FSLAX46Y46*%\n%MOMM*%\n%LPD*%\nG75*\nG01*\n");
+        let mut table: Vec<_> = self.apertures.into_iter().collect();
+        table.sort_by_key(|(_, d)| *d);
+        for (def, d) in table {
+            let _ = writeln!(out, "%ADD{d}{def}*%");
+        }
+        out.push_str(&self.body);
+        out.push_str("M02*\n");
+        out.into_bytes()
+    }
+}
+fn area(ring: &[Pt]) -> i128 {
+    let o = ring.first().copied().unwrap_or_default();
+    ring.windows(2)
+        .map(|w| cross(o, w[0], w[1]))
+        .sum::<i128>()
+        .abs()
+}
+fn centre(a: Pt, m: Pt, b: Pt) -> Option<Pt> {
+    let f = |p: Pt| ((p.x.0 - a.x.0) as f64, (p.y.0 - a.y.0) as f64);
+    let ((mx, my), (bx, by)) = (f(m), f(b));
+    let d = 2.0 * (mx * by - my * bx);
+    if d == 0.0 {
+        return None;
+    }
+    let (m2, b2) = (mx * mx + my * my, bx * bx + by * by);
+    let (x, y) = ((by * m2 - my * b2) / d, (mx * b2 - bx * m2) / d);
+    Some(a + Pt::new(x.round() as i64, y.round() as i64))
+}
+/// Local (unrotated) outline of the pad.
+fn outline(pad: &Pad) -> Vec<Pt> {
+    let (w, h) = (pad.size.x.0 / 2, pad.size.y.0 / 2);
+    let r = match &pad.shape {
+        PadShape::Polygon(p) => return p.clone(),
+        PadShape::Rect => 0,
+        PadShape::RoundRect { radius } => radius.0.clamp(0, w.min(h)),
+        PadShape::Round | PadShape::Oval => w.min(h),
+    };
+    if r == 0 {
+        return vec![
+            Pt::new(-w, -h),
+            Pt::new(w, -h),
+            Pt::new(w, h),
+            Pt::new(-w, h),
+        ];
+    }
+    let corners = [
+        (w - r, h - r),
+        (r - w, h - r),
+        (r - w, r - h),
+        (w - r, r - h),
+    ];
+    let mut out = Vec::new();
+    for (q, (cx, cy)) in corners.into_iter().enumerate() {
+        for i in 0..=8 {
+            let (s, c) = ((q * 8 + i) as f64 * std::f64::consts::PI / 16.0).sin_cos();
+            out.push(Pt::new(
+                cx + (r as f64 * c).round() as i64,
+                cy + (r as f64 * s).round() as i64,
+            ));
+        }
+    }
+    out.dedup();
+    out
+}
+/// For a footprint on the back, the layer moves to the opposite side.
+fn side(l: LayerId, back: bool, copper: &[LayerId]) -> LayerId {
+    if !back {
+        return l;
+    }
+    if let Some(i) = copper.iter().position(|c| *c == l) {
+        return copper[copper.len() - 1 - i];
+    }
+    match l {
+        F_CU => B_CU,
+        B_CU => F_CU,
+        F_MASK => B_MASK,
+        B_MASK => F_MASK,
+        F_SILK => B_SILK,
+        B_SILK => F_SILK,
+        F_PASTE => B_PASTE,
+        B_PASTE => F_PASTE,
+        other => other,
+    }
+}
+fn moved(d: &Drawing, f: &Placed) -> Drawing {
+    let t = |p: &Pt| place(*p, f.at, f.rot, f.back);
+    let ring = |r: &Vec<Pt>| r.iter().map(t).collect::<Vec<_>>();
+    let kind = match &d.kind {
+        DrawingKind::Seg(Seg::Line { a, b }) => DrawingKind::Seg(Seg::Line { a: t(a), b: t(b) }),
+        DrawingKind::Seg(Seg::Arc { a, mid, b }) => DrawingKind::Seg(Seg::Arc {
+            a: t(a),
+            mid: t(mid),
+            b: t(b),
+        }),
+        DrawingKind::Circle { c, r } => DrawingKind::Circle { c: t(c), r: *r },
+        DrawingKind::Poly(p) => DrawingKind::Poly(Poly {
+            outer: ring(&p.outer),
+            holes: p.holes.iter().map(ring).collect(),
+        }),
+        DrawingKind::Text {
+            at,
+            text,
+            height,
+            rot,
+        } => {
+            let turn = i64::from(rot.0) * if f.back { -1 } else { 1 };
+            let r = (i64::from(f.rot.0) + turn).rem_euclid(360_000) as i32;
+            // Text that ends up upside down is turned by half a turn.
+            let upside = (90_001..=270_000).contains(&r);
+            DrawingKind::Text {
+                at: t(at),
+                text: text.clone(),
+                height: *height,
+                rot: Angle(if upside { r - 180_000 } else { r }),
+            }
+        }
+    };
+    Drawing { kind, ..d.clone() }
+}
+/// Expands silkscreen text to lines; everything else stays as it is.
+fn draw_text(d: Drawing) -> Vec<Drawing> {
+    match &d.kind {
+        DrawingKind::Text {
+            at,
+            text,
+            height,
+            rot,
+        } if [F_SILK, B_SILK].contains(&d.layer) => {
+            let width = if d.width.0 > 0 {
+                d.width
+            } else {
+                Nm(height.0 / 100 * 15)
+            };
+            font::strokes(text, *at, *height, *rot, d.layer == B_SILK)
+                .into_iter()
+                .map(|s| Drawing {
+                    layer: d.layer,
+                    width,
+                    kind: DrawingKind::Seg(s),
+                })
+                .collect()
+        }
+        _ => vec![d],
+    }
+}
+/// The designator sits above the box of pads and silkscreen, in board axes and always horizontal.
+fn designator(f: &Placed) -> Drawing {
+    const HEIGHT: i64 = 1_000_000;
+    let mut pts: Vec<Pt> = Vec::new();
+    for pad in &f.footprint.pads {
+        let t = |p| place(place(p, pad.at, pad.rot, false), f.at, f.rot, f.back);
+        pts.extend(outline(pad).into_iter().map(t));
+    }
+    for d in &f.footprint.drawings {
+        if [F_SILK, B_SILK].contains(&d.layer) {
+            match moved(d, f).kind {
+                DrawingKind::Seg(Seg::Line { a, b }) => pts.extend([a, b]),
+                DrawingKind::Seg(Seg::Arc { a, mid, b }) => pts.extend([a, mid, b]),
+                DrawingKind::Circle { c, r } => {
+                    pts.extend([c - Pt { x: r, y: r }, c + Pt { x: r, y: r }])
+                }
+                DrawingKind::Poly(p) => pts.extend(p.outer),
+                DrawingKind::Text { .. } => {}
+            }
+        }
+    }
+    let x = |p: &Pt| p.x.0;
+    let left = pts.iter().map(x).min().unwrap_or(f.at.x.0);
+    let right = pts.iter().map(x).max().unwrap_or(f.at.x.0);
+    let top = pts.iter().map(|p| p.y.0).min().unwrap_or(f.at.y.0);
+    Drawing {
+        layer: if f.back { B_SILK } else { F_SILK },
+        width: Nm(HEIGHT / 100 * 15),
+        kind: DrawingKind::Text {
+            at: Pt::new(left + (right - left) / 2, top - HEIGHT),
+            text: f.designator.clone(),
+            height: Nm(HEIGHT),
+            rot: Angle(0),
+        },
+    }
+}
+/// Does the pad leave an opening on this mask or paste layer?
+fn opens(pad: &Pad, f: &Placed, layer: LayerId, copper: &[LayerId]) -> bool {
+    let on: Vec<LayerId> = pad
+        .layers
+        .iter()
+        .map(|l| side(*l, f.back, copper))
+        .collect();
+    let has = |set: &[LayerId]| on.iter().any(|l| set.contains(l));
+    // A pad that lists no technical layer is opened on the side where its copper is.
+    let (cu, explicit) = match layer {
+        F_MASK => (F_CU, has(&[F_MASK, B_MASK])),
+        B_MASK => (B_CU, has(&[F_MASK, B_MASK])),
+        F_PASTE | B_PASTE if pad.drill.is_some() => return false,
+        F_PASTE => (F_CU, has(&[F_MASK, B_MASK, F_PASTE, B_PASTE])),
+        B_PASTE => (B_CU, has(&[F_MASK, B_MASK, F_PASTE, B_PASTE])),
+        _ => return on.contains(&layer),
+    };
+    on.contains(&layer) || (!explicit && on.contains(&cu))
+}
+
+pub fn gerbers(p: &Project) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let b = p.board.as_ref().ok_or("project has no board")?;
+    let mut copper: Vec<LayerId> = b
+        .layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::Copper)
+        .map(|l| l.id)
+        .collect();
+    copper.sort();
+    copper.dedup();
+    if copper.is_empty() {
+        return Err("board has no copper layer".into());
+    }
+    for z in b.zones.values().filter(|z| !z.keepout) {
+        if z.filled_at.is_none() {
+            let net = z.net.as_ref().map_or("no net", |n| &n.0);
+            return Err(format!(
+                "zone fill is stale or empty ({net}): run pour.fill first"
+            ));
+        }
+    }
+    let zone_layers = b
+        .zones
+        .values()
+        .filter(|z| !z.keepout)
+        .flat_map(|z| &z.layers);
+    if let Some(l) = b
+        .tracks
+        .values()
+        .map(|t| &t.layer)
+        .chain(zone_layers)
+        .find(|l| !copper.contains(l))
+    {
+        return Err(format!(
+            "track or zone is on a copper layer the board does not have: {}",
+            l.0
+        ));
+    }
+
+    let mut drawings: Vec<Drawing> = b.drawings.values().cloned().collect();
+    for f in b.footprints.values() {
+        drawings.extend(f.footprint.drawings.iter().map(|d| {
+            let mut d = moved(d, f);
+            d.layer = side(d.layer, f.back, &copper);
+            d
+        }));
+        drawings.push(designator(f));
+    }
+    let drawings: Vec<Drawing> = drawings.into_iter().flat_map(draw_text).collect();
+    // The board edge is the `outline` list; it goes to the edge file whatever its layer field says.
+    let mut edges: Vec<Drawing> = b.outline.clone();
+    edges.extend(drawings.iter().filter(|d| d.layer == EDGE).cloned());
+    if edges.is_empty() {
+        return Err("board has no outline".into());
+    }
+
+    let mut out = Vec::new();
+    let n = copper.len();
+    let mut targets: Vec<(LayerId, String, String)> = copper
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let place = if i == 0 {
+                "Top"
+            } else if i + 1 == n {
+                "Bot"
+            } else {
+                "Inr"
+            };
+            (
+                *l,
+                format!("copper-L{}.gbr", i + 1),
+                format!("Copper,L{},{place}", i + 1),
+            )
+        })
+        .collect();
+    for (l, name, function) in [
+        (F_MASK, "mask-top.gbr", "Soldermask,Top"),
+        (B_MASK, "mask-bottom.gbr", "Soldermask,Bot"),
+        (F_SILK, "silk-top.gbr", "Legend,Top"),
+        (B_SILK, "silk-bottom.gbr", "Legend,Bot"),
+        (F_PASTE, "paste-top.gbr", "Paste,Top"),
+        (B_PASTE, "paste-bottom.gbr", "Paste,Bot"),
+    ] {
+        targets.push((l, name.into(), function.into()));
+    }
+    let rank = |l: LayerId| copper.iter().position(|c| *c == l);
+    for (layer, name, function) in targets {
+        let mut plot = Plot::default();
+        // Paste comes only from pads.
+        let paste = [F_PASTE, B_PASTE].contains(&layer);
+        let here = || drawings.iter().filter(|d| d.layer == layer && !paste);
+        let mut polys: Vec<Poly> = b
+            .zones
+            .values()
+            .filter(|z| !z.keepout)
+            .flat_map(|z| z.fill.get(&layer).into_iter().flatten().cloned())
+            .collect();
+        polys.extend(here().filter_map(|d| match &d.kind {
+            DrawingKind::Poly(p) => Some(p.clone()),
+            _ => None,
+        }));
+        plot.fills(polys);
+        here().for_each(|d| plot.drawing(d, false));
+        for t in b.tracks.values().filter(|t| t.layer == layer) {
+            plot.stroke(&t.seg, t.width);
+        }
+        for f in b.footprints.values() {
+            for pad in &f.footprint.pads {
+                if opens(pad, f, layer, &copper) {
+                    plot.pad(f, pad);
+                }
+            }
+        }
+        // Silkscreen is not printed on mask openings: the openings are cleared last.
+        if let Some(mask) = [(F_SILK, F_MASK), (B_SILK, B_MASK)]
+            .iter()
+            .find_map(|(silk, mask)| (*silk == layer).then_some(*mask))
+        {
+            plot.line("%LPC*%");
+            for f in b.footprints.values() {
+                for pad in f
+                    .footprint
+                    .pads
+                    .iter()
+                    .filter(|p| opens(p, f, mask, &copper))
+                {
+                    plot.pad(f, pad);
+                }
+            }
+            plot.line("%LPD*%");
+        }
+        if let Some(i) = rank(layer) {
+            for v in b.vias.values() {
+                let (from, to) = span(v, &copper)?;
+                if (from..=to).contains(&i) {
+                    plot.select(format!("C,{}", mm(v.size)));
+                    plot.line(&format!("{}D03*", xy(v.at)));
+                }
+            }
+        }
+        out.push((
+            name,
+            plot.finish(&function, function.starts_with("Soldermask")),
+        ));
+    }
+    let mut plot = Plot::default();
+    edges.iter().for_each(|d| plot.drawing(d, true));
+    out.push(("edge.gbr".into(), plot.finish("Profile,NP", false)));
+    out.extend(drills(b, &copper)?);
+    Ok(out)
+}
+fn span(v: &Via, copper: &[LayerId]) -> Result<(usize, usize), String> {
+    let at = |l: LayerId| {
+        copper.iter().position(|c| *c == l).ok_or(format!(
+            "via is on a layer the board does not have: {}",
+            l.0
+        ))
+    };
+    let (a, b) = (at(v.from)?, at(v.to)?);
+    Ok((a.min(b), a.max(b)))
+}
+type Tools = BTreeMap<Nm, Vec<(Pt, Pt)>>;
+fn drills(b: &Board, copper: &[LayerId]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let full = (0, copper.len() - 1);
+    // Both files are always written, even if empty: a missing file must differ from a board without holes.
+    let mut files: BTreeMap<(bool, usize, usize), Tools> = [true, false]
+        .map(|plated| ((plated, full.0, full.1), Tools::new()))
+        .into();
+    let mut add = |key, d: Nm, hole| -> Result<(), String> {
+        if d.0 <= 0 {
+            return Err("drill diameter is zero or negative".into());
+        }
+        files
+            .entry(key)
+            .or_default()
+            .entry(d)
+            .or_default()
+            .push(hole);
+        Ok(())
+    };
+    for v in b.vias.values() {
+        let (from, to) = span(v, copper)?;
+        add((true, from, to), v.drill, (v.at, v.at))?;
+    }
+    for f in b.footprints.values() {
+        for pad in &f.footprint.pads {
+            let Some(d) = &pad.drill else { continue };
+            let (w, h) = (d.size.x, d.size.y);
+            let tool = w.min(h);
+            let half = Pt {
+                x: Nm((w - tool).0 / 2),
+                y: Nm((h - tool).0 / 2),
+            };
+            let t = |p| place(place(p, pad.at, pad.rot, false), f.at, f.rot, f.back);
+            add(
+                (d.plated, full.0, full.1),
+                tool,
+                (t(Pt::default() - half), t(half)),
+            )?;
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|((plated, from, to), tools)| {
+            let (name, kind) = match (plated, (from, to) == full) {
+                (false, _) => ("drill-npth.drl".into(), "NPTH"),
+                (true, true) => ("drill-pth.drl".into(), "PTH"),
+                (true, false) => {
+                    let outer = from == full.0 || to == full.1;
+                    (
+                        format!("drill-pth-L{}-L{}.drl", from + 1, to + 1),
+                        if outer { "Blind" } else { "Buried" },
+                    )
+                }
+            };
+            let class = if plated { "Plated" } else { "NonPlated" };
+            let mut s = format!(
+                "M48\n; #@! TF.FileFunction,{class},{},{},{kind}\nFMAT,2\nMETRIC\n",
+                from + 1,
+                to + 1
+            );
+            for (i, d) in tools.keys().enumerate() {
+                let _ = writeln!(s, "T{}C{}", i + 1, mm(*d));
+            }
+            s.push_str("%\nG90\nG05\n");
+            let at = |p: Pt| format!("X{}Y{}", mm(p.x), mm(Nm(-p.y.0)));
+            for (i, holes) in tools.values().enumerate() {
+                let _ = writeln!(s, "T{}", i + 1);
+                for (a, b) in holes {
+                    let slot = if a == b {
+                        String::new()
+                    } else {
+                        format!("G85{}", at(*b))
+                    };
+                    let _ = writeln!(s, "{}{slot}", at(*a));
+                }
+            }
+            s.push_str("M30\n");
+            (name, s.into_bytes())
+        })
+        .collect())
+}
+
+/// Neutralises prefixes that spreadsheets read as formulas, and quotes the field.
+fn csv(s: &str) -> String {
+    let risky =
+        s.trim_start().starts_with(['=', '+', '-', '@']) || s.starts_with(['\t', '\r', '\n']);
+    let s = if risky { format!("'{s}") } else { s.to_owned() };
+    if s.contains([',', '"', '\n', '\r', ';']) || s.trim() != s {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+/// Puts R2 before R10.
+fn natural(d: &str) -> (String, u64, String) {
+    let head = d.trim_end_matches(|c: char| c.is_ascii_digit());
+    (head.into(), d[head.len()..].parse().unwrap_or(0), d.into())
+}
+pub fn bom_csv(p: &Project) -> String {
+    let mut groups: BTreeMap<(String, PartId), Vec<&str>> = BTreeMap::new();
+    for s in p.sheets.values().flat_map(|s| s.symbols.values()) {
+        let part = p.parts.get(&s.part);
+        // Power ports and ground are not purchased.
+        let virtual_part = part.is_some_and(|q| {
+            q.prefix.starts_with('#') || q.spice.as_ref().is_some_and(|m| m.nodes == ["0"])
+        });
+        if virtual_part || s.designator.starts_with('#') {
+            continue;
+        }
+        let value = s
+            .fields
+            .get("value")
+            .or_else(|| part.and_then(|q| q.fields.get("value")));
+        groups
+            .entry((value.cloned().unwrap_or_default(), s.part))
+            .or_default()
+            .push(&s.designator);
+    }
+    let mut rows: Vec<_> = groups.into_iter().collect();
+    for (_, d) in &mut rows {
+        d.sort_by_key(|d| natural(d));
+    }
+    rows.sort_by_key(|(_, d)| d.first().map(|d| natural(d)));
+    let mut out = String::from("Designators,Quantity,Value,Part,Footprint\r\n");
+    for ((value, id), d) in rows {
+        let part = p.parts.get(&id);
+        let name = part.map_or("", |q| &q.name);
+        let foot = part
+            .and_then(|q| q.footprint.as_ref())
+            .map_or("", |f| &f.name);
+        let _ = write!(
+            out,
+            "{},{},{},{},{}\r\n",
+            csv(&d.join(",")),
+            d.len(),
+            csv(&value),
+            csv(name),
+            csv(foot)
+        );
+    }
+    out
+}
+/// Coordinates use the same axes as Gerber (mm, y up).
+pub fn pick_place_csv(p: &Project) -> String {
+    let mut out = String::from("Designator,X (mm),Y (mm),Rotation,Side\r\n");
+    let mut parts: Vec<&Placed> = p.board.iter().flat_map(|b| b.footprints.values()).collect();
+    parts.sort_by_key(|f| natural(&f.designator));
+    for f in parts {
+        let rot = f64::from(f.rot.0.rem_euclid(360_000)) / 1000.0;
+        let face = if f.back { "bottom" } else { "top" };
+        let _ = write!(
+            out,
+            "{},{},{},{rot},{face}\r\n",
+            csv(&f.designator),
+            mm(f.at.x),
+            mm(Nm(-f.at.y.0))
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(a: f64, b: f64) -> Vec<Pt> {
+        vec![Pt::mm(a, a), Pt::mm(b, a), Pt::mm(b, b), Pt::mm(a, b)]
+    }
+    fn board() -> Project {
+        let pad = |shape, x, drill: Option<Drill>, layers: &[LayerId]| Pad {
+            number: "1".into(),
+            at: Pt::mm(x, 0.0),
+            rot: Angle(0),
+            size: Pt::mm(2.0, 1.0),
+            shape,
+            drill,
+            layers: layers.to_vec(),
+        };
+        let slot = Drill {
+            size: Pt::mm(1.0, 0.5),
+            plated: true,
+        };
+        let npth = Drill {
+            size: Pt::mm(0.8, 0.8),
+            plated: false,
+        };
+        let placed = |rot, back| Placed {
+            symbol: None,
+            designator: if back { "U10" } else { "U2" }.into(),
+            footprint: Footprint {
+                pads: vec![
+                    pad(PadShape::Rect, 1.0, None, &[F_CU]),
+                    pad(PadShape::Oval, 4.0, Some(slot.clone()), &[F_CU, B_CU]),
+                    pad(PadShape::Round, 7.0, Some(npth.clone()), &[]),
+                ],
+                ..Default::default()
+            },
+            at: Pt::mm(10.0, 5.0),
+            rot: Angle(rot),
+            back,
+            locked: false,
+            nets: BTreeMap::new(),
+        };
+        let layer = |id, kind| Layer {
+            id,
+            name: "../x".into(),
+            kind,
+            thickness: Nm(0),
+            epsilon_r: None,
+        };
+        let edge = DrawingKind::Poly(Poly {
+            outer: square(0.0, 20.0),
+            holes: vec![],
+        });
+        let mut b = Board {
+            layers: vec![
+                layer(B_CU, LayerKind::Copper),
+                layer(LayerId(1), LayerKind::Copper),
+                layer(F_CU, LayerKind::Copper),
+            ],
+            outline: vec![Drawing {
+                layer: EDGE,
+                width: Nm(0),
+                kind: edge,
+            }],
+            ..Default::default()
+        };
+        b.footprints.insert(FootprintId(1), placed(90_000, false));
+        b.footprints.insert(FootprintId(2), placed(45_000, true));
+        let via = |to| Via {
+            net: None,
+            at: Pt::mm(3.0, 4.0),
+            size: Nm::mm(0.6),
+            drill: Nm::mm(0.3),
+            from: F_CU,
+            to,
+            locked: false,
+        };
+        b.vias.insert(ViaId(1), via(B_CU));
+        b.vias.insert(ViaId(2), via(LayerId(1)));
+        let arc = Seg::Arc {
+            a: Pt::mm(0.0, 0.0),
+            mid: Pt::mm(1.0, -1.0),
+            b: Pt::mm(2.0, 0.0),
+        };
+        b.tracks.insert(
+            TrackId(1),
+            Track {
+                net: None,
+                layer: F_CU,
+                width: Nm::mm(0.25),
+                seg: arc,
+                locked: false,
+            },
+        );
+        // The island comes first on purpose: when written it must move after the LPC of the hole.
+        let fill = vec![
+            Poly {
+                outer: square(8.0, 9.0),
+                holes: vec![],
+            },
+            Poly {
+                outer: square(1.0, 19.0),
+                holes: vec![square(7.0, 10.0)],
+            },
+        ];
+        b.zones.insert(
+            ZoneId(1),
+            Zone {
+                net: Some(NetName("0".into())),
+                layers: vec![B_CU],
+                outline: square(1.0, 19.0),
+                priority: 0,
+                keepout: false,
+                fill: [(B_CU, fill)].into(),
+                filled_at: Some(1),
+            },
+        );
+        Project {
+            board: Some(b),
+            ..Default::default()
+        }
+    }
+    fn file(p: &Project, name: &str) -> String {
+        let files = gerbers(p).unwrap();
+        let f = files.into_iter().find(|f| f.0 == name).unwrap();
+        String::from_utf8(f.1).unwrap()
+    }
+    #[test]
+    fn copper_flips_y_and_uses_apertures() {
+        let top = file(&board(), "copper-L1.gbr");
+        for want in [
+            "%FSLAX46Y46*%",
+            "%MOMM*%",
+            "%TF.FileFunction,Copper,L1,Top*%",
+            "R,1.000000X2.000000*%",
+            "O,1.000000X2.000000*%",
+            "C,0.600000*%",
+            // 90 degrees counterclockwise: the pad moves up on screen, y is -5+1.
+            "X10000000Y-4000000D03*",
+            "X3000000Y-4000000D03*",
+            // An arc from left to right over the top is clockwise.
+            "G02*\nX2000000Y0I1000000J0D01*",
+        ] {
+            assert!(top.contains(want), "{want}\n{top}");
+        }
+        assert!(top.ends_with("M02*\n"));
+    }
+    #[test]
+    fn back_pads_are_regions_and_islands_follow_holes() {
+        let bottom = file(&board(), "copper-L3.gbr");
+        assert!(bottom.contains("Copper,L3,Bot"));
+        let hole = bottom.find("X7000000Y-7000000D02*").unwrap();
+        let island = bottom.find("X8000000Y-8000000D02*").unwrap();
+        assert!(bottom.find("%LPC*%").unwrap() < hole && hole < island);
+        assert_eq!(bottom.matches("G36*").count(), 5); // fill, hole, island, two rotated pads
+        assert!(file(&board(), "mask-bottom.gbr").contains("Negative"));
+        assert_eq!(file(&board(), "mask-bottom.gbr").matches("G36*").count(), 2);
+        assert!(file(&board(), "edge.gbr").contains("X20000000Y-20000000D01*"));
+    }
+    #[test]
+    fn drills_split_by_plating_and_span() {
+        let pth = file(&board(), "drill-pth.drl");
+        assert!(pth.contains("METRIC\nT1C0.300000\nT2C0.500000\n%"), "{pth}");
+        assert!(pth.contains("X3.000000Y-4.000000\n"));
+        assert!(
+            pth.contains("X10.000000Y-1.250000G85X10.000000Y-0.750000"),
+            "{pth}"
+        );
+        assert!(file(&board(), "drill-npth.drl").contains("NonPlated,1,3,NPTH"));
+        assert!(file(&board(), "drill-pth-L1-L2.drl").contains("Plated,1,2,Blind"));
+    }
+    #[test]
+    fn each_layer_gets_its_own_fill() {
+        let mut p = board();
+        for z in p.board.as_mut().unwrap().zones.values_mut() {
+            let poly = |a| Poly {
+                outer: square(a, 18.0),
+                holes: vec![],
+            };
+            z.layers = vec![F_CU, B_CU];
+            z.fill = [(F_CU, vec![poly(2.5)]), (B_CU, vec![poly(3.5)])].into();
+        }
+        let (top, bottom) = (file(&p, "copper-L1.gbr"), file(&p, "copper-L3.gbr"));
+        let (f, b) = ("X2500000Y-2500000D02*", "X3500000Y-3500000D02*");
+        assert!(top.contains(f) && !top.contains(b));
+        assert!(bottom.contains(b) && !bottom.contains(f));
+        assert!(!file(&p, "copper-L2.gbr").contains("G36*"));
+    }
+    #[test]
+    fn paste_is_smd_only() {
+        // Of the three pads only the one without a hole; the back one is a region because it is rotated 45 degrees.
+        let (top, bottom) = (
+            file(&board(), "paste-top.gbr"),
+            file(&board(), "paste-bottom.gbr"),
+        );
+        assert!(top.contains("TF.FileFunction,Paste,Top*") && bottom.contains("Paste,Bot*"));
+        assert_eq!(
+            (top.matches("D03*").count(), top.matches("G36*").count()),
+            (1, 0)
+        );
+        assert!(top.contains("R,1.000000X2.000000*%"));
+        assert_eq!(
+            (
+                bottom.matches("D03*").count(),
+                bottom.matches("G36*").count()
+            ),
+            (0, 1)
+        );
+    }
+    #[test]
+    fn silk_text_faces_its_side_and_clears_pads() {
+        let l = |mirror| font::strokes("L", Pt::default(), Nm(6_000_000), Angle(0), mirror);
+        let line = |a: (f64, f64), b: (f64, f64)| Seg::Line {
+            a: Pt::mm(a.0, a.1),
+            b: Pt::mm(b.0, b.1),
+        };
+        assert_eq!(
+            l(false),
+            [line((-2., -3.), (-2., 3.)), line((-2., 3.), (2., 3.))]
+        );
+        assert_eq!(
+            l(true),
+            [line((2., -3.), (2., 3.)), line((2., 3.), (-2., 3.))]
+        );
+        assert_eq!(
+            font::strokes("\u{3a9}", Pt::default(), Nm(6), Angle(0), false).len(),
+            4
+        );
+        for name in ["silk-top.gbr", "silk-bottom.gbr"] {
+            let silk = file(&board(), name);
+            let clear = silk.find("%LPC*%").unwrap();
+            assert!(silk[..clear].contains("D01*") && silk[clear..].contains("D03*"));
+        }
+        let mut p = board();
+        let f = p
+            .board
+            .as_mut()
+            .unwrap()
+            .footprints
+            .get_mut(&FootprintId(1))
+            .unwrap();
+        f.rot = Angle(180_000);
+        let text = Drawing {
+            layer: F_SILK,
+            width: Nm(0),
+            kind: DrawingKind::Text {
+                at: Pt::mm(1.0, 0.0),
+                text: "A".into(),
+                height: Nm::mm(1.0),
+                rot: Angle(0),
+            },
+        };
+        let DrawingKind::Text { at, rot, .. } = moved(&text, f).kind else {
+            panic!()
+        };
+        assert_eq!((at, rot), (Pt::mm(9.0, 5.0), Angle(0)));
+    }
+    #[test]
+    fn stale_zone_is_an_error() {
+        let mut p = board();
+        for z in p.board.as_mut().unwrap().zones.values_mut() {
+            z.filled_at = None;
+        }
+        assert!(gerbers(&p).is_err());
+        assert!(gerbers(&Project::default()).is_err());
+    }
+    #[test]
+    fn csv_groups_sorts_and_escapes() {
+        let mut p = board();
+        assert!(
+            pick_place_csv(&p).ends_with(
+                "U2,10.000000,-5.000000,90,top\r\nU10,10.000000,-5.000000,45,bottom\r\n"
+            )
+        );
+        p.parts.insert(
+            PartId(1),
+            Part {
+                name: "R, \"thin\"".into(),
+                ..Default::default()
+            },
+        );
+        let mut sheet = Sheet::default();
+        for (i, (d, v)) in [("R10", "1k"), ("R2", "1k"), ("R3", "=1+1")]
+            .into_iter()
+            .enumerate()
+        {
+            let fields = [("value".to_string(), v.to_string())].into();
+            sheet.symbols.insert(
+                SymbolId(i as u128),
+                Symbol {
+                    part: PartId(1),
+                    designator: d.into(),
+                    at: Pt::default(),
+                    rot: Angle(0),
+                    mirror: false,
+                    fields,
+                    spice_override: None,
+                },
+            );
+        }
+        p.sheets.insert(SheetId(1), sheet);
+        let bom = bom_csv(&p);
+        assert!(
+            bom.contains("\"R2,R10\",2,1k,\"R, \"\"thin\"\"\",\r\n"),
+            "{bom}"
+        );
+        assert!(bom.contains("R3,1,'=1+1,"), "{bom}");
+    }
+}

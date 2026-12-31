@@ -1,0 +1,559 @@
+//! Copper pour.
+use cc_drc::Drc;
+use cc_geom::{dist, in_ring, ops, place, segments_touch};
+use cc_model::*;
+use std::f64::consts::{PI, TAU};
+
+const EDGE_GAP: Nm = Nm(500_000);
+const THERMAL_GAP: Nm = Nm(250_000);
+const SPOKE_WIDTH: i64 = 400_000;
+/// Keeps the clearance from dropping when a round corner is split into chords.
+const SLACK: Nm = Nm(5_000);
+/// Largest deviation of a chord from the arc (nm).
+const CHORD_ERR: f64 = 2_000.0;
+
+/// Fill of the zone on this layer. Empty if the zone does not exist, is not on the layer or is a keepout.
+pub fn fill(p: &Project, zone: ZoneId, layer: LayerId) -> Vec<Poly> {
+    let Some(board) = &p.board else {
+        return Vec::new();
+    };
+    let Some(z) = board.zones.get(&zone) else {
+        return Vec::new();
+    };
+    if z.keepout || z.outline.len() < 3 || !z.layers.contains(&layer) {
+        return Vec::new();
+    }
+    let drc = Drc::new(p);
+    let clearance = |net: Option<&NetName>, at: &[Pt]| {
+        at.iter()
+            .map(|&at| drc.need(z.net.as_ref(), net, at))
+            .max()
+            .unwrap_or(Nm(200_000))
+    };
+    let same = |net: Option<&NetName>| net.is_some() && net == z.net.as_ref();
+    let mut cut: Vec<Poly> = Vec::new();
+    // Centre lines of same-net copper on this layer: island removal checks them.
+    let mut anchors: Vec<(Pt, Pt)> = Vec::new();
+
+    for t in board.tracks.values().filter(|t| t.layer == layer) {
+        let path = flatten(&t.seg);
+        let gap = clearance(t.net.as_ref(), &path);
+        for w in path.windows(2) {
+            if same(t.net.as_ref()) {
+                anchors.push((w[0], w[1]));
+            } else {
+                cut.push(capsule(w[0], w[1], Nm(t.width.0 / 2) + gap));
+            }
+        }
+    }
+    for v in board.vias.values() {
+        if !(v.from.min(v.to)..=v.from.max(v.to)).contains(&layer) {
+            continue;
+        }
+        if same(v.net.as_ref()) {
+            anchors.push((v.at, v.at));
+        } else {
+            let gap = clearance(v.net.as_ref(), &[v.at]);
+            cut.push(capsule(v.at, v.at, Nm(v.size.0 / 2) + gap));
+        }
+    }
+    for f in board.footprints.values() {
+        for pad in f.footprint.pads.iter().filter(|q| on_layer(q, f, layer)) {
+            let world = |ring: Vec<Pt>| Poly {
+                outer: ring
+                    .into_iter()
+                    .map(|q| place(place(q, pad.at, pad.rot, false), f.at, f.rot, f.back))
+                    .collect(),
+                holes: Vec::new(),
+            };
+            let at = place(pad.at, f.at, f.rot, f.back);
+            let shape = world(pad_ring(pad));
+            let net = f.nets.get(&pad.number);
+            if same(net) {
+                anchors.push((at, at));
+                let ring = ops::offset(std::slice::from_ref(&shape), THERMAL_GAP);
+                let half = SPOKE_WIDTH.min(pad.size.x.0).min(pad.size.y.0) / 2;
+                let reach = THERMAL_GAP.0 + SLACK.0 + 100_000;
+                let keep = [
+                    shape,
+                    world(rect(pad.size.x.0 / 2 + reach, half)),
+                    world(rect(half, pad.size.y.0 / 2 + reach)),
+                ];
+                cut.extend(ops::difference(&ring, &keep));
+            } else {
+                let gap = clearance(net, &shape.outer);
+                cut.extend(ops::offset(&[shape], grown(gap)));
+            }
+        }
+    }
+    for (id, o) in &board.zones {
+        // At equal priority the smaller id wins; otherwise two nets would be poured on top of each other.
+        let wins = o.priority > z.priority || (o.priority == z.priority && *id < zone);
+        if *id == zone || !o.layers.contains(&layer) || o.outline.len() < 3 || !(o.keepout || wins)
+        {
+            continue;
+        }
+        let area = Poly {
+            outer: o.outline.clone(),
+            holes: Vec::new(),
+        };
+        if o.keepout || same(o.net.as_ref()) {
+            cut.push(area);
+        } else {
+            let gap = clearance(o.net.as_ref(), &o.outline);
+            cut.extend(ops::offset(&[area], grown(gap)));
+        }
+    }
+    let edges: Vec<(Pt, Pt)> = board
+        .outline
+        .iter()
+        .chain(board.drawings.values())
+        .filter(|d| d.layer == EDGE)
+        .flat_map(|d| edges_of(&d.kind))
+        .collect();
+    cut.extend(edges.iter().map(|&(a, b)| {
+        let gap = clearance(None, &[a, b]).max(EDGE_GAP);
+        capsule(a, b, gap)
+    }));
+
+    let area = Poly {
+        outer: z.outline.clone(),
+        holes: Vec::new(),
+    };
+    let mut out = ops::difference(&[area], &cut);
+    // The edge strip is cut out, so each piece is either fully inside or fully outside the board.
+    out.retain(|q| {
+        (edges.is_empty() || q.outer.first().is_some_and(|&v| inside(v, &edges)))
+            && anchors.iter().any(|&(a, b)| touches(q, a, b))
+    });
+    out
+}
+
+/// `ops::offset` draws corners with chords of 1/64 turn and loses 1 - cos(pi/64) = 0.1205% of the margin; 1/800 covers it.
+fn grown(gap: Nm) -> Nm {
+    gap + SLACK + Nm(gap.0 / 800)
+}
+
+/// A pad with a hole cuts every copper layer; for a footprint on the back the layers swap.
+fn on_layer(pad: &Pad, f: &Placed, layer: LayerId) -> bool {
+    let local = match layer {
+        F_CU if f.back => B_CU,
+        B_CU if f.back => F_CU,
+        l => l,
+    };
+    pad.drill.is_some() || pad.layers.contains(&local)
+}
+
+fn rect(hx: i64, hy: i64) -> Vec<Pt> {
+    vec![
+        Pt::new(-hx, -hy),
+        Pt::new(hx, -hy),
+        Pt::new(hx, hy),
+        Pt::new(-hx, hy),
+    ]
+}
+
+/// Unrotated outline, relative to the pad centre.
+fn pad_ring(pad: &Pad) -> Vec<Pt> {
+    let (hx, hy) = (pad.size.x.0 / 2, pad.size.y.0 / 2);
+    let r = match &pad.shape {
+        PadShape::Polygon(v) if v.len() >= 3 => return v.clone(),
+        PadShape::Rect | PadShape::Polygon(_) => 0,
+        PadShape::Round | PadShape::Oval => hx.min(hy),
+        PadShape::RoundRect { radius } => radius.0.clamp(0, hx.min(hy)),
+    };
+    if r == 0 {
+        return rect(hx, hy);
+    }
+    let (cx, cy) = (hx - r, hy - r);
+    [(cx, cy), (-cx, cy), (-cx, -cy), (cx, -cy)]
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(x, y))| arc(Pt::new(x, y), r as f64, i as f64 * PI / 2.0, PI / 2.0))
+        .collect()
+}
+
+fn arc(c: Pt, r: f64, from: f64, sweep: f64) -> Vec<Pt> {
+    let step = 2.0 * (1.0 - CHORD_ERR / r.max(CHORD_ERR * 4.0)).acos();
+    let n = ((sweep.abs() / step).ceil() as usize).max(1);
+    (0..=n)
+        .map(|i| {
+            let (s, k) = (from + sweep * i as f64 / n as f64).sin_cos();
+            c + Pt::new((r * k).round() as i64, (r * s).round() as i64)
+        })
+        .collect()
+}
+
+/// Polygon that fully covers distance r from the a-b axis; a circle if a == b.
+fn capsule(a: Pt, b: Pt, r: Nm) -> Poly {
+    let r = (r + SLACK).0 as f64;
+    let dir = ((b.y.0 - a.y.0) as f64).atan2((b.x.0 - a.x.0) as f64);
+    let mut outer = arc(b, r, dir - PI / 2.0, PI);
+    outer.extend(arc(a, r, dir + PI / 2.0, PI));
+    Poly {
+        outer,
+        holes: Vec::new(),
+    }
+}
+
+fn flatten(s: &Seg) -> Vec<Pt> {
+    let (a, m, b) = match *s {
+        Seg::Line { a, b } => return vec![a, b],
+        Seg::Arc { a, mid, b } => (a, mid, b),
+    };
+    let rel = |p: Pt| ((p.x.0 - a.x.0) as f64, (p.y.0 - a.y.0) as f64);
+    let ((mx, my), (bx, by)) = (rel(m), rel(b));
+    let d = 2.0 * (mx * by - my * bx);
+    if d == 0.0 {
+        return vec![a, m, b];
+    }
+    let (m2, b2) = (mx * mx + my * my, bx * bx + by * by);
+    let (cx, cy) = ((by * m2 - my * b2) / d, (mx * b2 - bx * m2) / d);
+    let c = a + Pt::new(cx.round() as i64, cy.round() as i64);
+    let from = (-cy).atan2(-cx);
+    let ccw = ((by - cy).atan2(bx - cx) - from).rem_euclid(TAU);
+    let mut v = arc(c, dist(a, c), from, if d > 0.0 { ccw } else { ccw - TAU });
+    // Rounding must not move the ends: they have to stay shared with the neighbouring segment.
+    v[0] = a;
+    if let Some(l) = v.last_mut() {
+        *l = b;
+    }
+    v
+}
+
+fn ring_edges(r: &[Pt]) -> Vec<(Pt, Pt)> {
+    (0..r.len()).map(|i| (r[i], r[(i + 1) % r.len()])).collect()
+}
+
+fn edges_of(k: &DrawingKind) -> Vec<(Pt, Pt)> {
+    match k {
+        DrawingKind::Seg(s) => flatten(s).windows(2).map(|w| (w[0], w[1])).collect(),
+        DrawingKind::Circle { c, r } => ring_edges(&arc(*c, r.0 as f64, 0.0, TAU)[1..]),
+        DrawingKind::Poly(q) => std::iter::once(&q.outer)
+            .chain(&q.holes)
+            .flat_map(|r| ring_edges(r))
+            .collect(),
+        DrawingKind::Text { .. } => Vec::new(),
+    }
+}
+
+/// Even-odd rule; the order of the edges does not matter. p must not lie on an edge.
+fn inside(p: Pt, edges: &[(Pt, Pt)]) -> bool {
+    edges
+        .iter()
+        .filter(|(a, b)| {
+            (a.y > p.y) != (b.y > p.y) && ((cc_geom::cross(*a, *b, p) > 0) == (b.y > a.y))
+        })
+        .count()
+        % 2
+        == 1
+}
+
+fn touches(q: &Poly, a: Pt, b: Pt) -> bool {
+    (in_ring(a, &q.outer) && !q.holes.iter().any(|h| in_ring(a, h)))
+        || std::iter::once(&q.outer)
+            .chain(&q.holes)
+            .flat_map(|r| ring_edges(r))
+            .any(|(c, d)| segments_touch(a, b, c, d))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn net(s: &str) -> Option<NetName> {
+        Some(NetName(s.into()))
+    }
+    fn covered(f: &[Poly], x: f64, y: f64) -> bool {
+        let p = Pt::mm(x, y);
+        f.iter()
+            .any(|q| in_ring(p, &q.outer) && !q.holes.iter().any(|h| in_ring(p, h)))
+    }
+    fn square(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Pt> {
+        vec![
+            Pt::mm(x0, y0),
+            Pt::mm(x1, y0),
+            Pt::mm(x1, y1),
+            Pt::mm(x0, y1),
+        ]
+    }
+    fn zone(name: &str, outline: Vec<Pt>, priority: u32, keepout: bool) -> Zone {
+        Zone {
+            net: net(name),
+            layers: vec![F_CU],
+            outline,
+            priority,
+            keepout,
+            fill: Default::default(),
+            filled_at: None,
+        }
+    }
+    fn placed(name: &str, x: f64, y: f64) -> Placed {
+        Placed {
+            symbol: None,
+            designator: name.into(),
+            footprint: Footprint {
+                pads: vec![Pad {
+                    number: "1".into(),
+                    at: Pt::default(),
+                    rot: Angle(0),
+                    size: Pt::mm(2.0, 2.0),
+                    shape: PadShape::Rect,
+                    drill: None,
+                    layers: vec![F_CU],
+                }],
+                ..Default::default()
+            },
+            at: Pt::mm(x, y),
+            rot: Angle(0),
+            back: false,
+            locked: false,
+            nets: BTreeMap::from([("1".into(), NetName(name.into()))]),
+        }
+    }
+    /// 30x20 mm board; the zone extends past it. GND pad at (5,10), VCC pad at (15,10).
+    fn project() -> Project {
+        let outline = Poly {
+            outer: square(0.0, 0.0, 30.0, 20.0),
+            holes: vec![],
+        };
+        let b = Board {
+            outline: vec![Drawing {
+                layer: EDGE,
+                width: Nm(0),
+                kind: DrawingKind::Poly(outline),
+            }],
+            footprints: BTreeMap::from([
+                (FootprintId(1), placed("0", 5.0, 10.0)),
+                (FootprintId(2), placed("VCC", 15.0, 10.0)),
+            ]),
+            zones: BTreeMap::from([(
+                ZoneId(1),
+                zone("0", square(-5.0, -5.0, 35.0, 25.0), 0, false),
+            )]),
+            ..Default::default()
+        };
+        Project {
+            board: Some(b),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clearance_thermal_and_edge() {
+        let f = fill(&project(), ZoneId(1), F_CU);
+        assert!(covered(&f, 10.0, 10.0));
+        // The foreign pad and its clearance are empty, beyond them it is filled.
+        assert!(!covered(&f, 15.0, 10.0) && !covered(&f, 16.19, 10.0));
+        assert!(covered(&f, 16.3, 10.0));
+        // Thermal: the four spokes are filled, the diagonals between them are empty.
+        for (x, y) in [(6.12, 10.0), (3.88, 10.0), (5.0, 11.12), (5.0, 8.88)] {
+            assert!(covered(&f, x, y), "{x} {y}");
+        }
+        assert!(!covered(&f, 6.12, 10.6) && !covered(&f, 4.4, 8.88));
+        // Edge margin and outside the board.
+        assert!(!covered(&f, 0.4, 5.0) && covered(&f, 0.6, 5.0) && !covered(&f, -2.0, 5.0));
+        assert!(fill(&project(), ZoneId(1), B_CU).is_empty());
+    }
+
+    #[test]
+    fn island_is_removed() {
+        let mut p = project();
+        let b = p.board.as_mut().unwrap();
+        let t = Track {
+            net: net("VCC"),
+            layer: F_CU,
+            width: Nm::mm(0.3),
+            seg: Seg::Line {
+                a: Pt::mm(20.0, -1.0),
+                b: Pt::mm(20.0, 21.0),
+            },
+            locked: false,
+        };
+        b.tracks.insert(TrackId(1), t);
+        let f = fill(&p, ZoneId(1), F_CU);
+        assert!(covered(&f, 10.0, 5.0) && !covered(&f, 25.0, 10.0));
+        // The island comes back once a via of the same net is placed on it.
+        let v = Via {
+            net: net("0"),
+            at: Pt::mm(25.0, 10.0),
+            size: Nm::mm(0.8),
+            drill: Nm::mm(0.4),
+            from: F_CU,
+            to: B_CU,
+            locked: false,
+        };
+        p.board.as_mut().unwrap().vias.insert(ViaId(1), v);
+        assert!(covered(&fill(&p, ZoneId(1), F_CU), 25.0, 10.0));
+    }
+
+    #[test]
+    fn keepout_and_priority() {
+        let mut p = project();
+        let z = &mut p.board.as_mut().unwrap().zones;
+        z.insert(ZoneId(2), zone("", square(8.0, 2.0, 11.0, 5.0), 0, true));
+        z.insert(
+            ZoneId(3),
+            zone("VCC", square(12.0, 7.0, 18.0, 13.0), 1, false),
+        );
+        let f = fill(&p, ZoneId(1), F_CU);
+        assert!(!covered(&f, 9.0, 3.0) && covered(&f, 9.0, 6.0));
+        assert!(!covered(&f, 11.9, 10.0) && covered(&f, 11.7, 10.0));
+        assert!(covered(&fill(&p, ZoneId(3), F_CU), 12.5, 10.0));
+        assert!(fill(&p, ZoneId(2), F_CU).is_empty());
+    }
+
+    #[test]
+    fn shapes() {
+        let c = capsule(Pt::mm(1.0, 1.0), Pt::mm(4.0, 5.0), Nm::mm(0.5));
+        for (a, b) in ring_edges(&c.outer) {
+            let m = Pt::new((a.x.0 + b.x.0) / 2, (a.y.0 + b.y.0) / 2);
+            assert!(cc_geom::dist_pt_seg(m, Pt::mm(1.0, 1.0), Pt::mm(4.0, 5.0)) >= 499_999.0);
+        }
+        for (mid, want) in [(1.0, 1.0), (-1.0, -1.0)] {
+            let v = flatten(&Seg::Arc {
+                a: Pt::mm(-1.0, 0.0),
+                mid: Pt::mm(0.0, mid),
+                b: Pt::mm(1.0, 0.0),
+            });
+            assert!(v.iter().any(|q| dist(*q, Pt::mm(0.0, want)) < 100_000.0));
+            assert!(v.iter().all(|q| q.y.0 as f64 * want >= -2.0));
+            for w in v.windows(2) {
+                let d = cc_geom::dist_pt_seg(Pt::default(), w[0], w[1]);
+                assert!((997_990.0..=1_000_002.0).contains(&d));
+            }
+        }
+    }
+
+    /// Fills every zone with the real pour and checks the whole board.
+    fn filled(mut p: Project) -> (Project, Vec<Finding>) {
+        let zones = p.board.as_ref().unwrap().zones.clone();
+        for (id, z) in zones {
+            let f: BTreeMap<_, _> = z.layers.iter().map(|&l| (l, fill(&p, id, l))).collect();
+            assert!(f.values().all(|v| !v.is_empty()), "{id:?} is empty");
+            let z = p.board.as_mut().unwrap().zones.get_mut(&id).unwrap();
+            (z.fill, z.filled_at) = (f, Some(1));
+        }
+        let bad = Drc::new(&p).check(&Default::default());
+        (p, bad)
+    }
+    /// Ground on both sides; rotated pads, pads on the back, an arc track, a via.
+    fn busy(clearance: Option<Nm>) -> Project {
+        let mut p = samples::divider();
+        if let Some(c) = clearance {
+            let r = Rule {
+                name: String::new(),
+                scope: Scope::Pair(NetName("0".into()), NetName("X".into())),
+                limits: Limits {
+                    clearance: Some(c),
+                    ..Default::default()
+                },
+            };
+            p.rules.insert(RuleId(1), r);
+        }
+        let b = p.board.as_mut().unwrap();
+        for (id, l) in [(1, F_CU), (2, B_CU)] {
+            let mut z = zone("0", square(-1.0, -1.0, 41.0, 31.0), 0, false);
+            z.layers = vec![l];
+            b.zones.insert(ZoneId(id), z);
+        }
+        let shapes = [
+            PadShape::Rect,
+            PadShape::Round,
+            PadShape::Oval,
+            PadShape::RoundRect {
+                radius: Nm(300_000),
+            },
+        ];
+        for (i, shape) in shapes.into_iter().enumerate() {
+            for back in [false, true] {
+                let mut f = placed("X", 5.0 + 10.0 * i as f64, 24.0);
+                let q = &mut f.footprint.pads[0];
+                (q.shape, q.rot, q.at) = (shape.clone(), Angle(17_000), Pt::mm(0.4, 0.3));
+                q.size = Pt::mm(2.0, 1.2);
+                (f.rot, f.back) = (Angle(33_000), back);
+                let id = FootprintId(100 + 2 * i as u128 + u128::from(back));
+                b.footprints.insert(id, f);
+            }
+        }
+        let arc = |net_: &str, layer| Track {
+            net: net(net_),
+            layer,
+            width: Nm::mm(0.25),
+            seg: Seg::Arc {
+                a: Pt::mm(4.0, 5.0),
+                mid: Pt::mm(20.0, 3.0),
+                b: Pt::mm(36.0, 5.0),
+            },
+            locked: false,
+        };
+        b.tracks.insert(TrackId(1), arc("in", B_CU));
+        b.vias.insert(
+            ViaId(1),
+            Via {
+                net: net("X"),
+                at: Pt::mm(20.0, 20.0),
+                size: Nm::mm(0.8),
+                drill: Nm::mm(0.4),
+                from: F_CU,
+                to: B_CU,
+                locked: false,
+            },
+        );
+        p
+    }
+
+    #[test]
+    fn real_pour_passes_drc() {
+        let (mut p, bad) = filled(busy(None));
+        assert!(bad.is_empty(), "{bad:#?}");
+        // The check really works: a track added while the fill is stale is caught.
+        let b = p.board.as_mut().unwrap();
+        let mut t = b.tracks[&TrackId(1)].clone();
+        t.layer = F_CU;
+        t.net = net("X");
+        b.tracks.insert(TrackId(2), t);
+        let bad = Drc::new(&p).check(&Default::default());
+        assert!(
+            bad.iter()
+                .any(|f| f.code == "short" && f.subjects.contains(&Item::Zone(ZoneId(1))))
+        );
+    }
+
+    /// The chord error grows with the clearance; its 0.12% exceeds the fixed 5 µm margin only above ~4.2 mm.
+    #[test]
+    fn large_pair_clearance_survives_chords() {
+        let (_, bad) = filled(busy(Some(Nm::mm(6.0))));
+        let bad: Vec<_> = bad
+            .iter()
+            .filter(|f| f.subjects.iter().any(|s| matches!(s, Item::Zone(_))))
+            .collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn two_nets_and_cutout_pass_drc() {
+        let mut p = busy(None);
+        let b = p.board.as_mut().unwrap();
+        b.zones.insert(
+            ZoneId(3),
+            zone("X", square(2.0, 21.0, 38.0, 27.0), 1, false),
+        );
+        b.drawings.insert(
+            ShapeId(1),
+            Drawing {
+                layer: EDGE,
+                width: Nm(0),
+                kind: DrawingKind::Circle {
+                    c: Pt::mm(20.0, 15.0),
+                    r: Nm::mm(1.5),
+                },
+            },
+        );
+        let (p, bad) = filled(p);
+        assert!(bad.is_empty(), "{bad:#?}");
+        let z = &p.board.as_ref().unwrap().zones[&ZoneId(1)];
+        assert!(!covered(&z.fill[&F_CU], 20.0, 15.0));
+    }
+}

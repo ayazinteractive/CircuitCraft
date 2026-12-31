@@ -1,0 +1,161 @@
+//! Session and commands. `Session::execute` is the only way to change the project.
+mod access;
+mod run;
+mod table;
+pub use access::{Access, effect};
+use cc_model::Project;
+use serde_json::Value;
+use std::sync::Arc;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Read,
+    Edit,
+    File,
+    Destructive,
+}
+#[derive(Clone, Debug)]
+pub struct CommandSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub shortcut: Option<&'static str>,
+    pub effect: Effect,
+    /// JSON Schema text
+    pub input: &'static str,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandError {
+    pub code: String,
+    pub message: String,
+    pub field: Option<String>,
+}
+#[derive(Clone, Debug)]
+pub struct Session {
+    project: Arc<Project>,
+    undo: Vec<Arc<Project>>,
+    redo: Vec<Arc<Project>>,
+    revision: u64,
+}
+impl Session {
+    pub fn new(p: Project) -> Self {
+        Session {
+            project: Arc::new(p),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            revision: 0,
+        }
+    }
+    pub fn project(&self) -> &Arc<Project> {
+        &self.project
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    fn commit(&mut self, next: Arc<Project>) {
+        self.undo.push(std::mem::replace(&mut self.project, next));
+        self.redo.clear();
+        self.revision += 1;
+    }
+    pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        self.execute_with(id, params, &Access::default())
+    }
+    /// Runs with file limits and a cancel flag.
+    pub fn execute_with(
+        &mut self,
+        id: &str,
+        params: &Value,
+        access: &Access,
+    ) -> Result<Value, CommandError> {
+        if id == "edit.undo" || id == "edit.redo" {
+            run::parse::<run::Empty>(params)?;
+            let (from, to) = if id == "edit.undo" {
+                (&mut self.undo, &mut self.redo)
+            } else {
+                (&mut self.redo, &mut self.undo)
+            };
+            let p = from
+                .pop()
+                .ok_or_else(|| run::err("nothing_to_do", "There is no step to undo or redo"))?;
+            to.push(std::mem::replace(&mut self.project, p));
+            self.revision += 1;
+            return Ok(serde_json::json!({}));
+        }
+        let mut next = self.project.clone();
+        let out = run::run(id, params, &mut next, self.revision + 1, access)?;
+        if id != "pour.fill" {
+            expire_fills(&self.project, &mut next);
+        }
+        if !Arc::ptr_eq(&next, &self.project) && next != self.project {
+            self.commit(next);
+        }
+        Ok(out)
+    }
+    /// All or nothing; one undo step. Files written to disk are not rolled back.
+    pub fn batch(&mut self, cmds: &[(String, Value)]) -> Result<Vec<Value>, CommandError> {
+        self.batch_with(cmds, &Access::default())
+    }
+    pub fn batch_with(
+        &mut self,
+        cmds: &[(String, Value)],
+        access: &Access,
+    ) -> Result<Vec<Value>, CommandError> {
+        let mut work = Session {
+            project: self.project.clone(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            revision: self.revision,
+        };
+        let mut out = Vec::with_capacity(cmds.len());
+        for (i, (id, p)) in cmds.iter().enumerate() {
+            if id == "edit.undo" || id == "edit.redo" {
+                return Err(run::err(
+                    "not_in_batch",
+                    format!("Step {i}: {id} cannot be used in a batch; call it on its own"),
+                ));
+            }
+            out.push(work.execute_with(id, p, access).map_err(|mut e| {
+                e.message = format!("Step {i} ({id}): {}", e.message);
+                e
+            })?);
+        }
+        if work.project != self.project {
+            self.commit(work.project);
+            // The working revision, not the step count: the fills' `filled_at` depends on it.
+            self.revision = work.revision;
+        }
+        Ok(out)
+    }
+}
+/// If copper, outline or rules changed, every fill is stale.
+fn expire_fills(old: &Project, next: &mut Arc<Project>) {
+    let Some(b) = &next.board else { return };
+    if b.zones.values().all(|z| z.filled_at.is_none()) {
+        return;
+    }
+    let same = old.classes == next.classes
+        && old.rules == next.rules
+        && old.board.as_ref().is_some_and(|a| {
+            a.footprints == b.footprints
+                && a.tracks == b.tracks
+                && a.vias == b.vias
+                && a.outline == b.outline
+                && a.layers == b.layers
+                && a.zones == b.zones
+        });
+    if !same && let Some(b) = &mut Arc::make_mut(next).board {
+        for z in b.zones.values_mut() {
+            z.filled_at = None;
+        }
+    }
+}
+pub fn commands() -> &'static [CommandSpec] {
+    table::COMMANDS
+}
+#[cfg(test)]
+mod tests;

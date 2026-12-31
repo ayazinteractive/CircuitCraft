@@ -1,0 +1,1387 @@
+//! The single owner of the clearance rule.
+use cc_geom::{cross, dist, dist_pt_seg, dist_seg_seg, in_ring, ops, place};
+use cc_model::*;
+use rstar::{
+    AABB, RTree,
+    primitives::{GeomWithData, Rectangle},
+};
+use std::collections::{BTreeMap, HashMap};
+
+/// Floating-point margin: the exact limit passes, 1 nm less fails.
+const EPS: f64 = 1e-3;
+/// Least material that must stay between the edges of two holes.
+const HOLE_GAP: Nm = Nm(250_000);
+/// Largest deviation of a sampled arc from the true arc (nm).
+const CHORD_ERR: f64 = 500.0;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Copper<'a> {
+    Track(&'a Track),
+    Via(&'a Via),
+    Pad(FootprintId, &'a str),
+}
+
+/// Core (point, polyline or closed polygon) + radius.
+struct Shape {
+    pts: Vec<Pt>,
+    closed: bool,
+    r: f64,
+    /// Copper layers: 0 (F_CU) ..= 31 (B_CU).
+    mask: u32,
+    net: Option<NetName>,
+    lo: [f64; 2],
+    hi: [f64; 2],
+}
+impl Shape {
+    fn new(pts: Vec<Pt>, closed: bool, r: f64, mask: u32, net: Option<NetName>) -> Self {
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for p in &pts {
+            for (i, v) in [p.x.0 as f64, p.y.0 as f64].into_iter().enumerate() {
+                lo[i] = lo[i].min(v - r);
+                hi[i] = hi[i].max(v + r);
+            }
+        }
+        Shape {
+            pts,
+            closed,
+            r,
+            mask,
+            net,
+            lo,
+            hi,
+        }
+    }
+    fn edges(&self) -> impl Iterator<Item = (Pt, Pt)> + '_ {
+        let n = self.pts.len();
+        let count = if self.closed || n == 1 {
+            n
+        } else {
+            n.max(1) - 1
+        };
+        (0..count).map(move |i| (self.pts[i], self.pts[(i + 1) % n]))
+    }
+    /// Copper-to-copper distance; 0 or less means contact.
+    fn gap(&self, o: &Shape) -> f64 {
+        let r = self.r + o.r;
+        if let ([a], [b]) = (&self.pts[..], &o.pts[..]) {
+            return dist(*a, *b) - r;
+        }
+        let inside =
+            |s: &Shape, t: &Shape| s.closed && t.pts.first().is_some_and(|p| in_ring(*p, &s.pts));
+        if inside(self, o) || inside(o, self) {
+            return -r;
+        }
+        self.edges()
+            .map(|(a, b)| o.seg_dist(a, b))
+            .fold(f64::MAX, f64::min)
+            - r
+    }
+    fn seg_dist(&self, a: Pt, b: Pt) -> f64 {
+        self.edges()
+            .map(|(c, d)| {
+                if a == b {
+                    dist_pt_seg(a, c, d)
+                } else if c == d {
+                    dist_pt_seg(c, a, b)
+                } else {
+                    dist_seg_seg(a, b, c, d)
+                }
+            })
+            .fold(f64::MAX, f64::min)
+    }
+    fn center(&self) -> Pt {
+        mid(self.lo, self.hi)
+    }
+    /// Centre of the intersection of two boxes (of the gap if they are apart).
+    fn meet(&self, lo: [f64; 2], hi: [f64; 2]) -> Pt {
+        mid(
+            [self.lo[0].max(lo[0]), self.lo[1].max(lo[1])],
+            [self.hi[0].min(hi[0]), self.hi[1].min(hi[1])],
+        )
+    }
+    /// Does the copper enter the polygon? Touching the edge is not entering.
+    fn enters(&self, area: &Shape) -> bool {
+        if (0..2).any(|i| self.lo[i] > area.hi[i] || self.hi[i] < area.lo[i]) {
+            return false;
+        }
+        let gap = self.gap(area);
+        // For a polygon without a radius, distance cannot tell touching from overlapping: check the area of the intersection.
+        gap < -EPS
+            || (gap <= EPS && self.closed && self.r == 0.0 && {
+                let poly = |s: &Shape| {
+                    [Poly {
+                        outer: s.pts.clone(),
+                        holes: vec![],
+                    }]
+                };
+                let me = poly(self);
+                !ops::difference(&me, &ops::difference(&me, &poly(area))).is_empty()
+            })
+    }
+}
+fn corners(a: Pt, b: Pt) -> ([f64; 2], [f64; 2]) {
+    let f = |v: Nm| v.0 as f64;
+    (
+        [f(a.x.min(b.x)), f(a.y.min(b.y))],
+        [f(a.x.max(b.x)), f(a.y.max(b.y))],
+    )
+}
+fn ring_edges(v: &[Pt]) -> impl Iterator<Item = (Pt, Pt)> + '_ {
+    (0..v.len()).map(|i| (v[i], v[(i + 1) % v.len()]))
+}
+fn mid(lo: [f64; 2], hi: [f64; 2]) -> Pt {
+    Pt::new(
+        ((lo[0] + hi[0]) / 2.0).round() as i64,
+        ((lo[1] + hi[1]) / 2.0).round() as i64,
+    )
+}
+fn bit(l: LayerId) -> u32 {
+    1u32.checked_shl(u32::from(l.0)).unwrap_or(0)
+}
+
+/// shortcut: arcs are sampled with CHORD_ERR deviation and at most 4096 chords; use analytic distance when finer accuracy is needed.
+fn seg_points(s: &Seg) -> Vec<Pt> {
+    let (a, m, b) = match s {
+        Seg::Line { a, b } if a == b => return vec![*a],
+        Seg::Line { a, b } => return vec![*a, *b],
+        Seg::Arc { a, mid, b } => (*a, *mid, *b),
+    };
+    let rel = |p: Pt| ((p.x.0 - a.x.0) as f64, (p.y.0 - a.y.0) as f64);
+    let ((mx, my), (bx, by)) = (rel(m), rel(b));
+    let det = 2.0 * (mx * by - my * bx);
+    if det == 0.0 {
+        return vec![a, m, b];
+    }
+    let (m2, b2) = (mx * mx + my * my, bx * bx + by * by);
+    let (cx, cy) = ((by * m2 - my * b2) / det, (mx * b2 - bx * m2) / det);
+    let (r, start) = (cx.hypot(cy), (-cy).atan2(-cx));
+    let tau = std::f64::consts::TAU;
+    let mut sweep = ((by - cy).atan2(bx - cx) - start).rem_euclid(tau);
+    if det < 0.0 {
+        sweep -= tau;
+    }
+    let step = (8.0 * CHORD_ERR / r.max(1.0)).sqrt().min(tau / 128.0);
+    let n = (sweep.abs() / step).ceil().clamp(2.0, 4096.0) as usize;
+    let mut out = vec![a];
+    out.extend((1..n).map(|i| {
+        let t = start + sweep * i as f64 / n as f64;
+        a + Pt::new(
+            (cx + r * t.cos()).round() as i64,
+            (cy + r * t.sin()).round() as i64,
+        )
+    }));
+    out.push(b);
+    out
+}
+
+fn track_shape(t: &Track) -> Shape {
+    let r = t.width.0 as f64 / 2.0;
+    Shape::new(seg_points(&t.seg), false, r, bit(t.layer), t.net.clone())
+}
+fn via_shape(v: &Via) -> Shape {
+    let (a, b) = (v.from.min(v.to).0, v.from.max(v.to).0);
+    let mask = (a..=b.min(31)).fold(0, |m, l| m | bit(LayerId(l)));
+    Shape::new(
+        vec![v.at],
+        false,
+        v.size.0 as f64 / 2.0,
+        mask,
+        v.net.clone(),
+    )
+}
+fn pad_shape(f: &Placed, p: &Pad) -> Shape {
+    let (hx, hy) = (p.size.x.0 / 2, p.size.y.0 / 2);
+    let rect = |r: i64| {
+        let (x, y) = (hx - r, hy - r);
+        vec![
+            Pt::new(-x, -y),
+            Pt::new(x, -y),
+            Pt::new(x, y),
+            Pt::new(-x, y),
+        ]
+    };
+    let (pts, closed, r) = match &p.shape {
+        PadShape::Round if p.size.x == p.size.y => {
+            (vec![Pt::default()], false, p.size.x.0 as f64 / 2.0)
+        }
+        PadShape::Round | PadShape::Oval => {
+            let d = p.size.x.0.min(p.size.y.0);
+            let e = Pt::new((p.size.x.0 - d) / 2, (p.size.y.0 - d) / 2);
+            (vec![Pt::default() - e, e], false, d as f64 / 2.0)
+        }
+        PadShape::RoundRect { radius } => {
+            let r = radius.0.clamp(0, hx.min(hy).max(0));
+            (rect(r), true, r as f64)
+        }
+        PadShape::Polygon(v) if !v.is_empty() => (v.clone(), true, 0.0),
+        PadShape::Rect | PadShape::Polygon(_) => (rect(0), true, 0.0),
+    };
+    let pts = pts
+        .into_iter()
+        .map(|q| place(place(q, p.at, p.rot, false), f.at, f.rot, f.back))
+        .collect();
+    let mask = if p.drill.is_some() {
+        u32::MAX
+    } else {
+        p.layers.iter().fold(0, |m, l| {
+            m | match *l {
+                F_CU if f.back => bit(B_CU),
+                B_CU if f.back => bit(F_CU),
+                l => bit(l),
+            }
+        })
+    };
+    Shape::new(pts, closed, r, mask, f.nets.get(&p.number).cloned())
+}
+
+/// `hi` wins where it is set, `lo` fills the gaps.
+fn merge(hi: &Limits, lo: &Limits) -> Limits {
+    Limits {
+        clearance: hi.clearance.or(lo.clearance),
+        width: hi.width.or(lo.width),
+        via: hi.via.or(lo.via),
+        annular: hi.annular.or(lo.annular),
+        pair_gap: hi.pair_gap.or(lo.pair_gap),
+        length: hi.length.or(lo.length),
+    }
+}
+fn finding(code: &str, message: String, at: Pt, subjects: Vec<Item>) -> Finding {
+    Finding {
+        code: code.into(),
+        severity: Severity::Error,
+        message,
+        at: Some(at),
+        subjects,
+    }
+}
+
+/// Pad hole; covers oval holes too.
+fn hole_shape(f: &Placed, p: &Pad, d: &Drill) -> Shape {
+    let hole = Pad {
+        size: d.size,
+        shape: PadShape::Round,
+        ..p.clone()
+    };
+    pad_shape(f, &hole)
+}
+/// A non-plated hole with no copper around it is only a hole, not a pad.
+fn bare_hole(p: &Pad) -> bool {
+    p.drill
+        .as_ref()
+        .is_some_and(|d| !d.plated && p.size.x <= d.size.x && p.size.y <= d.size.y)
+}
+
+type Node = GeomWithData<Rectangle<[f64; 2]>, usize>;
+type EdgeNode = GeomWithData<Rectangle<[f64; 2]>, (usize, Pt, Pt)>;
+
+/// Copper of the filled zones; each (zone, layer) is one index.
+struct Pours<'a> {
+    list: Vec<(ZoneId, u32, &'a Option<NetName>, &'a [Poly])>,
+    tree: RTree<EdgeNode>,
+}
+impl<'a> Pours<'a> {
+    fn new(b: &'a Board) -> Self {
+        let list: Vec<_> = b
+            .zones
+            .iter()
+            .filter(|(_, z)| !z.keepout && z.filled_at.is_some())
+            .flat_map(|(id, z)| {
+                z.fill
+                    .iter()
+                    .map(move |(l, polys)| (*id, bit(*l), &z.net, &polys[..]))
+            })
+            .collect();
+        let mut nodes = Vec::new();
+        for (k, (_, _, _, polys)) in list.iter().enumerate() {
+            for ring in polys
+                .iter()
+                .flat_map(|p| std::iter::once(&p.outer).chain(&p.holes))
+            {
+                nodes.extend(ring_edges(ring).map(|(a, b)| {
+                    let (lo, hi) = corners(a, b);
+                    EdgeNode::new(Rectangle::from_corners(lo, hi), (k, a, b))
+                }));
+            }
+        }
+        Pours {
+            list,
+            tree: RTree::bulk_load(nodes),
+        }
+    }
+    fn near(
+        &self,
+        (lo, hi): ([f64; 2], [f64; 2]),
+        k: f64,
+    ) -> impl Iterator<Item = (usize, Pt, Pt)> + '_ {
+        let window = AABB::from_corners([lo[0] - k, lo[1] - k], [hi[0] + k, hi[1] + k]);
+        self.tree
+            .locate_in_envelope_intersecting(&window)
+            .map(|n| n.data)
+    }
+    /// Fills whose copper covers p. The even-odd rule leaves holes out by itself.
+    fn covering(&self, p: Pt) -> Vec<usize> {
+        let (x, y) = (p.x.0 as f64, p.y.0 as f64);
+        let mut inside = vec![false; self.list.len()];
+        for (k, a, b) in self.near(([x, y], [f64::MAX, y]), 0.0) {
+            inside[k] ^= ray_hits(p, a, b);
+        }
+        (0..inside.len()).filter(|k| inside[*k]).collect()
+    }
+}
+/// Does the ray from p towards +x cross ab? Exact integer test.
+fn ray_hits(p: Pt, a: Pt, b: Pt) -> bool {
+    (a.y > p.y) != (b.y > p.y) && ((cross(a, b, p) > 0) == (b.y > a.y))
+}
+
+/// Worst place of a pair: (gap, required, position). The smallest gap is not enough because the rule depends on position.
+type Worst<K> = BTreeMap<K, (f64, Nm, Pt)>;
+fn record<K: Ord>(worst: &mut Worst<K>, key: K, gap: f64, need: Nm, at: Pt) {
+    // A short is worse than any clearance shortfall.
+    let rank = |g: f64, n: Nm| (g > EPS, g - n.0 as f64);
+    if gap <= EPS || rank(gap, need).1 < -EPS {
+        let e = worst.entry(key).or_insert((gap, need, at));
+        if rank(gap, need) < rank(e.0, e.1) {
+            *e = (gap, need, at);
+        }
+    }
+}
+fn copper_finding(
+    (gap, need, at): (f64, Nm, Pt),
+    a: &Option<NetName>,
+    b: &Option<NetName>,
+    subjects: Vec<Item>,
+) -> Option<Finding> {
+    let name = |n: &Option<NetName>| n.as_ref().map_or("-".to_string(), |n| n.0.clone());
+    let (a, b) = (name(a), name(b));
+    if gap <= EPS {
+        let m = format!("Short circuit: {a} and {b}");
+        Some(finding("short", m, at, subjects))
+    } else if gap + EPS < need.0 as f64 {
+        let m = format!(
+            "Clearance {:.4} mm, at least {:.4} mm required: {a} and {b}",
+            gap / 1e6,
+            need.to_mm(),
+        );
+        Some(finding("clearance", m, at, subjects))
+    } else {
+        None
+    }
+}
+fn edge_finding((gap, need, at): (f64, Nm, Pt), subjects: Vec<Item>) -> Option<Finding> {
+    let m = format!(
+        "Distance to board edge {:.4} mm, at least {:.4} mm required",
+        gap / 1e6,
+        need.to_mm()
+    );
+    (gap + EPS < need.0 as f64).then(|| finding("edge-clearance", m, at, subjects))
+}
+
+pub struct Drc {
+    project: Project,
+    shapes: Vec<(Item, Shape)>,
+    tree: RTree<Node>,
+    edges: Vec<(Pt, Pt)>,
+    keepouts: Vec<(ZoneId, Shape)>,
+    /// Net rules, with class rules below them.
+    nets: HashMap<NetName, Limits>,
+    areas: Vec<(Vec<Pt>, Limits)>,
+    pairs: Vec<(NetName, NetName, Nm)>,
+    /// All-scope rules, with the defaults below them.
+    base: Limits,
+    /// Margin of the search box: the largest clearance in the project.
+    reach: f64,
+}
+impl Drc {
+    pub fn new(p: &Project) -> Self {
+        let mut base = Limits::default();
+        let mut nets: HashMap<NetName, Limits> = HashMap::new();
+        let (mut areas, mut pairs) = (Vec::new(), Vec::new());
+        for r in p.rules.values() {
+            match &r.scope {
+                Scope::All => base = merge(&base, &r.limits),
+                Scope::Area(ring) => areas.push((ring.clone(), r.limits.clone())),
+                Scope::Net(n) => {
+                    let e = nets.entry(n.clone()).or_default();
+                    *e = merge(e, &r.limits);
+                }
+                Scope::Pair(a, b) => {
+                    pairs.extend(r.limits.clearance.map(|c| (a.clone(), b.clone(), c)))
+                }
+            }
+        }
+        for c in p.classes.values() {
+            for n in &c.nets {
+                let e = nets.entry(n.clone()).or_default();
+                *e = merge(e, &c.limits);
+            }
+        }
+        base = merge(
+            &base,
+            &Limits {
+                clearance: Some(Nm(200_000)),
+                width: Some((Nm(150_000), Nm(250_000), Nm(5_000_000))),
+                via: Some((Nm(800_000), Nm(400_000))),
+                annular: Some(Nm(130_000)),
+                pair_gap: Some(Nm(200_000)),
+                length: None,
+            },
+        );
+        let reach = nets
+            .values()
+            .chain(areas.iter().map(|a| &a.1))
+            .chain([&base])
+            .filter_map(|l| l.clearance)
+            .chain(pairs.iter().map(|x| x.2))
+            .max()
+            .unwrap_or_default()
+            .0 as f64;
+
+        let (mut shapes, mut edges, mut keepouts) = (Vec::new(), Vec::new(), Vec::new());
+        if let Some(b) = &p.board {
+            for (id, z) in &b.zones {
+                if z.keepout && z.outline.len() > 2 {
+                    let mask = z.layers.iter().fold(0, |m, l| m | bit(*l));
+                    keepouts.push((*id, Shape::new(z.outline.clone(), true, 0.0, mask, None)));
+                }
+            }
+            for (id, t) in &b.tracks {
+                shapes.push((Item::Track(*id), track_shape(t)));
+            }
+            for (id, v) in &b.vias {
+                shapes.push((Item::Via(*id), via_shape(v)));
+            }
+            for (id, f) in &b.footprints {
+                for pad in &f.footprint.pads {
+                    shapes.push((Item::Pad(*id, pad.number.clone()), pad_shape(f, pad)));
+                }
+            }
+            for d in b.outline.iter().chain(b.drawings.values()) {
+                if d.layer != EDGE {
+                    continue;
+                }
+                match &d.kind {
+                    DrawingKind::Seg(s) => {
+                        edges.extend(seg_points(s).windows(2).map(|w| (w[0], w[1])))
+                    }
+                    DrawingKind::Circle { c, r } => {
+                        let at = |x, y| *c + Pt::new(x, y);
+                        let (a, b) = (at(r.0, 0), at(-r.0, 0));
+                        for mid in [at(0, r.0), at(0, -r.0)] {
+                            let half = seg_points(&Seg::Arc { a, mid, b });
+                            edges.extend(half.windows(2).map(|w| (w[0], w[1])));
+                        }
+                    }
+                    DrawingKind::Poly(p) => {
+                        for ring in std::iter::once(&p.outer).chain(&p.holes) {
+                            edges.extend(ring_edges(ring));
+                        }
+                    }
+                    DrawingKind::Text { .. } => {}
+                }
+            }
+        }
+        let tree = RTree::bulk_load(
+            shapes
+                .iter()
+                .enumerate()
+                .map(|(i, (_, s))| Node::new(Rectangle::from_corners(s.lo, s.hi), i))
+                .collect(),
+        );
+        Drc {
+            project: p.clone(),
+            shapes,
+            tree,
+            edges,
+            keepouts,
+            nets,
+            areas,
+            pairs,
+            base,
+            reach,
+        }
+    }
+
+    /// What would the item collide with if it were on the board? Empty = clean.
+    /// Ignores zone fills: they are poured again when the board changes and pull back from the item.
+    pub fn clearance(&self, item: Copper) -> Vec<Finding> {
+        let one = |s: Shape| {
+            let mut out = self.hits(&s, None);
+            out.extend(self.keepout_hits(&s, None));
+            out
+        };
+        match item {
+            Copper::Track(t) => one(track_shape(t)),
+            Copper::Via(v) => one(via_shape(v)),
+            Copper::Pad(id, number) => {
+                let placed = self
+                    .project
+                    .board
+                    .as_ref()
+                    .and_then(|b| b.footprints.get(&id));
+                placed
+                    .into_iter()
+                    .flat_map(|f| f.footprint.pads.iter().map(move |p| (f, p)))
+                    .filter(|(_, p)| p.number == number)
+                    .flat_map(|(f, p)| {
+                        let s = pad_shape(f, p);
+                        if bare_hole(p) {
+                            self.hits(&s, None)
+                        } else {
+                            one(s)
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// `own`: its index on the board; if given, each pair is reported once.
+    /// The item itself is skipped because it has the same net (or both have none).
+    fn hits(&self, s: &Shape, own: Option<usize>) -> Vec<Finding> {
+        let mut out = Vec::new();
+        if s.mask == 0 || s.pts.is_empty() {
+            return out;
+        }
+        let k = self.reach;
+        let window = AABB::from_corners([s.lo[0] - k, s.lo[1] - k], [s.hi[0] + k, s.hi[1] + k]);
+        let subjects = |other: Option<&Item>| -> Vec<Item> {
+            let me = own.map(|i| self.shapes[i].0.clone());
+            me.into_iter().chain(other.cloned()).collect()
+        };
+        for node in self.tree.locate_in_envelope_intersecting(&window) {
+            let (item, o) = &self.shapes[node.data];
+            if own.is_some_and(|i| node.data <= i) || s.mask & o.mask == 0 || s.net == o.net {
+                continue;
+            }
+            let gap = s.gap(o);
+            if gap >= k {
+                continue;
+            }
+            let at = s.meet(o.lo, o.hi);
+            let need = self.need(s.net.as_ref(), o.net.as_ref(), at);
+            out.extend(copper_finding(
+                (gap, need, at),
+                &s.net,
+                &o.net,
+                subjects(Some(item)),
+            ));
+        }
+        if let Some(gap) = self.edge_gap(s) {
+            let need = self.need(s.net.as_ref(), None, s.center());
+            out.extend(edge_finding((gap, need, s.center()), subjects(None)));
+        }
+        out
+    }
+
+    fn keepout_hits(&self, s: &Shape, item: Option<&Item>) -> Vec<Finding> {
+        self.keepouts
+            .iter()
+            .filter(|(_, k)| s.mask & k.mask != 0 && s.enters(k))
+            .map(|(id, k)| {
+                let subjects = item.cloned().into_iter().chain([Item::Zone(*id)]);
+                let m = "Copper inside a keepout zone".to_string();
+                finding("keepout", m, s.meet(k.lo, k.hi), subjects.collect())
+            })
+            .collect()
+    }
+
+    fn on_board(&self, p: Pt) -> bool {
+        self.edges.iter().filter(|e| ray_hits(p, e.0, e.1)).count() % 2 == 1
+    }
+
+    /// Distance to the board edge; 0 outside the board. None if no edge is drawn.
+    fn edge_gap(&self, s: &Shape) -> Option<f64> {
+        let p = *s.pts.first()?;
+        let d = self
+            .edges
+            .iter()
+            .map(|&(a, b)| s.seg_dist(a, b))
+            .fold(f64::MAX, f64::min);
+        (!self.edges.is_empty()).then(|| {
+            if self.on_board(p) {
+                (d - s.r).max(0.0)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    /// Clearance these two nets must keep at point `at`.
+    pub fn need(&self, a: Option<&NetName>, b: Option<&NetName>, at: Pt) -> Nm {
+        if let (Some(a), Some(b)) = (a, b)
+            && let Some(p) = self
+                .pairs
+                .iter()
+                .find(|p| (&p.0, &p.1) == (a, b) || (&p.0, &p.1) == (b, a))
+        {
+            return p.2;
+        }
+        let one = |n| self.limits_for(n, F_CU, at).clearance.unwrap_or_default();
+        one(a).max(one(b))
+    }
+
+    /// Every field is set on return (with defaults); `length` has no default.
+    pub fn limits_for(&self, net: Option<&NetName>, _layer: LayerId, at: Pt) -> Limits {
+        let mut l = net
+            .and_then(|n| self.nets.get(n))
+            .cloned()
+            .unwrap_or_default();
+        for (ring, a) in &self.areas {
+            if in_ring(at, ring) {
+                l = merge(&l, a);
+            }
+        }
+        merge(&l, &self.base)
+    }
+
+    pub fn check(&self, cancel: &Cancel) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for (i, (_, s)) in self.shapes.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return out;
+            }
+            out.extend(self.hits(s, Some(i)));
+        }
+        let Some(b) = &self.project.board else {
+            return out;
+        };
+        self.check_keepouts(b, &mut out);
+        self.check_pours(b, cancel, &mut out);
+        check_holes(b, cancel, &mut out);
+        if cancel.is_cancelled() {
+            return out;
+        }
+        for (id, v) in &b.vias {
+            if let Some((size, drill)) = self.limits_for(v.net.as_ref(), v.from, v.at).via
+                && (v.size < size || v.drill < drill)
+            {
+                let m = format!(
+                    "Via {} / {} mm (size / drill), at least {} / {} mm required",
+                    v.size.to_mm(),
+                    v.drill.to_mm(),
+                    size.to_mm(),
+                    drill.to_mm()
+                );
+                out.push(finding("via-size", m, v.at, vec![Item::Via(*id)]));
+            }
+        }
+        for (id, t) in &b.tracks {
+            let at = track_shape(t).center();
+            if let Some((min, _, max)) = self.limits_for(t.net.as_ref(), t.layer, at).width
+                && (t.width < min || t.width > max)
+            {
+                let m = format!(
+                    "Track width {} mm, allowed {} - {} mm",
+                    t.width.to_mm(),
+                    min.to_mm(),
+                    max.to_mm()
+                );
+                out.push(finding("track-width", m, at, vec![Item::Track(*id)]));
+            }
+        }
+        let mut ring = |net: Option<&NetName>, layer, at, diff: Nm, item: Item| {
+            if let Some(min) = self.limits_for(net, layer, at).annular
+                && diff.0 < 2 * min.0
+            {
+                let m = format!(
+                    "Annular ring {} mm, at least {} mm required",
+                    diff.to_mm() / 2.0,
+                    min.to_mm()
+                );
+                out.push(finding("annular-ring", m, at, vec![item]));
+            }
+        };
+        for (id, v) in &b.vias {
+            ring(
+                v.net.as_ref(),
+                v.from,
+                v.at,
+                v.size - v.drill,
+                Item::Via(*id),
+            );
+        }
+        for (id, f) in &b.footprints {
+            for p in &f.footprint.pads {
+                if let Some(d) = p.drill.as_ref().filter(|d| d.plated) {
+                    let diff = (p.size.x - d.size.x).min(p.size.y - d.size.y);
+                    let at = place(p.at, f.at, f.rot, f.back);
+                    let item = Item::Pad(*id, p.number.clone());
+                    ring(f.nets.get(&p.number), F_CU, at, diff, item);
+                }
+            }
+        }
+        out
+    }
+
+    fn check_keepouts(&self, b: &Board, out: &mut Vec<Finding>) {
+        if self.keepouts.is_empty() {
+            return;
+        }
+        for (item, s) in &self.shapes {
+            // Pads are handled one by one below: of two pads with the same number, one may be a bare hole.
+            if !matches!(item, Item::Pad(..)) {
+                out.extend(self.keepout_hits(s, Some(item)));
+            }
+        }
+        for (id, f) in &b.footprints {
+            for p in f.footprint.pads.iter().filter(|p| !bare_hole(p)) {
+                let item = Item::Pad(*id, p.number.clone());
+                out.extend(self.keepout_hits(&pad_shape(f, p), Some(&item)));
+            }
+        }
+    }
+
+    fn check_pours(&self, b: &Board, cancel: &Cancel, out: &mut Vec<Finding>) {
+        for (id, z) in &b.zones {
+            if !z.keepout && z.filled_at.is_none() {
+                out.push(Finding {
+                    severity: Severity::Warning,
+                    ..finding(
+                        "zone-unfilled",
+                        "Zone is not filled or its fill is stale; its copper was not checked. Refill the zone".into(),
+                        Shape::new(z.outline.clone(), true, 0.0, 0, None).center(),
+                        vec![Item::Zone(*id)],
+                    )
+                });
+            }
+        }
+        let pours = Pours::new(b);
+        if pours.list.is_empty() {
+            return;
+        }
+        for (item, s) in &self.shapes {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Some(&first) = s.pts.first() else {
+                continue;
+            };
+            let foreign = |k: usize| {
+                let (_, mask, net, _) = pours.list[k];
+                s.mask & mask != 0 && s.net != *net
+            };
+            let need = |k: usize, at| self.need(s.net.as_ref(), pours.list[k].2.as_ref(), at);
+            let mut worst = Worst::new();
+            for k in pours.covering(first) {
+                if foreign(k) {
+                    record(&mut worst, k, -s.r, need(k, first), first);
+                }
+            }
+            for (k, a, b) in pours.near((s.lo, s.hi), self.reach) {
+                if !foreign(k) {
+                    continue;
+                }
+                let covered = s.closed && in_ring(a, &s.pts);
+                let gap = if covered { 0.0 } else { s.seg_dist(a, b) } - s.r;
+                if gap <= self.reach {
+                    let (lo, hi) = corners(a, b);
+                    let at = s.meet(lo, hi);
+                    record(&mut worst, k, gap, need(k, at), at);
+                }
+            }
+            out.extend(worst.into_iter().filter_map(|(k, w)| {
+                let (id, _, net, _) = pours.list[k];
+                copper_finding(w, &s.net, net, vec![item.clone(), Item::Zone(id)])
+            }));
+        }
+
+        let foreign = |i: usize, k: usize| {
+            let ((_, m, n, _), (_, l, o, _)) = (pours.list[i], pours.list[k]);
+            m & l != 0 && n != o
+        };
+        let mut worst = Worst::new();
+        let mut edge = Worst::new();
+        for (i, (_, _, net, polys)) in pours.list.iter().enumerate() {
+            for poly in *polys {
+                let Some(&p) = poly.outer.first() else {
+                    continue;
+                };
+                for k in pours.covering(p) {
+                    if foreign(i, k) {
+                        record(&mut worst, (i.min(k), i.max(k)), 0.0, Nm(0), p);
+                    }
+                }
+                if !self.edges.is_empty() && !self.on_board(p) {
+                    record(&mut edge, i, 0.0, self.need(net.as_ref(), None, p), p);
+                }
+            }
+        }
+        for node in pours.tree.iter() {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let (i, a, b) = node.data;
+            for (k, c, d) in pours.near(corners(a, b), self.reach) {
+                if k <= i || !foreign(i, k) {
+                    continue;
+                }
+                let gap = dist_seg_seg(a, b, c, d);
+                if gap <= self.reach {
+                    let (lo, hi) = corners(c, d);
+                    let at = Shape::new(vec![a, b], false, 0.0, 0, None).meet(lo, hi);
+                    let need = self.need(pours.list[i].2.as_ref(), pours.list[k].2.as_ref(), at);
+                    record(&mut worst, (i, k), gap, need, at);
+                }
+            }
+        }
+        for &(a, b) in &self.edges {
+            if cancel.is_cancelled() {
+                return;
+            }
+            // A cutout in the middle of a fill is far from the fill's edge but still inside the copper.
+            for k in pours.covering(a) {
+                let need = self.need(pours.list[k].2.as_ref(), None, a);
+                record(&mut edge, k, 0.0, need, a);
+            }
+            for (k, c, d) in pours.near(corners(a, b), self.reach) {
+                let gap = dist_seg_seg(a, b, c, d);
+                if gap <= self.reach {
+                    let (lo, hi) = corners(c, d);
+                    let at = Shape::new(vec![a, b], false, 0.0, 0, None).meet(lo, hi);
+                    let need = self.need(pours.list[k].2.as_ref(), None, at);
+                    record(&mut edge, k, gap, need, at);
+                }
+            }
+        }
+        out.extend(worst.into_iter().filter_map(|((i, k), w)| {
+            let ((a, _, n, _), (b, _, o, _)) = (pours.list[i], pours.list[k]);
+            copper_finding(w, n, o, vec![Item::Zone(a), Item::Zone(b)])
+        }));
+        out.extend(
+            edge.into_iter()
+                .filter_map(|(k, w)| edge_finding(w, vec![Item::Zone(pours.list[k].0)])),
+        );
+    }
+}
+
+fn check_holes(b: &Board, cancel: &Cancel, out: &mut Vec<Finding>) {
+    let mut holes: Vec<(Item, Shape)> = Vec::new();
+    for (id, v) in &b.vias {
+        let hole = Via {
+            size: v.drill,
+            ..v.clone()
+        };
+        holes.push((Item::Via(*id), via_shape(&hole)));
+    }
+    for (id, f) in &b.footprints {
+        for p in &f.footprint.pads {
+            if let Some(d) = &p.drill {
+                holes.push((Item::Pad(*id, p.number.clone()), hole_shape(f, p, d)));
+            }
+        }
+    }
+    let nodes = holes.iter().enumerate();
+    let tree = RTree::bulk_load(
+        nodes
+            .map(|(i, (_, s))| Node::new(Rectangle::from_corners(s.lo, s.hi), i))
+            .collect(),
+    );
+    let k = HOLE_GAP.0 as f64;
+    for (i, (item, s)) in holes.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let window = AABB::from_corners([s.lo[0] - k, s.lo[1] - k], [s.hi[0] + k, s.hi[1] + k]);
+        for node in tree.locate_in_envelope_intersecting(&window) {
+            let (other, o) = &holes[node.data];
+            // Blind/buried holes with no layer in common do not touch.
+            if node.data <= i || s.mask & o.mask == 0 {
+                continue;
+            }
+            let gap = s.gap(o);
+            if gap + EPS < k {
+                let m = format!(
+                    "Hole-to-hole distance {:.4} mm, at least {} mm required",
+                    gap.max(0.0) / 1e6,
+                    HOLE_GAP.to_mm()
+                );
+                let subjects = vec![item.clone(), other.clone()];
+                out.push(finding("hole-to-hole", m, s.meet(o.lo, o.hi), subjects));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn net(s: &str) -> Option<NetName> {
+        Some(NetName(s.into()))
+    }
+    fn track(n: &str, a: Pt, b: Pt) -> Track {
+        Track {
+            net: net(n),
+            layer: F_CU,
+            width: Nm(200_000),
+            seg: Seg::Line { a, b },
+            locked: false,
+        }
+    }
+    fn via(n: &str, at: Pt) -> Via {
+        Via {
+            net: net(n),
+            at,
+            size: Nm(800_000),
+            drill: Nm(400_000),
+            from: F_CU,
+            to: B_CU,
+            locked: false,
+        }
+    }
+    /// Track A from (0,0) to (10 mm,0), on a 40 mm square board.
+    fn project() -> Project {
+        let q = 20_000_000;
+        let mut b = Board::default();
+        b.tracks.insert(
+            TrackId(1),
+            track("A", Pt::new(0, 0), Pt::new(10_000_000, 0)),
+        );
+        b.outline.push(Drawing {
+            layer: EDGE,
+            width: Nm(0),
+            kind: DrawingKind::Poly(Poly {
+                outer: vec![
+                    Pt::new(-q, -q),
+                    Pt::new(q, -q),
+                    Pt::new(q, q),
+                    Pt::new(-q, q),
+                ],
+                holes: vec![],
+            }),
+        });
+        Project {
+            board: Some(b),
+            ..Default::default()
+        }
+    }
+    fn codes(f: Vec<Finding>) -> Vec<String> {
+        f.into_iter().map(|f| f.code).collect()
+    }
+    fn limits(c: i64) -> Limits {
+        Limits {
+            clearance: Some(Nm(c)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn track_and_via_boundary() {
+        let d = Drc::new(&project());
+        let t = |n, y| {
+            codes(d.clearance(Copper::Track(&track(
+                n,
+                Pt::new(0, y),
+                Pt::new(9_000_000, y),
+            ))))
+        };
+        assert!(t("B", 400_000).is_empty());
+        assert_eq!(t("B", 399_999), ["clearance"]);
+        assert_eq!(t("B", 200_000), ["short"]);
+        assert!(t("A", 0).is_empty());
+        let v = |y| codes(d.clearance(Copper::Via(&via("B", Pt::new(5_000_000, y)))));
+        assert!(v(700_000).is_empty());
+        assert_eq!(v(699_999), ["clearance"]);
+        let mut back = track(
+            "B",
+            Pt::new(5_000_000, -1_000_000),
+            Pt::new(5_000_000, 1_000_000),
+        );
+        assert_eq!(codes(d.clearance(Copper::Track(&back))), ["short"]);
+        back.layer = B_CU;
+        assert!(d.clearance(Copper::Track(&back)).is_empty());
+    }
+
+    #[test]
+    fn rotated_pad_and_back_side() {
+        let mut p = project();
+        let pad = Pad {
+            number: "1".into(),
+            at: Pt::new(0, 0),
+            rot: Angle(90_000),
+            size: Pt::new(2_000_000, 1_000_000),
+            shape: PadShape::Rect,
+            drill: None,
+            layers: vec![F_CU],
+        };
+        // Once rotated, the half length in y is 1 mm: 1 + 0.2 + 0.1 = 1.3 mm.
+        let mut run = |y, back| {
+            let f = Placed {
+                symbol: None,
+                designator: "R1".into(),
+                footprint: Footprint {
+                    pads: vec![pad.clone()],
+                    ..Default::default()
+                },
+                at: Pt::new(5_000_000, y),
+                rot: Angle(0),
+                back,
+                locked: false,
+                nets: [("1".to_string(), NetName("B".into()))].into(),
+            };
+            p.board
+                .as_mut()
+                .unwrap()
+                .footprints
+                .insert(FootprintId(1), f);
+            let d = Drc::new(&p);
+            let c = codes(d.clearance(Copper::Pad(FootprintId(1), "1")));
+            assert_eq!(c, codes(d.check(&Cancel::default())));
+            c
+        };
+        assert!(run(1_300_000, false).is_empty());
+        assert_eq!(run(1_299_999, false), ["clearance"]);
+        assert_eq!(run(0, false), ["short"]);
+        assert!(run(0, true).is_empty());
+    }
+
+    #[test]
+    fn width_ring_edge_boundary() {
+        let run = |w, drill, x| {
+            let mut p = project();
+            let b = p.board.as_mut().unwrap();
+            b.tracks.get_mut(&TrackId(1)).unwrap().width = Nm(w);
+            let mut v = via("B", Pt::new(x, 5_000_000));
+            v.drill = Nm(drill);
+            b.vias.insert(ViaId(1), v);
+            codes(Drc::new(&p).check(&Cancel::default()))
+        };
+        assert!(run(150_000, 540_000, 19_400_000).is_empty());
+        assert_eq!(run(149_999, 540_000, 0), ["track-width"]);
+        assert_eq!(run(150_000, 540_001, 0), ["annular-ring"]);
+        assert_eq!(run(150_000, 540_000, 19_400_001), ["edge-clearance"]);
+        assert_eq!(run(150_000, 540_000, 30_000_000), ["edge-clearance"]);
+    }
+
+    #[test]
+    fn limit_precedence() {
+        let mut p = project();
+        let get = |p: &Project| {
+            Drc::new(p)
+                .limits_for(net("A").as_ref(), F_CU, Pt::new(0, 0))
+                .clearance
+        };
+        assert_eq!(get(&p), Some(Nm(200_000)));
+        let rule = |p: &mut Project, id, scope, c| {
+            let r = Rule {
+                name: String::new(),
+                scope,
+                limits: limits(c),
+            };
+            p.rules.insert(RuleId(id), r);
+        };
+        rule(&mut p, 1, Scope::All, 1);
+        assert_eq!(get(&p), Some(Nm(1)));
+        let ring = vec![
+            Pt::new(-9, -9),
+            Pt::new(9, -9),
+            Pt::new(9, 9),
+            Pt::new(-9, 9),
+        ];
+        rule(&mut p, 2, Scope::Area(ring), 2);
+        assert_eq!(get(&p), Some(Nm(2)));
+        let class = NetClass {
+            name: String::new(),
+            nets: vec![NetName("A".into())],
+            limits: limits(3),
+        };
+        p.classes.insert(ClassId(1), class);
+        assert_eq!(get(&p), Some(Nm(3)));
+        rule(&mut p, 3, Scope::Net(NetName("A".into())), 4);
+        assert_eq!(get(&p), Some(Nm(4)));
+    }
+
+    #[test]
+    fn arc_track_follows_the_arc() {
+        let mut t = track("B", Pt::default(), Pt::default());
+        let r = 5_000_000;
+        t.seg = Seg::Arc {
+            a: Pt::new(r, 0),
+            mid: Pt::new(0, r),
+            b: Pt::new(-r, 0),
+        };
+        let s = track_shape(&t);
+        assert!(
+            s.pts
+                .iter()
+                .all(|p| p.y.0 >= 0 && (dist(*p, Pt::default()) - r as f64).abs() < 2.0)
+        );
+    }
+
+    fn sq(x: i64, y: i64, h: i64) -> Vec<Pt> {
+        [(-h, -h), (h, -h), (h, h), (-h, h)]
+            .map(|(dx, dy)| Pt::new(x + dx, y + dy))
+            .to_vec()
+    }
+    fn zone(n: Option<NetName>, fill: Vec<Poly>) -> Zone {
+        Zone {
+            net: n,
+            layers: vec![F_CU],
+            outline: sq(0, 0, 1_000_000),
+            priority: 0,
+            keepout: false,
+            fill: [(F_CU, fill)].into(),
+            filled_at: Some(1),
+        }
+    }
+    fn poly(outer: Vec<Pt>, holes: Vec<Vec<Pt>>) -> Poly {
+        Poly { outer, holes }
+    }
+    fn placed(x: i64, y: i64, pads: Vec<Pad>) -> Placed {
+        Placed {
+            symbol: None,
+            designator: "J1".into(),
+            footprint: Footprint {
+                pads,
+                ..Default::default()
+            },
+            at: Pt::new(x, y),
+            rot: Angle(0),
+            back: false,
+            locked: false,
+            nets: [("1".to_string(), NetName("B".into()))].into(),
+        }
+    }
+    fn pad(shape: PadShape, size: Pt, drill: Option<Drill>) -> Pad {
+        Pad {
+            number: "1".into(),
+            at: Pt::default(),
+            rot: Angle(0),
+            size,
+            shape,
+            drill,
+            layers: vec![F_CU],
+        }
+    }
+    fn check_with(edit: impl FnOnce(&mut Board)) -> Vec<String> {
+        let mut p = project();
+        let b = p.board.as_mut().unwrap();
+        b.tracks.clear();
+        edit(b);
+        codes(Drc::new(&p).check(&Cancel::default()))
+    }
+    const MM: i64 = 1_000_000;
+
+    #[test]
+    fn pour_against_track_via_and_pad() {
+        // Fill with 5 mm half size, and in its middle a hole with 2 mm half size.
+        let run = |net_: Option<NetName>, edit: &dyn Fn(&mut Board)| {
+            check_with(|b| {
+                let f = poly(sq(0, 0, 5 * MM), vec![sq(0, 0, 2 * MM)]);
+                b.zones.insert(ZoneId(1), zone(net_, vec![f]));
+                edit(b);
+            })
+        };
+        let v = |x| move |b: &mut Board| drop(b.vias.insert(ViaId(1), via("B", Pt::new(x, 0))));
+        for n in [net("A"), None] {
+            // Inside the hole: 2 - 0.4 - 0.2 = 1.4 mm.
+            assert!(run(n.clone(), &v(1_400_000)).is_empty());
+            assert_eq!(run(n.clone(), &v(1_400_001)), ["clearance"]);
+            assert_eq!(run(n.clone(), &v(1_600_000)), ["short"]);
+            assert_eq!(run(n.clone(), &v(3_500_000)), ["short"]);
+            assert!(run(n.clone(), &v(5_600_000)).is_empty());
+            assert_eq!(run(n, &v(5_599_999)), ["clearance"]);
+        }
+        assert!(run(net("B"), &v(3_500_000)).is_empty());
+        let t = |y| {
+            move |b: &mut Board| {
+                let t = track("B", Pt::new(-MM, y), Pt::new(MM, y));
+                b.tracks.insert(TrackId(2), t);
+            }
+        };
+        assert!(run(net("A"), &t(1_700_000)).is_empty());
+        assert_eq!(run(net("A"), &t(1_700_001)), ["clearance"]);
+        assert_eq!(run(net("A"), &t(3_500_000)), ["short"]);
+        let p = |x, h: i64| {
+            move |b: &mut Board| {
+                let q = pad(PadShape::Rect, Pt::new(2 * h, 2 * h), None);
+                b.footprints.insert(FootprintId(1), placed(x, 0, vec![q]));
+            }
+        };
+        assert!(run(net("A"), &p(1_300_000, 500_000)).is_empty());
+        assert_eq!(run(net("A"), &p(1_300_001, 500_000)), ["clearance"]);
+        assert_eq!(run(net("A"), &p(3_500_000, 500_000)), ["short"]);
+        // The pad covers the whole fill.
+        assert_eq!(run(net("A"), &p(0, 9 * MM)), ["short"]);
+    }
+
+    #[test]
+    fn pour_against_pour_and_edge() {
+        let run = |outer: Vec<Pt>, n: &str| {
+            check_with(|b| {
+                let f = poly(sq(0, 0, 5 * MM), vec![sq(0, 0, 2 * MM)]);
+                b.zones.insert(ZoneId(1), zone(net("A"), vec![f]));
+                b.zones
+                    .insert(ZoneId(2), zone(net(n), vec![poly(outer, vec![])]));
+            })
+        };
+        assert!(run(sq(0, 0, 1_800_000), "B").is_empty());
+        assert_eq!(run(sq(0, 0, 1_800_001), "B"), ["clearance"]);
+        assert_eq!(run(sq(0, 0, 2 * MM), "B"), ["short"]);
+        assert_eq!(run(sq(3_500_000, 0, MM), "B"), ["short"]);
+        assert!(run(sq(3_500_000, 0, MM), "A").is_empty());
+        // The board edge is at 20 mm.
+        assert!(run(sq(0, 10 * MM, 9_800_000 - 5 * MM), "A").is_empty());
+        assert!(run(sq(0, 18_800_000, MM), "A").is_empty());
+        assert_eq!(run(sq(0, 18_800_001, MM), "A"), ["edge-clearance"]);
+        assert_eq!(run(sq(0, 30 * MM, MM), "A"), ["edge-clearance"]);
+        // One piece breaks the clearance, the other lies fully inside: the short takes precedence.
+        let both = check_with(|b| {
+            let f = poly(sq(0, 0, 5 * MM), vec![]);
+            b.zones.insert(ZoneId(1), zone(net("A"), vec![f]));
+            let near = poly(sq(6_100_000, 0, MM), vec![]);
+            let inside = poly(sq(0, 0, MM), vec![]);
+            b.zones
+                .insert(ZoneId(2), zone(net("B"), vec![near, inside]));
+        });
+        assert_eq!(both, ["short"]);
+        // A board cutout inside the fill.
+        let slot = |r| {
+            check_with(|b| {
+                let f = poly(sq(0, 0, 5 * MM), vec![sq(0, 0, 2 * MM)]);
+                b.zones.insert(ZoneId(1), zone(net("A"), vec![f]));
+                b.outline.push(Drawing {
+                    layer: EDGE,
+                    width: Nm(0),
+                    kind: DrawingKind::Circle {
+                        c: Pt::new(if r > MM { 0 } else { 3_500_000 }, 0),
+                        r: Nm(r),
+                    },
+                });
+            })
+        };
+        assert!(slot(1_800_000).is_empty());
+        assert_eq!(slot(1_800_001), ["edge-clearance"]);
+        assert_eq!(slot(100_000), ["edge-clearance"]);
+    }
+
+    #[test]
+    fn unfilled_zone_warns_and_its_stale_copper_is_ignored() {
+        let mut p = project();
+        let mut z = zone(net("B"), vec![poly(sq(0, 0, 5 * MM), vec![])]);
+        z.filled_at = None;
+        let b = p.board.as_mut().unwrap();
+        b.zones.insert(ZoneId(1), z.clone());
+        let f = Drc::new(&p).check(&Cancel::default());
+        assert_eq!(f[0].severity, Severity::Warning);
+        assert_eq!(codes(f), ["zone-unfilled"]);
+        z.keepout = true;
+        z.layers = vec![B_CU];
+        p.board.as_mut().unwrap().zones.insert(ZoneId(1), z);
+        assert!(Drc::new(&p).check(&Cancel::default()).is_empty());
+    }
+
+    #[test]
+    fn keepout_boundary() {
+        // Keepout: F_CU only, a square with 1 mm half size.
+        let run = |edit: &dyn Fn(&mut Board)| {
+            check_with(|b| {
+                let mut z = zone(None, vec![]);
+                (z.keepout, z.filled_at) = (true, None);
+                b.zones.insert(ZoneId(1), z);
+                edit(b);
+            })
+        };
+        let v = |x| run(&|b| drop(b.vias.insert(ViaId(1), via("B", Pt::new(x, 0)))));
+        assert!(v(1_400_000).is_empty());
+        assert_eq!(v(1_399_999), ["keepout"]);
+        assert_eq!(v(0), ["keepout"]);
+        let t = |y, layer| {
+            run(&|b| {
+                let mut t = track("B", Pt::new(-3 * MM, y), Pt::new(3 * MM, y));
+                t.layer = layer;
+                b.tracks.insert(TrackId(1), t);
+            })
+        };
+        assert!(t(1_100_000, F_CU).is_empty());
+        assert_eq!(t(1_099_999, F_CU), ["keepout"]);
+        assert!(t(0, B_CU).is_empty());
+        let p = |x, h: i64, shape: PadShape, drill: Option<Drill>| {
+            run(&|b| {
+                let q = pad(shape.clone(), Pt::new(2 * h, 2 * h), drill.clone());
+                b.footprints.insert(FootprintId(1), placed(x, 0, vec![q]));
+            })
+        };
+        assert!(p(1_500_000, 500_000, PadShape::Rect, None).is_empty());
+        assert_eq!(p(1_499_999, 500_000, PadShape::Rect, None), ["keepout"]);
+        for h in [500_000, MM, 2 * MM] {
+            assert_eq!(p(0, h, PadShape::Rect, None), ["keepout"]);
+        }
+        // A mounting hole has no copper; a non-plated pad with a ring does.
+        let npth = |d| {
+            Some(Drill {
+                size: Pt::new(d, d),
+                plated: false,
+            })
+        };
+        assert!(p(0, 500_000, PadShape::Round, npth(MM)).is_empty());
+        assert_eq!(p(0, 500_000, PadShape::Round, npth(MM - 1)), ["keepout"]);
+
+        // The query used by the router reports it too.
+        let mut p = project();
+        let mut z = zone(None, vec![]);
+        (z.keepout, z.outline) = (true, sq(0, 5 * MM, MM));
+        p.board.as_mut().unwrap().zones.insert(ZoneId(1), z);
+        let d = Drc::new(&p);
+        let q = |x| codes(d.clearance(Copper::Via(&via("B", Pt::new(x, 5 * MM)))));
+        assert!(q(1_400_000).is_empty());
+        assert_eq!(q(1_399_999), ["keepout"]);
+    }
+
+    #[test]
+    fn hole_to_hole_boundary() {
+        // Same net: only the hole rule applies, not clearance. 0.4 + 0.25 = 0.65 mm.
+        let two = |x, from, to| {
+            check_with(|b| {
+                b.vias.insert(ViaId(1), via("B", Pt::default()));
+                let mut v = via("B", Pt::new(x, 0));
+                (v.from, v.to) = (from, to);
+                b.vias.insert(ViaId(2), v);
+            })
+        };
+        assert!(two(650_000, F_CU, B_CU).is_empty());
+        assert_eq!(two(649_999, F_CU, B_CU), ["hole-to-hole"]);
+        assert_eq!(two(0, F_CU, B_CU), ["hole-to-hole"]);
+        let buried = check_with(|b| {
+            for (id, from, to) in [(1, 0, 1), (2, 2, 3)] {
+                let mut v = via("B", Pt::default());
+                (v.from, v.to) = (LayerId(from), LayerId(to));
+                b.vias.insert(ViaId(id), v);
+            }
+        });
+        assert!(buried.is_empty());
+        // The rotated oval hole reaches 1 mm in y: 1 + 0.2 + 0.25 = 1.45 mm.
+        let oval = |y, plated| {
+            check_with(|b| {
+                let mut q = pad(
+                    PadShape::Oval,
+                    Pt::new(3 * MM, 2 * MM),
+                    Some(Drill {
+                        size: Pt::new(2 * MM, MM),
+                        plated,
+                    }),
+                );
+                q.rot = Angle(90_000);
+                b.footprints.insert(FootprintId(1), placed(0, 0, vec![q]));
+                b.vias.insert(ViaId(1), via("B", Pt::new(0, y)));
+            })
+        };
+        for plated in [true, false] {
+            assert!(oval(1_450_000, plated).is_empty());
+            assert_eq!(oval(1_449_999, plated), ["hole-to-hole"]);
+        }
+    }
+
+    #[test]
+    fn via_size_boundary() {
+        let run = |size, drill| {
+            check_with(|b| {
+                let mut v = via("B", Pt::default());
+                (v.size, v.drill) = (Nm(size), Nm(drill));
+                b.vias.insert(ViaId(1), v);
+            })
+        };
+        assert!(run(800_000, 400_000).is_empty());
+        assert_eq!(run(799_999, 400_000), ["via-size"]);
+        assert_eq!(run(800_000, 399_999), ["via-size"]);
+    }
+}

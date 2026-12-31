@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "v7"] }
+rstar = "0.12"
+i_overlay = "9"
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
+egui_extras = { version = "0.38", features = ["svg"] }
+cc-geom = { path = "crates/cc-geom" }
+cc-model = { path = "crates/cc-model" }
+cc-net = { path = "crates/cc-net" }
+cc-drc = { path = "crates/cc-drc" }
+cc-spice = { path = "crates/cc-spice" }
+cc-route = { path = "crates/cc-route" }
+cc-pour = { path = "crates/cc-pour" }
+cc-kicad = { path = "crates/cc-kicad" }
+cc-fab = { path = "crates/cc-fab" }
+cc-engine = { path = "crates/cc-engine" }
+cc-mcp = { path = "crates/cc-mcp" }
+cc-agent = { path = "crates/cc-agent" }
+cc-look = { path = "crates/cc-look" }
+cc-ui = { path = "crates/cc-ui" }
+cc-canvas = { path = "crates/cc-canvas" }
+cc-app = { path = "crates/cc-app" }
+
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

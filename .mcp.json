@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "circuitcraft": {
+      "command": "cargo",
+      "args": ["run", "-q", "-p", "circuitcraft-cli", "--", "mcp"]
+    }
+  }
+}

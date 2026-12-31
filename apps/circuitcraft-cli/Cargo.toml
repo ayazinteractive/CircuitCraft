@@ -1,0 +1,15 @@
+[package]
+name = "circuitcraft-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cc-mcp.workspace = true
+cc-engine.workspace = true
+cc-model.workspace = true
+serde_json.workspace = true

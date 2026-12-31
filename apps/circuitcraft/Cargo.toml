@@ -1,0 +1,12 @@
+[package]
+name = "circuitcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cc-app.workspace = true
