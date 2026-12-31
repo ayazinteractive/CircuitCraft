@@ -64,7 +64,7 @@ call_command {"id": "erc.run"}
 
 ## Installed libraries
 
-`library.search` also looks through the KiCad libraries on this computer; `ready` is false while they are still being read.
+`library.search` also looks through the KiCad libraries on this computer; `installed_error` says why if it could not.
 An id looks like `Device:R`. `schematic.place` takes it directly and copies the part into the project.
 `library.footprints` lists what fits a part.
 

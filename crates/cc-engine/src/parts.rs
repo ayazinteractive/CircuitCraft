@@ -35,7 +35,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Search library",
         "search",
         Read,
-        r#"{"type":"object","description":"Every word must match. ready is false while the installed libraries are still being read; ask again then","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Default 50"},"installed":{"type":"boolean","description":"true: only installed libraries; false: only built-in and project parts"}},"required":["query"],"additionalProperties":false}"#
+        r#"{"type":"object","description":"Every word must match. installed_error says why the installed libraries could not be read","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Default 50"},"installed":{"type":"boolean","description":"true: only installed libraries; false: only built-in and project parts"}},"required":["query"],"additionalProperties":false}"#
     ),
     command!(
         "library.footprints",
@@ -76,7 +76,7 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// `None` if the command is not one of this module's.
 pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Option<Res<Value>> {
     Some(match id {
-        "library.search" => search(v, next),
+        "library.search" => search(v, next, access),
         "library.footprints" => parse(v).and_then(|q| footprints(next, q, access)),
         "library.add" => parse::<Add>(v)
             .and_then(|q| add(next, &q.part, q.footprint.as_deref(), access))
@@ -104,24 +104,13 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
 fn index(cancel: &Cancel) -> Res<Arc<Index>> {
     cc_library::open_default(cancel).map_err(|e| err("library", e))
 }
-/// The same without waiting: reading starts in the background.
-fn index_now() -> Option<Arc<Index>> {
-    static START: std::sync::Once = std::sync::Once::new();
-    let index = cc_library::shared();
-    if index.is_none() {
-        START.call_once(|| {
-            std::thread::spawn(|| cc_library::open_default(&Cancel::default()));
-        });
-    }
-    index
-}
 fn limit(n: Option<usize>) -> Res<usize> {
     match n.unwrap_or(50) {
         n @ 1..=1000 => Ok(n),
         _ => Err(bad("limit", "Limit must be between 1 and 1000")),
     }
 }
-fn search(v: &Value, next: &Project) -> Res<Value> {
+fn search(v: &Value, next: &Project, access: &Access) -> Res<Value> {
     let q = parse::<Query>(v)?;
     let limit = limit(q.limit)?;
     let query = q.query.to_lowercase();
@@ -146,18 +135,22 @@ fn search(v: &Value, next: &Project) -> Res<Value> {
         }
     }
     let mut parts: Vec<Value> = found.into_values().take(limit).collect();
-    let index = index_now();
-    if q.installed != Some(false)
-        && let Some(index) = &index
-    {
-        let hits = index.search(&q.query, limit - parts.len());
-        parts.extend(hits.into_iter().map(|e| {
-            json!({"id": e.id, "name": e.id.split_once(':').map_or("", |x| x.1),
+    let mut out = json!({});
+    if q.installed != Some(false) {
+        match index(&access.cancel) {
+            Err(e) => out["installed_error"] = json!(e.message),
+            Ok(index) => {
+                let hits = index.search(&q.query, limit - parts.len());
+                parts.extend(hits.into_iter().map(|e| {
+                    json!({"id": e.id, "name": e.id.split_once(':').map_or("", |x| x.1),
                 "description": e.description, "pins": e.pins, "footprint": e.footprint,
                 "source": "installed"})
-        }));
+                }));
+            }
+        }
     }
-    Ok(json!({"parts": parts, "ready": index.is_some()}))
+    out["parts"] = json!(parts);
+    Ok(out)
 }
 /// A project part by id or name.
 fn find(p: &Project, key: &str) -> Option<PartId> {
@@ -515,8 +508,11 @@ mod tests {
             json!({"query": "lm358", "installed": true}),
         );
         assert_eq!(
-            (v["ready"].as_bool(), v["parts"][0]["pins"].as_u64()),
-            (Some(true), Some(8))
+            (
+                v["installed_error"].as_str(),
+                v["parts"][0]["pins"].as_u64()
+            ),
+            (None, Some(8))
         );
         let lm = v["parts"][0]["id"].clone();
         assert_eq!(lm, "Amplifier_Operational:LM358");
