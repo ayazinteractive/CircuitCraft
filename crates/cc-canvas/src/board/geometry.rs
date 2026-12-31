@@ -45,11 +45,12 @@ pub fn locate(b: &Board, item: &Item) -> Option<Pt> {
         _ => None,
     }
 }
-/// The 45° segment first, then the straight one.
-pub(super) fn path45(a: Pt, b: Pt) -> Vec<Pt> {
+/// The 45° segment first, then the straight one, or the other way round.
+pub(super) fn path45(a: Pt, b: Pt, straight: bool) -> Vec<Pt> {
     let (dx, dy) = (b.x.0 - a.x.0, b.y.0 - a.y.0);
     let m = dx.abs().min(dy.abs());
-    let mut v = vec![a, a + Pt::new(dx.signum() * m, dy.signum() * m), b];
+    let d = Pt::new(dx.signum() * m, dy.signum() * m);
+    let mut v = vec![a, if straight { b - d } else { a + d }, b];
     v.dedup();
     v
 }
@@ -112,7 +113,8 @@ pub(super) fn pad_ring(f: &Placed, pad: &Pad) -> Vec<Pt> {
         .map(|q| to_board(f, place(q, pad.at, pad.rot, false)))
         .collect()
 }
-pub(super) fn seg_pts(s: &Seg) -> Vec<Pt> {
+/// The segment as points; an arc in 24 steps.
+pub fn seg_pts(s: &Seg) -> Vec<Pt> {
     let (a, m, b) = match *s {
         Seg::Line { a, b } => return vec![a, b],
         Seg::Arc { a, mid, b } => (a, mid, b),
@@ -237,6 +239,29 @@ pub(super) fn copper_at(b: &Board, p: Pt, l: LayerId, tol: f64) -> Option<(Pt, O
         end.map(|q| (*q, t.net.clone()))
     })
 }
+/// Like `copper_at`, but also anywhere along a track: the place on it that is closest to `on`.
+pub(super) fn touch_at(
+    b: &Board,
+    p: Pt,
+    l: LayerId,
+    tol: f64,
+    on: Pt,
+) -> Option<(Pt, Option<NetName>)> {
+    copper_at(b, p, l, tol).or_else(|| {
+        let own = b.tracks.values().filter(|t| t.layer == l);
+        own.filter(|t| near_seg(p, &t.seg, t.width.0 as f64 / 2.0 + tol))
+            .find_map(|t| {
+                let Seg::Line { a, b } = t.seg else {
+                    return None;
+                };
+                let (dx, dy) = ((b.x.0 - a.x.0) as f64, (b.y.0 - a.y.0) as f64);
+                let along = (on.x.0 - a.x.0) as f64 * dx + (on.y.0 - a.y.0) as f64 * dy;
+                let k = (along / (dx * dx + dy * dy).max(1.0)).clamp(0.0, 1.0);
+                let q = a + Pt::new((dx * k).round() as i64, (dy * k).round() as i64);
+                Some((q, t.net.clone()))
+            })
+    })
+}
 /// The net under the pointer, on the active layer first.
 pub(super) fn net_at(b: &Board, p: Pt, tol: f64, s: &State) -> Option<NetName> {
     if let Some((_, Some(n))) = copper_at(b, p, s.active, 0.0) {
@@ -346,6 +371,17 @@ pub(super) fn hit(b: &Board, p: Pt, tol: f64, s: &State) -> Option<Item> {
         .map(|(id, _)| Item::Footprint(*id))
 }
 
+/// The zone whose copper is under the pointer; the one with the highest priority on the active layer first. A click
+/// selects it there, but only its edge can be dragged: elsewhere a drag draws a selection box.
+pub(super) fn zone_at(b: &Board, p: Pt, s: &State) -> Option<Item> {
+    let inside = b.zones.iter().filter(|(_, z)| {
+        !is_teardrop(z) && z.layers.iter().any(|l| s.shows(*l)) && in_ring(p, &z.outline)
+    });
+    inside
+        .filter(|_| !s.skip.contains(&Kind::Zone))
+        .max_by_key(|(_, z)| (z.layers.contains(&s.active), z.priority))
+        .map(|(id, _)| Item::Zone(*id))
+}
 /// Every item the filter and the visible layers allow. With a box: the ones inside it, or with `touch` also the
 /// ones it crosses.
 pub fn items_in(b: &Board, s: &State, area: Option<(Pt, Pt)>, touch: bool) -> Vec<Item> {
@@ -572,6 +608,39 @@ pub(super) fn rats_now(ui: &egui::Ui, id: egui::Id, b: &Board) -> Rats {
     let v: Rats = Arc::new(ratsnest(b));
     ui.data_mut(|d| d.insert_temp(id, (key, v.clone())));
     v
+}
+/// Asks the fabrication files where the designators go, when something they depend on changed.
+pub(super) fn place_labels(b: &Board, s: &mut State) {
+    let mut h = std::hash::DefaultHasher::new();
+    for (k, f) in &b.footprints {
+        let art = (f.footprint.pads.len(), f.footprint.drawings.len());
+        (k, f.at, f.rot, f.back, &f.designator, art).hash(&mut h);
+    }
+    let edges = b
+        .drawings
+        .values()
+        .filter(|d| [F_SILK, B_SILK, EDGE].contains(&d.layer));
+    for d in b.outline.iter().chain(edges) {
+        d.layer.hash(&mut h);
+        lines(&d.kind).hash(&mut h);
+        if let DrawingKind::Text {
+            at,
+            text,
+            height,
+            rot,
+        } = &d.kind
+        {
+            (at, text, height, rot).hash(&mut h);
+        }
+    }
+    let key = h.finish();
+    if s.labels.0 != key {
+        let all = cc_fab::common::designators(b);
+        let all = all
+            .into_iter()
+            .filter_map(|(id, at)| Some((id, at - b.footprints.get(&id)?.at)));
+        s.labels = (key, all.collect());
+    }
 }
 /// What is not connected yet. A line that ends somewhere on a pad is drawn to the middle of the pad.
 pub fn ratsnest(b: &Board) -> Vec<(NetName, Pt, Pt)> {

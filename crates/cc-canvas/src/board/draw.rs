@@ -80,30 +80,37 @@ impl Draw {
     }
     /// Even-odd scanline fill, for concave areas and areas with holes.
     fn fill(&self, rings: &[Vec<Pt>], c: Color32) {
-        let (top, rows) = (self.r.top(), self.r.height().ceil().max(0.0) as usize);
+        let step = 1.0 / self.p.ctx().pixels_per_point();
+        let top = self.r.top();
+        let rows = (self.r.height() / step).ceil().max(0.0) as usize;
         let mut xs = vec![Vec::new(); rows];
         for w in rings.iter().flat_map(|v| v.windows(2)) {
             let (a, b) = (self.at(w[0]), self.at(w[1]));
             let (a, b) = if a.y <= b.y { (a, b) } else { (b, a) };
-            let row = |y: f32| ((y - top - 0.5).ceil().max(0.0) as usize).min(rows);
+            let row = |y: f32| (((y - top) / step - 0.5).ceil().max(0.0) as usize).min(rows);
             for (i, x) in xs.iter_mut().enumerate().take(row(b.y)).skip(row(a.y)) {
-                let y = top + i as f32 + 0.5;
+                let y = top + (i as f32 + 0.5) * step;
                 x.push(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y));
             }
         }
         let mut mesh = egui::Mesh::default();
         for (i, x) in xs.iter_mut().enumerate() {
             x.sort_by(f32::total_cmp);
-            let y = top + i as f32;
+            let y = top + i as f32 * step;
             for s in x.as_chunks::<2>().0 {
                 let (l, r) = (s[0].max(self.r.left()), s[1].min(self.r.right()));
                 if l < r {
-                    let q = Rect::from_min_max(Pos2::new(l, y), Pos2::new(r, y + 1.0));
+                    let q = Rect::from_min_max(Pos2::new(l, y), Pos2::new(r, y + step));
                     mesh.add_colored_rect(q, c);
                 }
             }
         }
         self.p.add(mesh);
+    }
+    /// A filled area in a solid color with smooth edges.
+    fn area(&self, rings: &[Vec<Pt>], c: Color32) {
+        self.fill(rings, c);
+        rings.iter().for_each(|v| self.stroke(v, 1.0, c));
     }
     /// Diagonal lines inside a closed ring.
     fn hatch(&self, ring: &[Pt], c: Color32) {
@@ -216,7 +223,7 @@ impl Draw {
             return;
         }
         if matches!(pad.shape, PadShape::Polygon(_)) {
-            self.fill(&[closed(&r)], c);
+            self.area(&[closed(&r)], c);
         } else {
             self.p.add(Shape::convex_polygon(v, c, Stroke::NONE));
         }
@@ -296,14 +303,15 @@ impl Draw {
                     continue;
                 }
                 // A stale fill is drawn faded.
-                let alpha = match z.filled_at {
-                    None => 0.1,
-                    Some(_) if is_teardrop(z) => 1.0,
-                    Some(_) => 0.35,
-                };
+                let fresh = z.filled_at.is_some() || s.pouring;
                 for poly in z.fill.get(&l).into_iter().flatten() {
                     let v = lines(&DrawingKind::Poly(poly.clone()));
-                    self.fill(&v, tint(c, &z.net).gamma_multiply(alpha));
+                    let c = tint(c, &z.net);
+                    match (fresh, is_teardrop(z)) {
+                        (true, true) => self.area(&v, c),
+                        (true, false) => self.fill(&v, c.gamma_multiply(0.35)),
+                        (false, _) => self.fill(&v, c.gamma_multiply(0.1)),
+                    }
                 }
                 if is_teardrop(z) {
                     continue;
@@ -317,6 +325,7 @@ impl Draw {
             for (id, t) in b.tracks.iter().filter(|(_, t)| t.layer == l) {
                 if skip.is_none_or(|g| !g.tracks.contains_key(id)) {
                     self.path(&seg_pts(&t.seg), t.width.0, tint(c, &t.net));
+                    self.track_label(t);
                 }
             }
             for f in &fps {
@@ -354,10 +363,19 @@ impl Draw {
             let q = self.at(v.at);
             let gone = skip.is_some_and(|g| g.vias.contains_key(id));
             if !gone && self.visible(&[q], self.px(v.size.0)) {
-                self.p
-                    .circle_filled(q, self.px(v.size.0) / 2.0, tint(self.e.via, &v.net));
-                self.p
-                    .circle_filled(q, self.px(v.drill.0) / 2.0, self.t.canvas);
+                let (r, hole) = (self.px(v.size.0) / 2.0, self.px(v.drill.0) / 2.0);
+                // A dark edge sets it off from copper of any color.
+                if r > 3.0 {
+                    let edge = self.e.board.gamma_multiply(0.6);
+                    self.p.circle_filled(q, r + 1.0, edge);
+                }
+                self.p.circle_filled(q, r, tint(self.e.via, &v.net));
+                self.p.circle_filled(q, hole, self.t.canvas);
+                if r > 8.0 {
+                    // The plated wall of the hole.
+                    let wall = Stroke::new((r * 0.12).min(3.0), self.e.pad);
+                    self.p.circle_stroke(q, hole, wall);
+                }
             }
         }
         for f in &fps {
@@ -378,13 +396,6 @@ impl Draw {
                     self.drawing(d, l, Some(f), self.color(l).gamma_multiply(k));
                 }
             }
-            let silk = if f.back { B_SILK } else { F_SILK };
-            if vis(silk) && !f.designator.is_empty() {
-                let (lo, hi) = fp_bounds(f);
-                let at = Pt::new((lo.x.0 + hi.x.0) / 2, lo.y.0 - 800_000);
-                let c = self.color(silk);
-                self.text(at, &f.designator, Nm(1_000_000), 120_000, (0, f.back), c);
-            }
         }
         for (id, d) in b.drawings.iter().filter(|(_, d)| vis(d.layer)) {
             if skip.is_none_or(|g| !g.drawings.contains_key(id)) {
@@ -399,6 +410,56 @@ impl Draw {
             }
         }
     }
+    /// Designators where the fabrication files print them; over everything else, so vias do not cut them.
+    fn designators(&self, base: &Board, s: &State, ghost: Option<&Board>) {
+        for (id, f) in &base.footprints {
+            let moved = ghost.and_then(|g| g.footprints.get(id));
+            let Some(at) = s.labels.1.get(id).copied() else {
+                continue;
+            };
+            let now = moved.unwrap_or(f);
+            let silk = if now.back { B_SILK } else { F_SILK };
+            if s.shows(silk) && !f.designator.is_empty() {
+                let (at, height) = (now.at + at, cc_fab::common::HEIGHT);
+                let c = self.color(silk);
+                let pen = height.0 / 100 * 15;
+                self.text(at, &f.designator, height, pen, (0, now.back), c);
+            }
+        }
+    }
+    /// The net name along a track that is wide and long enough on the screen.
+    fn track_label(&self, t: &Track) {
+        let (Some(net), Seg::Line { a, b }) = (&t.net, &t.seg) else {
+            return;
+        };
+        let size = (self.px(t.width.0) * 0.7).min(13.0);
+        if size < 8.0 {
+            return;
+        }
+        let (a, b) = (self.at(*a), self.at(*b));
+        // The middle of what is in view.
+        let long = a.distance(b);
+        let steps = (long / 40.0).ceil().clamp(1.0, 500.0) as usize;
+        let seen = (0..=steps).map(|i| a + (b - a) * (i as f32 / steps as f32));
+        let seen: Vec<_> = seen.filter(|q| self.r.contains(*q)).collect();
+        let (Some(from), Some(to)) = (seen.first(), seen.last()) else {
+            return;
+        };
+        let font = FontId::monospace(size);
+        let text = self.p.layout_no_wrap(net.0.clone(), font, Color32::WHITE);
+        if from.distance(*to) < text.size().x + 12.0 {
+            return;
+        }
+        let mut angle = (b - a).angle();
+        if angle.abs() > std::f32::consts::FRAC_PI_2 + 0.01 {
+            angle -= std::f32::consts::PI * angle.signum();
+        }
+        let half = egui::emath::Rot2::from_angle(angle) * (text.size() / 2.0);
+        let at = from.lerp(*to, 0.5) - half;
+        let ink = Color32::WHITE.gamma_multiply(0.85);
+        self.p
+            .add(egui::epaint::TextShape::new(at, text, ink).with_angle(angle));
+    }
     /// `ghost` holds the items being dragged, already moved by `by`.
     pub fn board(
         &self,
@@ -410,8 +471,15 @@ impl Draw {
         rats: &Rats,
     ) {
         let edge: Vec<_> = b.outline.iter().flat_map(|d| lines(&d.kind)).collect();
+        let mut body = edge.clone();
+        let cut = b.drawings.iter().filter(|(id, d)| {
+            d.layer == EDGE && ghost.is_none_or(|g| !g.drawings.contains_key(id))
+        });
+        let moved = ghost.into_iter().flat_map(|g| &g.drawings);
+        let cut = cut.chain(moved.filter(|d| d.1.layer == EDGE));
+        body.extend(cut.flat_map(|(_, d)| lines(&d.kind)));
         // A little lighter than what is around it, so the board reads as an object.
-        self.fill(&edge, self.e.board.lerp_to_gamma(self.t.text, 0.06));
+        self.fill(&body, self.e.board.lerp_to_gamma(self.t.text, 0.06));
         if !s.hide_grid {
             self.grid();
         }
@@ -419,7 +487,12 @@ impl Draw {
             Item::Net(n) => Some(n),
             _ => None,
         });
-        let hot: Vec<&NetName> = picked.chain(&s.hover_net).collect();
+        let drawn = if s.tool == "track" {
+            s.track_net(b)
+        } else {
+            None
+        };
+        let hot: Vec<&NetName> = picked.chain(&s.hover_net).chain(&drawn).collect();
         self.items(b, s, ghost, &hot);
         if s.shows(EDGE) {
             for v in &edge {
@@ -441,9 +514,13 @@ impl Draw {
         if let Some(g) = ghost {
             self.items(g, s, None, &hot);
         }
+        self.designators(b, s, ghost);
         for item in &s.selected {
             let moving = ghost.filter(|_| movable(b, item));
-            self.mark(moving.unwrap_or(b), item, 2.0, self.e.selection);
+            let b = moving.unwrap_or(b);
+            // Selections are as blue as the bottom copper, so they get a dark edge.
+            self.mark(b, item, 4.0, self.e.board.gamma_multiply(0.75));
+            self.mark(b, item, 2.0, self.e.selection);
         }
         if let Some(item) = s.hover.as_ref().filter(|i| !s.selected.contains(i)) {
             self.mark(b, item, 1.0, self.t.text);
@@ -463,6 +540,12 @@ impl Draw {
             .collect();
         // Many lines together would hide the board, so they get quieter.
         let quiet = 0.38 * (400.0 / rats.len().max(1) as f32).clamp(0.3, 1.0);
+        // While some of them matter more, the rest step back.
+        let quiet = if own.is_empty() && s.draft.is_empty() {
+            quiet
+        } else {
+            quiet * 0.45
+        };
         for (net, a, z) in rats.iter() {
             let end = |q: &Pt| match by {
                 Some(by) if own.contains(q) => *q + by,
@@ -615,10 +698,18 @@ impl Draw {
         let dot = |q: Pt| {
             self.p.circle_filled(self.at(q), 3.0, accent);
         };
+        let to = s.cursor.filter(|_| inside);
+        if let Some((d, by)) = s.stamp.as_ref().zip(to) {
+            let mut b = Board::default();
+            b.drawings.insert(ShapeId::default(), d.clone());
+            let b = moved(&b, &[Item::BoardShape(ShapeId::default())], by);
+            for d in b.drawings.values() {
+                self.drawing(d, d.layer, None, self.color(d.layer).gamma_multiply(0.7));
+            }
+        }
         let Some(&first) = s.draft.first() else {
             return;
         };
-        let to = s.cursor.filter(|_| inside);
         match s.tool.as_str() {
             "track" | "pair" => {
                 let c = self.color(s.active);
@@ -626,7 +717,13 @@ impl Draw {
                     .and_then(|_| s.track_path())
                     .unwrap_or_else(|| s.draft.clone());
                 let w = if s.width.0 > 0 { s.width.0 } else { 200_000 };
-                self.path(&path, w, c.lerp_to_gamma(Color32::WHITE, 0.25));
+                if s.tool == "pair" && s.preview.is_some() {
+                    // Both tracks are on the board shown; this is their middle.
+                    self.dashed(&path, 1.0, self.t.text);
+                } else {
+                    let c = if s.blocked.is_some() { self.e.drc } else { c };
+                    self.path(&path, w, c.lerp_to_gamma(Color32::WHITE, 0.25));
+                }
                 if s.tool == "track"
                     && let Some((a, z, _)) = tools::target(s)
                 {
@@ -652,8 +749,12 @@ impl Draw {
                 dot(first);
             }
             _ => {
-                let mut v = s.draft.clone();
-                v.extend(to);
+                let edge = s.edge(to);
+                let mut v: Vec<Pt> = edge.iter().flat_map(seg_pts).collect();
+                v.dedup();
+                if v.is_empty() {
+                    v.push(first);
+                }
                 if v.len() > 2 {
                     self.fill(&[closed(&v)], accent.gamma_multiply(0.12));
                     self.dashed(&[v[v.len() - 1], first], 1.0, accent);

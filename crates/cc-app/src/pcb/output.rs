@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 pub struct Form {
     /// Empty: the project's own folder.
     folder: String,
-    /// Why nothing was written, and whether trying again may go on anyway.
-    problem: Option<(String, Option<Go>)>,
+    /// Why nothing was written, and the button that goes on anyway.
+    problem: Option<(String, Option<(Go, &'static str)>)>,
     done: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Go {
+    /// The command and the file it writes in the folder; none for everything.
+    one: Option<(&'static str, &'static str)>,
     overwrite: bool,
     force: bool,
 }
@@ -55,6 +57,9 @@ pub fn export(s: &mut AppState, id: &str) -> Result<String, String> {
         "export.gerber" => dir,
         "export.bom" => dir.join("bom.csv"),
         "export.pdf" => dir.join(format!("{name}.pdf")),
+        "export.ipc2581" => dir.join(format!("{name}.xml")),
+        "export.ipc356" => dir.join(format!("{name}.ipc")),
+        "export.odb" => dir.join(format!("{name}-odb.tgz")),
         _ => dir.join(format!("{name}.kicad_pcb")),
     };
     let now = Instant::now();
@@ -73,13 +78,23 @@ pub fn export(s: &mut AppState, id: &str) -> Result<String, String> {
     Ok(format!("Exported: {}", path.display()))
 }
 
-const FILES: [(&str, &str); 6] = [
+const FILES: [(&str, &str); 7] = [
     ("Gerber X2", "copper, mask, paste, silkscreen, outline"),
     ("Drill files", "plated and unplated holes"),
     ("Parts list", "BOM as CSV"),
     ("Pick and place", "positions of the fitted parts"),
     ("PDF", "schematic and board"),
+    ("Exchange", "IPC-2581, ODB++ and IPC-D-356 netlist"),
     ("KiCad PCB", "the board for other tools"),
+];
+/// Single files: the button, the command, and what the file is called after the name of the project.
+const SINGLE: [(&str, &str, &str); 6] = [
+    ("Gerber", "export.gerber", "-gerber"),
+    ("IPC-2581", "export.ipc2581", ".xml"),
+    ("ODB++ folder", "export.odb", "-odb"),
+    ("ODB++ .tgz", "export.odb", "-odb.tgz"),
+    ("IPC-D-356 netlist", "export.ipc356", ".ipc"),
+    ("PDF", "export.pdf", ".pdf"),
 ];
 fn write(s: &mut AppState, form: &mut Form, go: Go) {
     let path = match form.folder.trim() {
@@ -101,22 +116,41 @@ fn write(s: &mut AppState, form: &mut Form, go: Go) {
             return;
         }
     };
-    let params = json!({"path": path, "overwrite": go.overwrite, "force": go.force});
-    match s.session.execute("export.all", &params) {
+    let mut params = json!({"path": path, "overwrite": go.overwrite});
+    let id = go.one.map_or("export.all", |o| o.0);
+    if let Some((_, end)) = go.one {
+        if let Err(e) = std::fs::create_dir_all(&path) {
+            form.problem = Some((format!("{}: {e}", path.display()), None));
+            return;
+        }
+        let name = safe_name(&s.session.project().name);
+        params["path"] = json!(path.join(name + end));
+        if id == "export.pdf" {
+            params["what"] = json!("both");
+        }
+    } else {
+        params["force"] = json!(go.force);
+    }
+    match s.session.execute(id, &params) {
+        Ok(_) if go.one.is_some() => {
+            let to = params["path"].as_str().unwrap_or_default();
+            form.done = Some(format!("Written: {to}"));
+        }
         Ok(v) => {
             let n = v["files"].as_array().map_or(0, Vec::len);
             form.done = Some(format!("{n} files written to {}", path.display()));
         }
         Err(e) => {
             let retry = match e.code.as_str() {
-                "exists" => Some(Go {
-                    overwrite: true,
-                    ..go
-                }),
-                "not_ready" => Some(Go { force: true, ..go }),
+                "exists" => {
+                    let overwrite = true;
+                    Some((Go { overwrite, ..go }, "Replace the files"))
+                }
+                "not_ready" => Some((Go { force: true, ..go }, "Export anyway")),
                 _ => None,
             };
             let text = match e.code.as_str() {
+                "exists" if go.one.is_some() => "This file is already in the folder.".into(),
                 "exists" => "The folder already holds output files.".into(),
                 "not_ready" => {
                     "The board still has design rule errors or missing connections.".into()
@@ -195,20 +229,16 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
             }
         });
         if let Some((text, retry)) = &form.problem {
-            dock::note(ui, Tone::Error, text);
-            if let Some(g) = retry {
-                let was = Go {
-                    overwrite: true,
-                    ..Default::default()
-                };
-                let label = if *g == was {
-                    "Replace the files"
-                } else {
-                    "Export anyway"
-                };
-                if forms::push_button(ui, label, false) {
-                    go = Some(*g);
-                }
+            let tone = if retry.is_some() {
+                Tone::Warning
+            } else {
+                Tone::Error
+            };
+            dock::note(ui, tone, text);
+            if let Some((g, label)) = retry
+                && forms::push_button(ui, label, true)
+            {
+                go = Some(*g);
             }
         }
         if let Some(text) = &form.done {
@@ -216,13 +246,25 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
         }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!stale(b), |ui| {
-                if forms::push_button(ui, "Export everything", true) {
+                let first = !matches!(form.problem, Some((_, Some(_))));
+                if forms::push_button(ui, "Export everything", first) {
                     go = Some(Go::default());
                 }
             });
-            if forms::push_button(ui, "PDF only", false) {
-                action(s, "export.pdf");
-            }
+        });
+        dock::section(ui, "Single files for the fab or the assembler", |ui| {
+            ui.add_enabled_ui(!stale(b), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, id, end) in SINGLE {
+                        if forms::push_button(ui, label, false) {
+                            go = Some(Go {
+                                one: Some((id, end)),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                });
+            });
         });
     });
     if let Some(go) = go {
@@ -260,9 +302,9 @@ mod tests {
         // The sample is not routed.
         let force = Go {
             force: true,
-            overwrite: false,
+            ..Default::default()
         };
-        assert_eq!(go, Some(force), "{text}");
+        assert_eq!(go, Some((force, "Export anyway")), "{text}");
         assert!(!dir.exists());
         write(&mut s, &mut f, force);
         assert!(f.done.is_some(), "{:?}", f.problem);
@@ -270,10 +312,30 @@ mod tests {
         let again = Go {
             force: true,
             overwrite: true,
+            ..Default::default()
         };
-        assert_eq!(f.problem.clone().unwrap().1, Some(again));
+        assert_eq!(
+            f.problem.clone().unwrap().1,
+            Some((again, "Replace the files"))
+        );
         write(&mut s, &mut f, again);
         assert!(f.done.is_some(), "{:?}", f.problem);
+        for (label, id, end) in SINGLE {
+            let one = Go {
+                one: Some((id, end)),
+                ..Default::default()
+            };
+            write(&mut s, &mut f, one);
+            assert!(f.done.is_some(), "{label}: {:?}", f.problem);
+            write(&mut s, &mut f, one);
+            let (go, _) = f.problem.clone().unwrap().1.expect(label);
+            write(&mut s, &mut f, go);
+            assert!(f.done.is_some(), "{label}: {:?}", f.problem);
+            assert!(
+                dir.join(safe_name(&s.session.project().name) + end)
+                    .exists()
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

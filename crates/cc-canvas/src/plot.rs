@@ -636,7 +636,12 @@ pub fn si(v: f64, unit: &str) -> String {
     };
     let s = format!("{n:.digits$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    let s = if s == "-0" { "0" } else { s };
+    // Less than the smallest prefix shows: plain zero.
+    let (s, e) = if s == "-0" || s == "0" {
+        ("0", 0)
+    } else {
+        (s, e)
+    };
     with_unit(s, e, unit)
 }
 /// Label of an axis: all labels share the prefix of the largest value and show the digits of the step.

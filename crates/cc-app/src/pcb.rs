@@ -2,11 +2,13 @@
 mod check;
 mod left;
 mod output;
+mod probe;
 mod properties;
+mod refill;
 mod rules;
 mod stackup;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tools;
 use crate::state::{AppState, Done};
 use cc_canvas::board::{self, layer_color};
@@ -49,6 +51,17 @@ struct Local {
     confirm: Option<(String, std::time::Instant)>,
     /// Where the canvas was drawn last.
     canvas: Option<Rect>,
+    /// The size typed for a board without an outline.
+    size: Option<[Option<Nm>; 2]>,
+    /// Undo steps before the drag that is going on.
+    drag: Option<usize>,
+    refill: refill::Refill,
+    probe: probe::Probe,
+    /// When the results of the last check stopped describing the board.
+    since: Option<f64>,
+    checked: bool,
+    /// The last place of the pointer on the board.
+    at: Pt,
 }
 thread_local! {
     static LOCAL: RefCell<Local> = RefCell::default();
@@ -121,6 +134,7 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                     "Draw",
                     vec![
                         b("tool.outline", "Board outline", "outline", true),
+                        b("tool.cutout", "Cut-out in the board", "polygon", true),
                         b("tool.line", "Line", "line", true),
                         b("tool.rect", "Rectangle", "rectangle", true),
                         b("tool.circle", "Circle", "circle", true),
@@ -190,6 +204,14 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
                 vec![
                     b("window.output", "Export for manufacturing", "export", true),
                     b("export.gerber", "Export Gerber only", "gerber", true),
+                    b("export.ipc2581", "Export IPC-2581 only", "layer", true),
+                    b("export.odb", "Export ODB++ only", "folder", true),
+                    b(
+                        "export.ipc356",
+                        "Export IPC-D-356 netlist only",
+                        "netlist",
+                        true,
+                    ),
                     b("export.bom", "Export BOM only", "bom", true),
                     b("export.kicad_pcb", "Export KiCad PCB only", "kicad", true),
                     b("export.pdf", "Export PDF only", "pdf", true),
@@ -244,8 +266,21 @@ fn stale(b: &Board) -> bool {
         .any(|z| !z.keepout && z.filled_at.is_none())
 }
 
+/// Remembers it when `f` edits the project.
+fn edits<R>(s: &mut AppState, f: impl FnOnce(&mut AppState) -> R) -> R {
+    let before = s.session.project().clone();
+    let out = f(s);
+    let now = s.session.project();
+    if !Arc::ptr_eq(&before, now) {
+        local(|l| l.refill.edited = Some(now.clone()));
+    }
+    out
+}
 /// Handles a toolbar button or a menu entry. true = handled.
 pub fn action(s: &mut AppState, id: &str) -> bool {
+    edits(s, |s| run_action(s, id))
+}
+fn run_action(s: &mut AppState, id: &str) -> bool {
     if let Some(tool) = tool_of(id) {
         return tools::start(s, tool);
     }
@@ -258,7 +293,7 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
         "flip" | "board.flip" => {
             let each = |f| ("board.flip".to_string(), json!({"id": f}));
             let cmds: Vec<_> = footprints(s).into_iter().map(each).collect();
-            s.batch(&cmds);
+            run_all(s, &cmds);
         }
         "delete" | "edit.delete" => {
             let list = items(s);
@@ -332,7 +367,8 @@ pub fn action(s: &mut AppState, id: &str) -> bool {
             });
             left::open(s, left::Shown::Checks);
         }
-        "export.gerber" | "export.bom" | "export.kicad_pcb" | "export.pdf" => {
+        "export.gerber" | "export.bom" | "export.kicad_pcb" | "export.pdf" | "export.ipc2581"
+        | "export.odb" | "export.ipc356" => {
             s.notice =
                 Some(output::export(s, id).unwrap_or_else(|e| format!("Export failed: {e}")));
         }
@@ -389,21 +425,55 @@ fn rotate(s: &mut AppState) {
             cmds.push(("board.move".to_string(), json!({"id": id, "to": to})));
         }
     }
-    s.batch(&cmds);
+    run_all(s, &cmds);
+}
+/// One step. An error in a single command is reported without its number.
+fn run_all(s: &mut AppState, cmds: &[(String, Value)]) {
+    match cmds {
+        [(id, p)] => drop(s.run(id, p.clone())),
+        _ => drop(s.batch(cmds)),
+    }
 }
 
-/// Takes over a finished check. While one runs, the old results are not shown.
+/// How long the last results stay on screen while new ones are worked out. Most checks are faster than that, and
+/// markers that vanish for a moment after every edit only distract.
+const GRACE: f64 = 0.4;
+/// Takes over a finished check.
 fn refresh(ctx: &egui::Context, s: &mut AppState) {
+    s.board.pouring = {
+        let mut job = local(|l| std::mem::take(&mut l.refill));
+        let busy = job.poll(s);
+        local(|l| l.refill = job);
+        busy
+    };
     let p = s.session.project().clone();
-    let report = local(|l| l.check.poll(&s.session));
-    if !local(|l| l.check.is_current(&p)) {
-        s.board.findings.clear();
-        s.board.finding = None;
-        s.board.rats = None;
-        local(|l| l.failed = None);
-        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    // The board with old copper areas has faults that are gone a moment later.
+    let report = if s.board.pouring {
+        None
+    } else {
+        local(|l| l.check.poll(&s.session))
+    };
+    if s.board.pouring || !local(|l| l.check.is_current(&p)) {
+        let now = ctx.input(|i| i.time);
+        // Another project has no last results.
+        let edited = s.session.can_undo() || s.session.can_redo();
+        let since = local(|l| {
+            let from = if edited && l.checked { now } else { f64::MIN };
+            *l.since.get_or_insert(from)
+        });
+        if now - since > GRACE {
+            s.board.findings.clear();
+            s.board.finding = None;
+            local(|l| l.failed = None);
+        }
+        let zones = p.board.as_ref().is_some_and(|b| !b.zones.is_empty());
+        if now - since > GRACE || !zones {
+            s.board.rats = None;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(15));
         return;
     }
+    local(|l| (l.since, l.checked) = (None, true));
     let Some(r) = report else { return };
     let mut open = BTreeMap::new();
     for (n, ..) in r.rats.iter() {
@@ -418,12 +488,37 @@ fn refresh(ctx: &egui::Context, s: &mut AppState) {
         (l.nets, l.open, l.ground, l.failed) = (r.nets, open, r.ground, failed.clone());
         l.announce.take().is_some_and(|a| Arc::ptr_eq(&a, &p))
     });
+    // The finding that was looked at stays open while it is still there.
+    let same = |f: &Finding, g: &Finding| (&f.code, &f.subjects) == (&g.code, &g.subjects);
+    let last = s.board.finding.and_then(|i| s.board.findings.get(i));
+    s.board.finding = last.and_then(|f| found.iter().position(|g| same(f, g)));
+    s.board.findings = found;
     match failed {
         Some(e) => s.notice = Some(format!("DRC failed: {e}")),
-        None if asked => s.notice = Some(format!("{} DRC findings", found.len())),
+        None if asked => s.notice = Some(verdict(s)),
         None => {}
     }
-    s.board.findings = found;
+}
+/// The result of the check in words.
+fn verdict(s: &AppState) -> String {
+    let count = |k: Severity, name: &str| {
+        let n = s.board.findings.iter().filter(|f| f.severity == k).count();
+        let end = if n == 1 { "" } else { "s" };
+        (n > 0).then(|| format!("{n} {name}{end}"))
+    };
+    let all: Vec<_> = [
+        count(Severity::Error, "error"),
+        count(Severity::Warning, "warning"),
+        count(Severity::Info, "note"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if all.is_empty() {
+        "DRC passed".into()
+    } else {
+        format!("DRC: {}", all.join(", "))
+    }
 }
 
 fn color(l: LayerId) -> Color32 {
@@ -473,7 +568,14 @@ fn keys(ui: &egui::Ui, s: &mut AppState) {
         return;
     }
     let hit = |k| ui.input(|i| i.key_pressed(k) && i.modifiers.is_none());
-    if hit(Key::Escape) && !tools::close_popup() {
+    if s.board.dragging() {
+        let start = s.session.undo_depth();
+        let start = local(|l| *l.drag.get_or_insert(start));
+        if hit(Key::Escape) {
+            // Turns and flips during the drag go away with it.
+            while s.session.undo_depth() > start && s.run("edit.undo", json!({})).is_some() {}
+        }
+    } else if hit(Key::Escape) && !tools::close_popup() {
         // While drawing, the first Esc belongs to the canvas: it only clears the draft.
         if s.board.tool != "select" && s.board.draft.is_empty() {
             tools::stop(s);
@@ -621,7 +723,10 @@ fn menu(s: &AppState) -> Vec<board::MenuItem> {
     }
     let lockable = |i: &Item| matches!(i, Item::Footprint(_) | Item::Track(_) | Item::Via(_));
     if list.iter().any(lockable) {
-        out.push(item("lock", "Lock or unlock", ""));
+        let b = s.session.project().board.as_ref();
+        let locked = |i: &Item| b.and_then(|b| is_locked(b, i)).unwrap_or(true);
+        let all = list.iter().all(locked);
+        out.push(item("lock", if all { "Unlock" } else { "Lock" }, ""));
     }
     if list.len() > 1 {
         out.push(line());
@@ -664,16 +769,27 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
         let text = if w.cancel.is_cancelled() {
             "Stopping…".into()
         } else {
-            format!("{} Cancel", w.label)
+            format!("{} Click to cancel", w.label)
         };
         add("work.cancel", text, Tone::Busy);
     }
     let grid = grid(s);
     if let Some(b) = b {
-        let failed = local(|l| l.failed.is_some());
-        if !local(|l| l.check.is_current(s.session.project())) {
-            add("checks", "DRC checking…".into(), Tone::Busy);
-        } else if failed {
+        // What comes and goes is on the left, so the rest keeps its place.
+        if s.board.single {
+            add("single", "Single layer".into(), Tone::Plain);
+        }
+        if stale(b) && !s.board.pouring {
+            add("pour.fill", "Refill zones".into(), Tone::Warning);
+        }
+        if !s.board.selected.is_empty() {
+            let n = s.board.selected.len();
+            add("", format!("{n} selected"), Tone::Plain);
+        }
+        let now = ui.input(|i| i.time);
+        if local(|l| l.since.is_some_and(|t| now - t > GRACE)) {
+            add("checks", "Checking…".into(), Tone::Busy);
+        } else if local(|l| l.failed.is_some()) {
             add("checks", "DRC failed".into(), Tone::Error);
         } else {
             let worst = s.board.findings.iter().map(|f| f.severity).max();
@@ -682,25 +798,16 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
                 Some(Severity::Error) => Tone::Error,
                 Some(_) => Tone::Warning,
             };
-            add("checks", format!("DRC {}", s.board.findings.len()), tone);
-            let n = s.board.rats.as_ref().map_or(0, |r| r.len());
-            let tone = if n == 0 { Tone::Good } else { Tone::Warning };
-            add("nets", format!("Unrouted {n}"), tone);
+            add("checks", verdict(s), tone);
+            match local(|l| l.open.values().sum::<usize>()) {
+                0 => add("nets", "All routed".into(), Tone::Good),
+                n => add("nets", format!("{n} unrouted"), Tone::Warning),
+            }
         }
-        if stale(b) {
-            add("pour.fill", "Refill zones".into(), Tone::Warning);
-        }
-        if !s.board.selected.is_empty() {
-            let n = s.board.selected.len();
-            add("", format!("{n} selected"), Tone::Plain);
-        }
-        if s.board.single {
-            add("single", "Single layer".into(), Tone::Plain);
-        }
-        if let Some(c) = s.board.cursor {
-            let at = format!("{:.2}, {:.2} mm", c.x.to_mm(), c.y.to_mm());
-            add("", at, Tone::Plain);
-        }
+        let c = s.board.cursor.unwrap_or(local(|l| l.at));
+        local(|l| l.at = c);
+        let at = format!("{:.2}, {:.2} mm", c.x.to_mm(), c.y.to_mm());
+        add("", at, Tone::Plain);
         add("grid", format!("Grid {}", mm(grid)), Tone::Plain);
         // 100 % is the real size on a screen with 96 points per inch.
         let zoom = s.board.view.scale * 25.4e6 / 96.0 * 100.0;
@@ -734,10 +841,16 @@ fn status(ui: &mut egui::Ui, s: &mut AppState, b: Option<&Board>) {
 /// The status bar, the docks and the canvas.
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     refresh(ui.ctx(), s);
+    edits(s, |s| workspace(ui, s));
+}
+fn workspace(ui: &mut egui::Ui, s: &mut AppState) {
     keys(ui, s);
     s.board.hide_grid = !s.prefs.board_grid;
     s.board.menu = menu(s);
     tools::prepare(s);
+    let mut probe = local(|l| std::mem::take(&mut l.probe));
+    probe.poll(ui.ctx(), s);
+    local(|l| l.probe = probe);
     let p = s.session.project().clone();
     prune(s, p.board.as_ref());
 
@@ -747,19 +860,34 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         properties::show(ui, s, p.board.as_ref());
     });
 
+    // The docks may have changed the board.
+    let p = s.session.project().clone();
+    prune(s, p.board.as_ref());
     let canvas: Rect = ui.available_rect_before_wrap();
     local(|l| l.canvas = Some(canvas));
-    for e in board::show(ui, &p, &mut s.board) {
+    let events = board::show(ui, &p, &mut s.board);
+    if !events.is_empty() {
+        // Shows the result at once, not the old board for one more frame.
+        ui.ctx().request_discard("the board changed");
+    }
+    for e in events {
         tools::apply(s, e);
+    }
+    if !s.board.dragging()
+        && let Some(start) = local(|l| l.drag.take())
+        && s.session.undo_depth() > start + 1
+    {
+        // Turned, flipped and moved in one drag: one step.
+        s.session.squash(start);
     }
     tools::popup(ui.ctx(), s);
     if p.board.is_none() {
         no_board(ui, s, canvas);
     } else {
         let nav = [
+            ("fit", "fit", "Fit the board"),
             ("zoom_in", "zoom_in", "Zoom in"),
             ("zoom_out", "zoom_out", "Zoom out"),
-            ("fit", "fit", "Fit the board"),
         ];
         match shell::nav_bar(ui, canvas, &nav).as_deref() {
             Some("zoom_in") => s.board.view.zoom_at(canvas, canvas.center(), 1.25),
@@ -801,7 +929,7 @@ fn no_board(ui: &egui::Ui, s: &mut AppState, canvas: Rect) {
                     ui.set_width(320.0);
                     ui.vertical_centered(|ui| {
                         forms::heading(ui, "No board yet");
-                        ui.label("Create it from the schematic: every part with a footprint is placed next to a new outline.");
+                        ui.label("Create it from the schematic: every part with a footprint is placed on it. Then set the size of the board on the right.");
                         ui.add_space(Tokens::GAP);
                         if forms::push_button(ui, "Create board from schematic", true)
                             && s.run("board.update_from_schematic", json!({})).is_some()

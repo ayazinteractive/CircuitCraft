@@ -4,6 +4,7 @@ use cc_geom::dist;
 use egui::Rect;
 fn board(back: bool) -> Board {
     let pad = Pad {
+        margin: Default::default(),
         number: "1".into(),
         at: Pt::mm(2.0, 0.0),
         rot: Angle(0),
@@ -43,10 +44,10 @@ fn board(back: bool) -> Board {
 }
 #[test]
 fn path_is_45_then_straight() {
-    let v = path45(Pt::new(0, 0), Pt::new(10, -3));
+    let v = path45(Pt::new(0, 0), Pt::new(10, -3), false);
     assert_eq!(v, [Pt::new(0, 0), Pt::new(3, -3), Pt::new(10, -3)]);
-    assert_eq!(path45(Pt::new(0, 0), Pt::new(0, 5)).len(), 2);
-    assert_eq!(path45(Pt::new(1, 1), Pt::new(1, 1)).len(), 1);
+    assert_eq!(path45(Pt::new(0, 0), Pt::new(0, 5), false).len(), 2);
+    assert_eq!(path45(Pt::new(1, 1), Pt::new(1, 1), true).len(), 1);
 }
 #[test]
 fn back_pad_is_mirrored_and_on_b_cu() {

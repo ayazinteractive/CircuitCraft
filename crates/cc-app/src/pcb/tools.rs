@@ -1,7 +1,7 @@
 //! The hand tools: their options in the right dock, and the commands behind what the canvas reports.
 use super::{Window, action, copper_layers, ground, length_row, local, mm, rules, stale};
 use crate::state::AppState;
-use cc_canvas::board::Event;
+use cc_canvas::board::{self, Event, Piece, Slide};
 use cc_look::Tokens;
 use cc_model::*;
 use cc_ui::{dock, forms, shell::Tone};
@@ -10,17 +10,17 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 /// Every tool: its id, its name, and what to do with it in one or two sentences.
-const TOOLS: [(&str, &str, &str); 16] = [
+const TOOLS: [(&str, &str, &str); 17] = [
     ("select", "Select", ""),
     (
         "track",
         "Route track",
-        "Click a pad to start and another pad of the net to end. A double click ends it anywhere.",
+        "Click a pad, via or track to start, and copper of the same net to end. A double click ends it anywhere.\nV: via   Tab: width\nSpace: other bend   Backspace: back",
     ),
     (
         "pair",
         "Differential pair",
-        "Click a pad of each net, then draw the centre line. A double click ends it.",
+        "Click a pad of each net, then draw the centre line. A double click ends it.\nSpace: other bend   Backspace: back",
     ),
     (
         "tune",
@@ -55,7 +55,12 @@ const TOOLS: [(&str, &str, &str); 16] = [
     (
         "outline",
         "Board outline",
-        "Click the corners of the board, or enter its size.",
+        "Click the corners of the board, or enter its size. A switches between lines and arcs.",
+    ),
+    (
+        "cutout",
+        "Cut-out",
+        "Click the corners of the opening in the board. A switches between lines and arcs.",
     ),
     (
         "line",
@@ -68,11 +73,7 @@ const TOOLS: [(&str, &str, &str); 16] = [
         "Circle",
         "Click the centre, then a point on the circle.",
     ),
-    (
-        "text",
-        "Text",
-        "Enter the text, then click where its middle goes.",
-    ),
+    ("text", "Text", "Click where the middle of the text goes."),
     ("hole", "Mounting hole", "Click where the hole goes."),
     (
         "measure",
@@ -87,6 +88,10 @@ pub struct Options {
     pub width: Option<Nm>,
     /// The width the rules ask for, and what it was worked out for.
     by_rule: Option<(Arc<Project>, Option<NetName>, LayerId, Nm)>,
+    /// A new track removes the old connection between its ends.
+    replace: bool,
+    /// After a via in mid-track: where the whole track started, and what is drawn of it.
+    leg: Option<((LayerId, Pt), Vec<Item>)>,
     /// Where the width and layer list is open.
     popup: Option<egui::Pos2>,
     /// Net of new zones and stitches; `None` is the ground net.
@@ -110,12 +115,14 @@ impl Default for Options {
         Options {
             width: None,
             by_rule: None,
+            replace: true,
+            leg: None,
             popup: None,
             net: None,
             layers: Vec::new(),
             pitch: Nm(2_500_000),
             draw: (F_SILK, Nm(150_000)),
-            text: String::new(),
+            text: "Text".into(),
             height: Nm(1_500_000),
             drill: Nm(3_200_000),
             ring: Nm(0),
@@ -133,6 +140,7 @@ pub fn start(s: &mut AppState, tool: &str) -> bool {
     local(|l| l.tools.popup = None);
     s.board.tool = tool.into();
     s.board.draft.clear();
+    s.board.arc = false;
     if !["select", "tune", "measure"].contains(&tool) {
         s.board.selected.clear();
     }
@@ -151,6 +159,22 @@ pub fn stop(s: &mut AppState) {
 pub fn prepare(s: &mut AppState) {
     s.board.width = Nm(0);
     s.board.no_hint = local(|l| l.tools.popup.is_some());
+    if s.board.draft.is_empty() {
+        local(|l| l.tools.leg = None);
+    }
+    s.board.stamp = match s.board.tool.as_str() {
+        "text" => Some(text_drawing(Pt::default())),
+        "hole" => local(|l| {
+            let r = Nm(l.tools.drill.0 / 2 + l.tools.ring.0);
+            let kind = DrawingKind::Circle {
+                c: Pt::default(),
+                r,
+            };
+            let (layer, width) = (EDGE, Nm(100_000));
+            Some(Drawing { layer, width, kind })
+        }),
+        _ => None,
+    };
     if s.board.tool != "track" {
         return;
     }
@@ -193,7 +217,26 @@ fn rule_width(p: &Project, b: &Board, net: &Option<NetName>, l: LayerId, at: Pt)
     b.tracks.values().next().map(|t| t.width)
 }
 
-fn track_command(
+fn text_drawing(at: Pt) -> Drawing {
+    local(|l| {
+        let (o, rot) = (&l.tools, Angle(0));
+        let kind = DrawingKind::Text {
+            at,
+            text: o.text.clone(),
+            height: o.height,
+            rot,
+        };
+        // Text is not made on copper.
+        let layer = if o.draw.0.0 <= B_CU.0 || o.draw.0 == EDGE {
+            F_SILK
+        } else {
+            o.draw.0
+        };
+        let width = Nm(o.height.0 / 8);
+        Drawing { layer, width, kind }
+    })
+}
+pub(super) fn track_command(
     s: &AppState,
     layer: LayerId,
     net: &Option<NetName>,
@@ -232,10 +275,114 @@ pub fn via_here(s: &mut AppState) {
         via["net"] = json!(n);
     }
     cmds.push(("route.via".into(), via));
-    if s.batch(&cmds).is_some() {
+    if let Some(v) = s.batch(&cmds) {
+        let start = (s.board.active, path[0]);
+        local(|l| {
+            let leg = l.tools.leg.get_or_insert((start, Vec::new()));
+            leg.1.extend(v.iter().flat_map(made));
+        });
         super::step_layer(s, 1);
         s.board.draft = vec![at];
     }
+}
+
+/// The tracks and the via in the answer of a routing command.
+fn made(v: &Value) -> Vec<Item> {
+    let ids = serde_json::from_value::<Vec<TrackId>>(v["ids"].clone()).unwrap_or_default();
+    let via = serde_json::from_value::<ViaId>(v["id"].clone()).ok();
+    let tracks = ids.into_iter().map(Item::Track);
+    tracks.chain(via.map(Item::Via)).collect()
+}
+fn piece_command(s: &AppState, q: &Piece, push: bool) -> (String, Value) {
+    let (id, mut p) = track_command(s, q.layer, &q.net, &q.path);
+    p["width"] = json!(q.width);
+    (if push { id } else { "route.track".into() }, p)
+}
+/// Draws the track. The connection it takes the place of goes away in the same step.
+fn finish_track(s: &mut AppState, layer: LayerId, net: Option<NetName>, path: Vec<Pt>) {
+    let p = s.session.project().clone();
+    let Some((b, end)) = p.board.as_ref().zip(path.last()) else {
+        return;
+    };
+    let (replace, leg) = local(|l| (l.tools.replace, l.tools.leg.take()));
+    let (from, drawn) = leg.clone().unwrap_or(((layer, path[0]), Vec::new()));
+    let old = net.as_ref().filter(|_| replace);
+    let old = old.and_then(|n| board::replaced(b, n, from, (layer, *end), &drawn));
+    let mut cmds = Vec::new();
+    if let Some((gone, rest)) = &old {
+        cmds.push(("edit.delete".to_string(), json!({"items": gone})));
+        cmds.extend(rest.iter().map(|q| piece_command(s, q, false)));
+    }
+    cmds.push(track_command(s, layer, &net, &path));
+    if s.batch(&cmds).is_none() {
+        // The corners stay, so the last one can be placed somewhere else.
+        s.board.draft = path[..path.len() - 1].to_vec();
+        local(|l| l.tools.leg = leg);
+    } else if old.is_some() {
+        s.notice = Some("The new track replaced the old one".into());
+    }
+}
+/// Puts a dragged track or via in its new place, together with what follows it.
+fn slide(s: &mut AppState, q: Slide) {
+    let mut cmds = Vec::new();
+    if !q.remove.is_empty() {
+        let items: Vec<_> = q.remove.iter().copied().map(Item::Track).collect();
+        cmds.push(("edit.delete".to_string(), json!({"items": items})));
+    }
+    if let Some((id, by)) = q.via {
+        let p = json!({"items": [Item::Via(id)], "by": by});
+        cmds.push(("edit.move".into(), p));
+    }
+    cmds.extend(q.pieces.iter().map(|x| piece_command(s, x, true)));
+    let Some(v) = s.batch(&cmds) else { return };
+    let new: Vec<_> = v.iter().flat_map(made).collect();
+    let b = s.session.project().board.as_ref();
+    if let Some((b, (x, y))) = b.zip(q.main) {
+        let is = |i: &Item| match i {
+            Item::Track(id) => matches!(b.tracks.get(id).map(|t| &t.seg),
+                Some(Seg::Line { a, b }) if (*a, *b) == (x, y) || (*b, *a) == (x, y)),
+            _ => false,
+        };
+        s.board.selected = new.into_iter().filter(is).collect();
+    }
+}
+/// A closed line of the "outline" or "cutout" tool.
+fn edge(s: &mut AppState, path: Vec<Seg>) {
+    if s.board.tool == "outline" {
+        if s.run("board.outline_path", json!({"path": path})).is_some() {
+            stop(s);
+            return;
+        }
+    } else {
+        let ring: Vec<Pt> = path.iter().flat_map(open_points).collect();
+        let b = s.session.project().board.as_ref();
+        let around: Vec<Pt> = b
+            .and_then(board::outline_segs)
+            .map_or(Vec::new(), |v| v.iter().flat_map(open_points).collect());
+        let clear = |q: &Pt| {
+            let mut sides = (0..around.len()).map(|i| (around[i], around[(i + 1) % around.len()]));
+            cc_geom::in_ring(*q, &around)
+                && !sides.any(|(a, b)| cc_geom::dist_pt_seg(*q, a, b) < 100_000.0)
+        };
+        let inside = around.is_empty() || ring.iter().all(clear);
+        if !inside {
+            s.notice = Some("A cut-out must lie inside the board and not touch its edge".into());
+        } else {
+            let holes: Vec<Vec<Pt>> = Vec::new();
+            let kind = DrawingKind::Poly(Poly { outer: ring, holes });
+            let p = json!({"layer": EDGE, "width": Nm(100_000), "kind": kind});
+            if s.run("board.shape", p).is_some() {
+                return;
+            }
+        }
+    }
+    s.board.resume(&path);
+}
+/// The points of a segment without its last one, which the next segment starts with.
+fn open_points(s: &Seg) -> Vec<Pt> {
+    let mut v = board::seg_pts(s);
+    v.pop();
+    v
 }
 
 /// Runs the command behind a canvas event.
@@ -250,12 +397,16 @@ pub fn apply(s: &mut AppState, e: Event) {
             s.run("edit.move", json!({"items": items, "by": by}));
         }
         Event::TrackDone { layer, net, path } => {
-            let (id, p) = track_command(s, layer, &net, &path);
-            s.run(&id, p);
+            finish_track(s, layer, net, path);
         }
+        Event::Slide(q) => slide(s, q),
+        Event::Edge(path) => edge(s, path),
+        Event::Refused(why) => s.notice = Some(why),
         Event::PairDone { a, b, layer, path } => {
             let p = json!({"a": a, "b": b, "layer": layer, "path": path});
-            s.run("route.pair", p);
+            if s.run("route.pair", p).is_none() {
+                s.board.draft = path[..path.len() - 1].to_vec();
+            }
         }
         Event::Via(at) => {
             let mut p = json!({"at": at});
@@ -270,21 +421,11 @@ pub fn apply(s: &mut AppState, e: Event) {
             s.run("board.hole", p);
         }
         Event::Click(at) => {
-            let (text, height, draw) =
-                local(|l| (l.tools.text.clone(), l.tools.height, l.tools.draw));
-            if text.trim().is_empty() {
+            if local(|l| l.tools.text.trim().is_empty()) {
                 s.notice = Some("Enter the text in the panel on the right first".into());
                 return;
             }
-            let rot = Angle(0);
-            let kind = DrawingKind::Text {
-                at,
-                text,
-                height,
-                rot,
-            };
-            let p = json!({"layer": draw.0, "width": Nm(height.0 / 8), "kind": kind});
-            s.run("board.shape", p);
+            s.run("board.shape", json!(text_drawing(at)));
         }
         Event::Shape(kind) => {
             let (layer, width) = local(|l| l.tools.draw);
@@ -299,17 +440,6 @@ pub fn apply(s: &mut AppState, e: Event) {
 }
 fn area(s: &mut AppState, ring: Vec<Pt>) {
     match s.board.tool.clone().as_str() {
-        "outline" => {
-            let path: Vec<_> = (0..ring.len())
-                .map(|i| Seg::Line {
-                    a: ring[i],
-                    b: ring[(i + 1) % ring.len()],
-                })
-                .collect();
-            if s.run("board.outline_path", json!({"path": path})).is_some() {
-                stop(s);
-            }
-        }
         "area" => {
             local(|l| {
                 l.rule
@@ -321,7 +451,7 @@ fn area(s: &mut AppState, ring: Vec<Pt>) {
         "stitch" => stitch(s, Some(ring)),
         kind => {
             let keepout = kind == "keepout";
-            let mut p = json!({"layers": zone_layers(s), "outline": ring, "keepout": keepout});
+            let mut p = json!({"layers": zone_layers(s), "outline": &ring, "keepout": keepout});
             if !keepout {
                 p["net"] = json!(zone_net(s));
             }
@@ -329,7 +459,9 @@ fn area(s: &mut AppState, ring: Vec<Pt>) {
             if !keepout {
                 cmds.push(("pour.fill".into(), json!({})));
             }
-            s.batch(&cmds);
+            if s.batch(&cmds).is_none() {
+                s.board.draft = ring;
+            }
         }
     }
 }
@@ -430,6 +562,7 @@ pub fn options(ui: &mut Ui, s: &mut AppState, b: &Board) {
             let copper: Vec<_> = copper_layers(b).collect();
             layer_row(ui, "Layer", &copper, &mut s.board.active);
             forms::check_row(ui, "Push other tracks aside", &mut s.prefs.push);
+            forms::check_row(ui, "Replace the old track", &mut o.replace);
         }
         "pair" => pair(ui, s),
         "tune" => run = tune_form(ui, s, &mut o),
@@ -467,6 +600,7 @@ pub fn options(ui: &mut Ui, s: &mut AppState, b: &Board) {
             }
         }
         "outline" => outline_size(ui, s, b),
+        "cutout" => forms::info_row(ui, "Snap", &mm(super::grid(s))),
         "line" | "rect" | "circle" | "text" => {
             let text = tool == "text";
             if text {
@@ -535,15 +669,49 @@ pub fn drawing_layers(b: &Board, text: bool) -> Vec<&Layer> {
     };
     b.layers.iter().filter(ok).collect()
 }
-/// Width and height of the board. A new number replaces the outline by a rectangle.
+/// Width, height and rounding of the board. A shape that is not a rectangle keeps its size and may be rounded.
 pub fn outline_size(ui: &mut Ui, s: &mut AppState, b: &Board) {
-    let size = cc_canvas::board::outline_size(b).map(|(lo, hi)| hi - lo);
-    let (mut w, mut h) = (size.map(|d| d.x), size.map(|d| d.y));
-    let hit = length_row(ui, "Width", &mut w) | length_row(ui, "Height", &mut h);
-    if hit && let (Some(w), Some(h)) = (w, h) {
-        let p = json!({"width": w, "height": h});
-        if s.run("board.outline", p).is_some() {
+    let Some((lo, hi)) = board::outline_size(b) else {
+        let usual = [50.0, 40.0].map(|v| Some(Nm::mm(v)));
+        let mut size = local(|l| l.size).unwrap_or(usual);
+        let [w, h] = &mut size;
+        length_row(ui, "Width", w);
+        length_row(ui, "Height", h);
+        local(|l| l.size = Some(size));
+        if let [Some(w), Some(h)] = size
+            && forms::push_button(ui, "Set the outline", true)
+            && s.run("board.outline", json!({"width": w, "height": h}))
+                .is_some()
+        {
             s.board.fitted = false;
+        }
+        return;
+    };
+    let known = board::outline_segs(b).and_then(|v| board::corners(&v));
+    let square = known.as_ref().is_some_and(|(v, _)| {
+        let level = |i: usize| v[i].x == v[(i + 1) % 4].x || v[i].y == v[(i + 1) % 4].y;
+        v.len() == 4 && (0..4).all(level)
+    });
+    let (mut w, mut h) = (Some(hi.x - lo.x), Some(hi.y - lo.y));
+    let mut radius = known.as_ref().map(|k| k.1);
+    let mut ring = known.map(|k| k.0);
+    let mut hit = false;
+    if square {
+        hit = length_row(ui, "Width", &mut w) | length_row(ui, "Height", &mut h);
+        if let (Some(w), Some(h)) = (w, h) {
+            let (x, y) = (lo.x + w, lo.y + h);
+            ring = Some(vec![lo, Pt { x, y: lo.y }, Pt { x, y }, Pt { x: lo.x, y }]);
+        }
+    } else {
+        forms::info_row(ui, "Width", &mm(hi.x - lo.x));
+        forms::info_row(ui, "Height", &mm(hi.y - lo.y));
+    }
+    if let Some(ring) = ring {
+        hit |= length_row(ui, "Corner radius", &mut radius);
+        if hit {
+            let r = radius.filter(|r| r.0 > 0).unwrap_or_default();
+            let path = board::rounded(&ring, r);
+            s.run("board.outline_path", json!({"path": path}));
         }
     }
 }

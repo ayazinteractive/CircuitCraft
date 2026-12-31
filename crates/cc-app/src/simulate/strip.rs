@@ -79,7 +79,18 @@ pub fn show(ui: &mut Ui, p: &Arc<Project>, sim: &mut Sim, live: bool) -> Option<
         s.fitted = Some((rect.size(), s.view.view));
         ui.ctx().request_repaint();
     }
-    let hit = ui.interact(rect, ui.scope_id().with("probe"), Sense::click());
+    // It takes all input, so the sheet below shows no hints of its tools.
+    let id = ui.scope_id().with("probe");
+    let hit = ui.interact(rect, id, Sense::click_and_drag());
+    cc_canvas::schematic::navigate(&mut s.view.view, ui, &hit);
+    if hit.double_clicked() {
+        s.view.fitted = false;
+    }
+    if hit.dragged_by(egui::PointerButton::Primary) {
+        let v = &mut s.view.view;
+        v.center.0 -= f64::from(hit.drag_delta().x) / v.scale;
+        v.center.1 -= f64::from(hit.drag_delta().y) / v.scale;
+    }
     let painter = ui.painter_at(rect);
     let view = s.view.view;
     let at = |q: Pt| view.to_screen(rect, q);

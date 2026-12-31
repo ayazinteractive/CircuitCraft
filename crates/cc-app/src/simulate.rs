@@ -235,6 +235,7 @@ impl Sim {
     }
 }
 
+const NO_AC: &str = "Every AC result is zero, because no source has an AC value. Set the value of one source to DC 0 AC 1.";
 const KINDS: [(&str, &str); 4] = [
     ("sim.op", "Operating point"),
     ("sim.transient", "Transient"),
@@ -408,7 +409,7 @@ pub fn finish(s: &mut AppState, v: &Value, revision: u64) {
     if Kind::of(&d) == Kind::Ac && silent(&d) {
         sim.log.push(log::Entry {
             error: false,
-            text: "Every AC result is zero, because no source has an AC value. Set the value of one source to DC 0 AC 1.".into(),
+            text: NO_AC.into(),
         });
     }
     (sim.raw, sim.failure, sim.waiting) = (lines, false, false);
@@ -705,8 +706,11 @@ fn centre(ui: &mut Ui, s: &mut AppState, stale: bool) {
         message(ui, rect, &text, color);
         return;
     };
+    let silent = sim.log.iter().find(|e| e.text == NO_AC);
     if kind == Kind::Op {
         operating_point(ui, sim, stale);
+    } else if let Some(e) = silent.filter(|_| kind == Kind::Ac) {
+        message(ui, rect, &e.text, t.warning);
     } else if sim.panes.is_empty() {
         let text =
             "All signals are hidden. Turn one on in the list, or click a wire in the schematic.";
@@ -1070,7 +1074,8 @@ fn expression_field(ui: &mut Ui, hint: &str, text: &mut String) -> bool {
 }
 
 fn messages(ui: &mut Ui, sim: &Sim) {
-    if sim.log.is_empty() && sim.raw.trim().is_empty() {
+    let raw = sim.failure && !sim.raw.trim().is_empty();
+    if sim.log.is_empty() && !raw {
         return;
     }
     dock::section(ui, "Simulation log", |ui| {
@@ -1078,7 +1083,7 @@ fn messages(ui: &mut Ui, sim: &Sim) {
             let tone = if e.error { Tone::Error } else { Tone::Warning };
             dock::note(ui, tone, &e.text);
         }
-        if sim.failure && !sim.raw.trim().is_empty() {
+        if raw {
             egui::CollapsingHeader::new("ngspice output")
                 .default_open(sim.log.is_empty())
                 .show(ui, |ui| {

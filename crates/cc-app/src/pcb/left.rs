@@ -339,14 +339,20 @@ fn checks(ui: &mut Ui, s: &mut AppState) {
         v
     });
     let now = s.board.finding;
+    let board = p.board.as_ref();
     let mut hit = None;
     let room = ui.available_height() - if now.is_some() { 150.0 } else { 0.0 };
     ui.allocate_ui(vec2(ui.available_width(), room.max(80.0)), |ui| {
         list(ui, "pcb_checks", found.len(), |ui, k| {
             let (i, t) = (found[k], Tokens::get(ui.ctx()));
             let f = &all[i];
+            // The part tells findings with the same text apart; the details below name both items.
+            let names = board.map(|b| who(b, f)).unwrap_or_default();
+            let mut parts = names.split(", ");
+            let one = parts.find(|n| n.contains(|c: char| c.is_ascii_digit()));
             let r = Row {
                 label: &f.message,
+                end: one.unwrap_or(""),
                 icon: Some(match f.severity {
                     Severity::Error => ("error", t.error),
                     Severity::Warning => ("warning", t.warning),
@@ -364,6 +370,10 @@ fn checks(ui: &mut Ui, s: &mut AppState) {
         dock::section(ui, severity(f), |ui| {
             ui.add(egui::Label::new(&f.message).wrap());
             forms::info_row(ui, "Check", &f.code);
+            let names = board.map(|b| who(b, f)).unwrap_or_default();
+            if !names.is_empty() {
+                forms::info_row(ui, "Between", &names);
+            }
             if let Some(at) = f.at {
                 let at = format!("{:.3}, {:.3} mm", at.x.to_mm(), at.y.to_mm());
                 forms::info_row(ui, "Position", &at);
@@ -377,6 +387,24 @@ fn checks(ui: &mut Ui, s: &mut AppState) {
     if let Some(i) = hit {
         show_finding(s, i);
     }
+}
+/// The items of a finding by name, such as "R2.1, track".
+fn who(b: &Board, f: &Finding) -> String {
+    let part = |id: &FootprintId| b.footprints.get(id).map_or("?", |f| f.designator.as_str());
+    let name = |i: &Item| match i {
+        Item::Pad(id, n) if n.is_empty() => part(id).to_string(),
+        Item::Pad(id, n) => format!("{}.{n}", part(id)),
+        Item::Footprint(id) => part(id).to_string(),
+        Item::Track(_) => "track".into(),
+        Item::Via(_) => "via".into(),
+        Item::Zone(_) => "zone".into(),
+        Item::BoardShape(_) => "drawing".into(),
+        _ => String::new(),
+    };
+    let mut all: Vec<_> = f.subjects.iter().map(name).collect();
+    all.retain(|n| !n.is_empty());
+    all.dedup();
+    all.join(", ")
 }
 fn severity(f: &Finding) -> &'static str {
     match f.severity {

@@ -250,3 +250,64 @@ fn run_gives_data_or_notice() {
     println!("{:?} {}", s.notice, s.sim.signals.len());
     assert!(s.sim.data.is_some() != s.sim.failure && !s.sim.waiting);
 }
+/// A user at the workspace: runs, zooms, sets cursors and probes. With `PCB_PICTURES=<folder>` it writes pictures.
+#[test]
+fn session_zoom_cursors_and_probe() {
+    let mut s = state();
+    let y = |k: f64| -> Vec<f64> { (0..=100).map(|i| (f64::from(i) * 0.2).sin() * k).collect() };
+    let x: Vec<f64> = (0..=100).map(|i| f64::from(i) * 1e-4).collect();
+    let run = json!({"axis": "time", "x": x, "phase": {}, "vectors": {"v(in)": y(5.0), "v(out)": y(1.0),
+        "i(r1.1)": y(0.01), "i(r1.2)": y(-0.01)}});
+    finish_now(&mut s, &run);
+    let mut h = crate::pcb::tests::hand::Hand::new(s, tabs, action, show, "sim.run");
+    h.shot("sim-run");
+    h.go(pos2(500.0, 520.0));
+    h.wheel(200.0);
+    let (a, b) = h.s.sim.axis.view.expect("zoomed in");
+    assert!(b - a < 6e-3, "{a} {b}");
+    h.click_at(pos2(450.0, 520.0));
+    h.hold(egui::Modifiers::SHIFT);
+    h.click_at(pos2(650.0, 520.0));
+    h.hold(egui::Modifiers::NONE);
+    assert!(h.sees("Difference (dx)") && h.sees("visible range"));
+    let was = h.s.sim.axis.cursors[0].unwrap();
+    h.down_and_up(pos2(450.0, 520.0), pos2(550.0, 520.0));
+    let now = h.s.sim.axis.cursors[0].unwrap();
+    assert!(now > was, "{was} {now}");
+    h.shot("sim-cursors");
+    // The strip shows what a click does and no hint of the schematic's own tools.
+    let (view, rect) = h.s.sim.strip.place();
+    let at = |x: i64, y: i64| view.to_screen(rect, cc_model::Pt::new(x * 1_270_000, y * 1_270_000));
+    h.go(at(12, -4));
+    h.wait(60);
+    assert!(
+        h.sees("Click to remove it") && !h.sees("Click to place"),
+        "{}",
+        h.all()
+    );
+    h.click_at(at(12, -4));
+    assert!(!h.s.sim.shown("v(out)"));
+    // It can be dragged, and a double click brings the whole sheet back.
+    let free = pos2(rect.left() + 30.0, rect.top() + 30.0);
+    h.down_and_up(free, free + vec2(120.0, 20.0));
+    assert_ne!(h.s.sim.strip.place().0.center, view.center);
+    h.wait(30);
+    h.down_and_up(free, free);
+    h.down_and_up(free, free);
+    h.wait(3);
+    assert_eq!(h.s.sim.strip.place().0, view);
+    h.shot("sim-probe");
+}
+#[test]
+fn an_ac_run_without_a_source_says_so_in_the_middle() {
+    let ctx = egui::Context::default();
+    let mut s = state();
+    let ac = json!({"axis": "frequency", "x": [1.0, 10.0], "vectors": {"v(in)": [0.0, 0.0]}, "phase": {"v(in)": [0.0, 0.0]}});
+    finish_now(&mut s, &ac);
+    let text = frame(&ctx, &mut s, vec![]);
+    assert!(
+        !text.contains("No values in this range") && text.contains(NO_AC),
+        "{text}"
+    );
+    assert_eq!(si(1e-19, "A"), "0 A");
+}

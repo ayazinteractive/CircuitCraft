@@ -73,14 +73,16 @@ fn check_results_appear_and_go_stale() {
     action(&mut s, "drc.run");
     let text = settle(&ctx, &mut s);
     let n = s.board.findings.len();
-    assert!(n > 0 && text.contains(&format!("DRC {n}")), "{text}");
-    assert_eq!(s.notice, Some(format!("{n} DRC findings")));
+    assert!(n > 0 && text.contains(&verdict(&s)), "{text}");
+    assert_eq!(s.notice, Some(verdict(&s)));
     left::show_finding(&mut s, 0);
     let f = s.board.findings[0].clone();
     assert_eq!(s.board.selected, f.subjects[..1]);
     assert!(frame(&ctx, &mut s).contains(&f.code));
     s.run("edit.undo", json!({}));
-    assert!(frame(&ctx, &mut s).contains("DRC checking…"));
+    // For a moment the old result stays, so nothing flickers; then it is gone.
+    local(|l| l.since = Some(-1.0));
+    assert!(frame(&ctx, &mut s).contains("Checking…"));
     assert!(s.board.findings.is_empty() && s.board.rats.is_none());
 }
 #[test]
@@ -357,7 +359,11 @@ fn drawn_areas_become_zones_outlines_and_rules() {
     }
     tools::start(&mut s, "outline");
     let wide: Vec<_> = ring.iter().map(|q| *q + *q).collect();
-    apply(&mut s, Event::Area(wide.clone()));
+    let line = |i: usize| Seg::Line {
+        a: wide[i],
+        b: wide[(i + 1) % 4],
+    };
+    apply(&mut s, Event::Edge((0..4).map(line).collect()));
     let size = board::outline_size(board_of(&s));
     assert_eq!(size, Some((wide[0], wide[2])), "{:?}", s.notice);
     tools::start(&mut s, "area");
@@ -366,4 +372,6 @@ fn drawn_areas_become_zones_outlines_and_rules() {
     assert_eq!(local(|l| l.window), Some(Window::Rules));
 }
 
+pub(crate) mod hand;
 mod pictures;
+mod sessions;

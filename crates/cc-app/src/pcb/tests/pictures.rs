@@ -5,12 +5,12 @@ use eframe::icon_data::IconDataExt as _;
 use egui::{Pos2, TextureId, epaint};
 use std::collections::HashMap;
 
-struct Image {
+pub struct Image {
     size: [usize; 2],
     px: Vec<[f32; 4]>,
 }
-type Textures = HashMap<TextureId, Image>;
-fn load(set: &mut Textures, delta: &epaint::textures::TexturesDelta) {
+pub type Textures = HashMap<TextureId, Image>;
+pub fn load(set: &mut Textures, delta: &epaint::textures::TexturesDelta) {
     for (id, d) in delta
         .set
         .iter()
@@ -32,7 +32,13 @@ fn load(set: &mut Textures, delta: &epaint::textures::TexturesDelta) {
     }
 }
 /// Paints the triangles of a frame; premultiplied colors, nearest texel between the four around it.
-fn paint(prims: &[egui::ClippedPrimitive], tex: &Textures, w: usize, h: usize, k: f32) -> Vec<u8> {
+pub fn paint(
+    prims: &[egui::ClippedPrimitive],
+    tex: &Textures,
+    w: usize,
+    h: usize,
+    k: f32,
+) -> Vec<u8> {
     let mut out = vec![[0.0_f32; 3]; w * h];
     for prim in prims {
         let epaint::Primitive::Mesh(m) = &prim.primitive else {
@@ -250,6 +256,7 @@ pub fn dense() -> AppState {
     let pad = |i: u32| {
         let side = f64::from(i / 8) * 2.0 - 1.0;
         Pad {
+            margin: Default::default(),
             number: (i + 1).to_string(),
             at: Pt::mm(side * 2.7, (f64::from(i % 8) - 3.5) * 1.27 * -side),
             rot: Angle(0),

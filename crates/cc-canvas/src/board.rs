@@ -1,6 +1,8 @@
 //! The PCB canvas: drawing, picking and the hand tools. It reports what the user did; it never edits the board.
 mod draw;
+mod edge;
 mod geometry;
+mod slide;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -9,12 +11,15 @@ use cc_look::{EdaTokens, Tokens};
 use cc_model::*;
 use draw::Draw;
 pub use draw::layer_color;
+pub use edge::{corners, outline_segs, rounded};
 use egui::Pos2;
 use geometry::{extent, moved, rats_now};
 pub use geometry::{
     is_teardrop, items_in, locate, movable, outline_size, path_length, ratsnest, seg_length,
+    seg_pts,
 };
-use std::collections::BTreeSet;
+pub use slide::{Piece, Slide, replaced};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The grid when `State::grid` is not set.
@@ -29,13 +34,20 @@ pub enum Kind {
     Zone,
     Text,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Drag {
     /// Where the pointer went down, and a point of the dragged item that stays on the grid.
     Move {
         from: Pt,
         anchor: Pt,
     },
+    /// A track or via; what hangs on it follows.
+    Slide {
+        from: Pt,
+        anchor: Pt,
+        item: Item,
+    },
+    Locked,
     Band {
         from: Pos2,
         keep: bool,
@@ -53,11 +65,25 @@ pub struct State {
     pub view: View,
     pub selected: Vec<Item>,
     /// "select" "track" "pair" "tune" "via" "hole" "text" "line" "rect" "circle" "measure", and the ones that draw an
-    /// area: "zone" "keepout" "area" "outline" "stitch". Any other name acts like "select".
+    /// area: "zone" "keepout" "area" "outline" "cutout" "stitch". Any other name acts like "select".
     pub tool: String,
     pub active: LayerId,
     pub hidden: BTreeSet<LayerId>,
     pub draft: Vec<Pt>,
+    /// Corners of the draft that an arc leads to, and the middle of that arc.
+    bends: BTreeMap<usize, Pt>,
+    /// The next piece of a board edge is an arc.
+    pub arc: bool,
+    /// Tracks leave a corner straight first and bend later.
+    pub straight: bool,
+    /// The board as pushing the track being drawn would leave it.
+    pub preview: Option<Arc<Project>>,
+    /// Why the track being drawn cannot go there.
+    pub blocked: Option<String>,
+    /// The zones are being poured: their old copper is shown until the new one is there.
+    pub pouring: bool,
+    /// What the next click of the "text" or "hole" tool leaves, around the origin.
+    pub stamp: Option<Drawing>,
     pub findings: Vec<Finding>,
     pub fitted: bool,
     /// The ratsnest of the shown board. `None`: a small board computes its own, a large one draws none.
@@ -84,11 +110,18 @@ pub struct State {
     pub hover: Option<Item>,
     pub hover_net: Option<NetName>,
     drag: Option<Drag>,
+    slide: Option<Slide>,
+    /// Where each designator is printed, from the origin of its part, and the hash of what that depends on.
+    labels: (u64, BTreeMap<FootprintId, Pt>),
 }
 impl State {
     /// Is the layer drawn?
     pub fn shows(&self, l: LayerId) -> bool {
         !self.hidden.contains(&l) && !(self.single && l.0 <= B_CU.0 && l != self.active)
+    }
+    /// Is something on the board being dragged?
+    pub fn dragging(&self) -> bool {
+        matches!(self.drag, Some(Drag::Move { .. } | Drag::Slide { .. }))
     }
     fn snap(&self, p: Pt) -> Pt {
         let g = if self.grid.0 > 0 { self.grid.0 } else { GRID };
@@ -99,12 +132,18 @@ impl State {
     pub fn track_path(&self) -> Option<Vec<Pt>> {
         let (last, to) = (self.draft.last()?, self.cursor?);
         let mut path = self.draft.clone();
-        path.extend(geometry::path45(*last, to).into_iter().skip(1));
+        path.extend(
+            geometry::path45(*last, to, self.straight)
+                .into_iter()
+                .skip(1),
+        );
         Some(path)
     }
     /// The net of the track being drawn: the one of the copper it started on.
     pub fn track_net(&self, b: &Board) -> Option<NetName> {
-        geometry::copper_at(b, *self.draft.first()?, self.active, 0.0)?.1
+        let q = *self.draft.first()?;
+        // A place on a sloping track is rounded.
+        geometry::touch_at(b, q, self.active, 2.0, q)?.1
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +158,10 @@ pub enum Event {
         items: Vec<Item>,
         by: Pt,
     },
+    /// A track or via was dragged.
+    Slide(Slide),
+    /// The click did nothing; this says why.
+    Refused(String),
     TrackDone {
         layer: LayerId,
         net: Option<NetName>,
@@ -135,6 +178,8 @@ pub enum Event {
     /// The "text" or "hole" tool was clicked here.
     Click(Pt),
     Shape(DrawingKind),
+    /// A closed board edge or cut-out.
+    Edge(Vec<Seg>),
     /// A closed area; which one depends on the tool.
     Area(Vec<Pt>),
     /// The id of a context menu entry.
@@ -163,13 +208,15 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
         }
         s.fitted = true;
     }
-    s.view.navigate(ui, &resp);
+    crate::schematic::navigate(&mut s.view, ui, &resp);
     let tol = 5.0 / s.view.scale;
     let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
     let at = pointer.map(|q| s.view.to_world(r, q));
     let (by, hint) = tools::run(ui, &resp, b, s, at, tol, &mut out);
 
     resp.context_menu(|ui| {
+        ui.set_min_width(190.0);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         for m in &s.menu {
             if m.id.is_empty() {
                 ui.separator();
@@ -188,9 +235,14 @@ pub fn show(ui: &mut egui::Ui, p: &Project, s: &mut State) -> Vec<Event> {
         None if geometry::small(b) => rats_now(ui, resp.id.with("rats"), b),
         None => Rats::default(),
     };
-    let ghost = by.map(|by| moved(b, &s.selected, by));
+    geometry::place_labels(b, s);
+    let ghost = match &s.slide {
+        Some(q) => Some(slide::ghost(b, q)),
+        None => by.map(|by| moved(b, &s.selected, by)),
+    };
     let d = d(s.view);
-    d.board(p, b, s, ghost.as_ref(), by, &rats);
+    let shown = s.preview.as_ref().and_then(|p| p.board.as_ref());
+    d.board(p, shown.unwrap_or(b), s, ghost.as_ref(), by, &rats);
     if let Some(Drag::Band { from, .. }) = s.drag
         && let Some(q) = pointer
     {
