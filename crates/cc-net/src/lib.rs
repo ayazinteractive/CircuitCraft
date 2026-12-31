@@ -1,7 +1,10 @@
 //! The single owner of connectivity extraction.
 mod board;
+mod bus;
 mod erc;
 pub use board::{ratsnest, update_board};
+pub use bus::bus_members;
+use bus::{Bus, Lines};
 use cc_geom::{place, strictly_inside};
 use cc_model::*;
 pub use erc::erc;
@@ -64,7 +67,7 @@ fn finding(
 enum Member {
     Pin(SheetId, PinRef),
     Wire(SheetId, WireId),
-    /// A port of a child sheet; it only joins and never shows up in a net.
+    /// A port of a child sheet or a member of a bus; it only joins and never shows up in a net.
     Port,
 }
 
@@ -204,6 +207,19 @@ fn points_inside(
     }
 }
 
+fn bus_name(name: &str, at: Option<Pt>, item: Item) -> Option<Finding> {
+    let why = bus::fault(name)?;
+    let message = format!("\"{name}\" is not read as a bus: {why}");
+    Some(finding(
+        "bus-name",
+        Severity::Warning,
+        message,
+        at,
+        vec![item],
+    ))
+}
+
+/// Every net with its pins and wires, and what is wrong with the connections. The rule for buses is in `bus.rs`.
 pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
     let mut findings = Vec::new();
     let tree = tree(p, &mut findings);
@@ -213,9 +229,13 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
     // (member, parent, child, port name, position)
     let mut ports: Vec<(usize, SheetId, SheetId, &str, Pt)> = Vec::new();
     let mut joins: Vec<(usize, usize)> = Vec::new();
+    let mut buses: BTreeMap<usize, Bus> = BTreeMap::new();
+    // (sheet, bus, what touches it, where)
+    let mut on_bus: Vec<(SheetId, usize, usize, Pt)> = Vec::new();
     for (&sid, sheet) in &p.sheets {
-        let mut points: Vec<(Pt, usize)> = Vec::new();
-        let mut segs: Vec<(Pt, Pt, usize)> = Vec::new();
+        let mut plain = Lines::default();
+        let mut thick = Lines::default();
+        let mut virtual_of: HashMap<String, usize> = HashMap::new();
         for (&id, s) in &sheet.symbols {
             let Some(part) = p.parts.get(&s.part) else {
                 findings.push(finding(
@@ -232,7 +252,7 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
             };
             for pin in &part.pins {
                 let m = members.len();
-                points.push((pin_at(s, pin), m));
+                plain.points.push((pin_at(s, pin), m));
                 if is_ground(part) {
                     names.push((m, sid, "0".into(), false));
                 } else if is_port(part) {
@@ -249,37 +269,109 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
         }
         for (&id, w) in &sheet.wires {
             let m = members.len();
-            points.extend(w.path.iter().map(|&q| (q, m)));
-            segs.extend(w.path.windows(2).map(|s| (s[0], s[1], m)));
-            if let Some(n) = w.net_name.as_ref().filter(|n| !n.trim().is_empty()) {
-                names.push((m, sid, n.trim().into(), true));
-            }
+            let name = w.net_name.as_deref().map_or("", str::trim);
             members.push(Member::Wire(sid, id));
+            let mut lines = &mut plain;
+            if let Some(all) = bus_members(name) {
+                lines = &mut thick;
+                let mut node = |n: String| {
+                    let m = *virtual_of.entry(n.clone()).or_insert_with(|| {
+                        names.push((members.len(), sid, n.clone(), true));
+                        members.push(Member::Port);
+                        members.len() - 1
+                    });
+                    (n, m)
+                };
+                let bus = Bus {
+                    name,
+                    members: all.into_iter().map(&mut node).collect(),
+                    port: false,
+                    item: Item::Wire(sid, id),
+                };
+                buses.insert(m, bus);
+            }
+            lines.points.extend(w.path.iter().map(|&q| (q, m)));
+            let pieces = w.path.windows(2).map(|s| (s[0], s[1], m));
+            lines.segs.extend(pieces);
+            if !name.is_empty() {
+                names.push((m, sid, name.into(), true));
+                let at = w.path.first().copied();
+                findings.extend(bus_name(name, at, Item::Wire(sid, id)));
+            }
         }
         for (i, c) in sheet.children.iter().enumerate() {
             if tree.refs.contains(&(sid, i)) {
                 for (name, at) in &c.ports {
-                    points.push((*at, members.len()));
-                    ports.push((members.len(), sid, c.sheet, name.trim(), *at));
+                    let (m, name) = (members.len(), name.trim());
+                    ports.push((m, sid, c.sheet, name, *at));
                     members.push(Member::Port);
+                    let item = Item::Sheet(sid, c.sheet);
+                    findings.extend(bus_name(name, Some(*at), item.clone()));
+                    let Some(all) = bus_members(name) else {
+                        plain.points.push((*at, m));
+                        continue;
+                    };
+                    thick.points.push((*at, m));
+                    let first = members.len();
+                    members.extend(all.iter().map(|_| Member::Port));
+                    let bus = Bus {
+                        name,
+                        members: all.into_iter().zip(first..).collect(),
+                        port: true,
+                        item,
+                    };
+                    buses.insert(m, bus);
                 }
             }
         }
         let mut first: HashMap<Pt, usize> = HashMap::new();
-        for &(q, m) in &points {
+        for &(q, m) in &plain.points {
             joins.push((*first.entry(q).or_insert(m), m));
         }
-        let spots = points.iter().map(|q| q.0).chain(sheet.junctions.clone());
+        let spots = plain.points.iter().map(|q| q.0);
+        let spots = spots.chain(sheet.junctions.iter().copied());
         // A junction on a bare crossing belongs to the first wire that reaches it and joins the others.
-        points_inside(spots, &segs, |q, w| {
+        points_inside(spots, &plain.segs, |q, w| {
             joins.push((*first.entry(q).or_insert(w), w));
         });
+        if !thick.points.is_empty() {
+            let all = bus::touches(&thick, &plain, &sheet.junctions);
+            on_bus.extend(all.into_iter().map(|((b, x), at)| (sid, b, x, at)));
+        }
     }
     let touched: HashSet<usize> = joins
         .iter()
+        .copied()
+        .chain(on_bus.iter().map(|x| (x.1, x.2)))
         .filter(|(a, b)| a != b)
-        .flat_map(|&(a, b)| [a, b])
+        .flat_map(|(a, b)| [a, b])
         .collect();
+    // Two buses join their members; what else touches a bus is looked at when the nets have their names.
+    on_bus.retain(|(_, b, x, at)| {
+        let (Some(a), Some(b)) = (buses.get(b), buses.get(x)) else {
+            return true;
+        };
+        match bus::pair(a, b) {
+            Ok(all) => joins.extend(all),
+            Err((code, why)) => {
+                let both = vec![a.item.clone(), b.item.clone()];
+                findings.push(finding(code, Severity::Error, why, Some(*at), both));
+            }
+        }
+        false
+    });
+    let member = |bus: usize, name: &str| {
+        let all = buses.get(&bus).map_or(&[][..], |b| &b.members);
+        all.iter().find(|m| m.0 == name).map(|m| m.1)
+    };
+    if !on_bus.is_empty() {
+        let port_names: HashMap<usize, &str> = ports.iter().map(|x| (x.0, x.3)).collect();
+        for (_, b, x, _) in &on_bus {
+            if let Some(m) = port_names.get(x).and_then(|n| member(*b, n)) {
+                joins.push((m, *x));
+            }
+        }
+    }
     let mut labels: HashMap<(SheetId, &str), usize> = HashMap::new();
     let mut by_name: HashMap<(Option<SheetId>, &str), usize> = HashMap::new();
     let mut keys: BTreeSet<Key> = BTreeSet::new();
@@ -305,13 +397,21 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
             let subject = vec![Item::Sheet(parent, child)];
             findings.push(finding(code, severity, message, Some(at), subject));
         };
-        match labels.get(&(child, name)) {
-            Some(&label) => joins.push((label, m)),
-            None => report(
-                "port-without-label",
-                Severity::Error,
-                "has no wire with that name inside the sheet",
-            ),
+        let single = [(name.to_owned(), m)];
+        let wanted = buses.get(&m).map_or(&single[..], |b| &b.members);
+        let mut lost = Vec::new();
+        for (n, m) in wanted {
+            match labels.get(&(child, n.as_str())) {
+                Some(&label) => joins.push((label, *m)),
+                None => lost.push(n.as_str()),
+            }
+        }
+        if lost.len() == wanted.len() {
+            let why = "has no wire with that name inside the sheet";
+            report("port-without-label", Severity::Error, why);
+        } else if !lost.is_empty() {
+            let why = format!("has no wire inside the sheet for {}", lost.join(", "));
+            report("bus-member-missing", Severity::Error, &why);
         }
         let marked = p
             .sheets
@@ -380,6 +480,39 @@ pub fn extract(p: &Project) -> (Vec<Net>, Vec<Finding>) {
         if !wire {
             e.power.insert(key.1);
         }
+    }
+    let mut told = HashSet::new();
+    for (sid, b, x, at) in on_bus {
+        let (Some(bus), net) = (buses.get(&b), dsu.find(x)) else {
+            continue;
+        };
+        if bus.members.iter().any(|m| dsu.find(m.1) == net) || !told.insert((b, net)) {
+            continue;
+        }
+        let here = named.get(&net).and_then(|n| n.sheets.get(&sid));
+        let (code, why) = match here.and_then(|n| n.first()) {
+            Some(n) => (
+                "bus-member-missing",
+                format!(
+                    "Bus {} has no member {n}; a net with that name touches it",
+                    bus.name
+                ),
+            ),
+            None => (
+                "bus-plain-net",
+                format!(
+                    "Bus {} touches a net without a name; name it after a member",
+                    bus.name
+                ),
+            ),
+        };
+        let mut both = vec![bus.item.clone()];
+        both.extend(match members.get(x) {
+            Some(Member::Pin(s, r)) => Some(Item::Symbol(*s, r.symbol)),
+            Some(Member::Wire(s, w)) => Some(Item::Wire(*s, *w)),
+            _ => None,
+        });
+        findings.push(finding(code, Severity::Error, why, Some(at), both));
     }
     let mut nets: BTreeMap<usize, Net> = BTreeMap::new();
     let mut next = 0;

@@ -10,7 +10,7 @@ pub const FORMAT: u32 = 2;
 const MANIFEST: &str = "project.ccraft";
 /// While this file exists the `.tmp` files are complete and are the project; see `save`.
 const COMMITTED: &str = "save.commit";
-/// 1 km in nm: file coordinates beyond this could overflow the geometry math.
+/// 1 km in nm: file coordinates and lengths beyond this could overflow the geometry math.
 const MAX_POINT: i64 = 1_000_000_000_000;
 
 /// The file list lives here: stale files left in the folder are not loaded.
@@ -27,6 +27,10 @@ struct Manifest {
     analyses: BTreeMap<AnalysisId, Analysis>,
     #[serde(default)]
     info: BTreeMap<String, String>,
+    #[serde(default)]
+    variants: BTreeMap<VariantId, Variant>,
+    #[serde(default)]
+    active_variant: Option<VariantId>,
 }
 
 fn file(kind: &str, id: u128) -> String {
@@ -50,6 +54,17 @@ pub fn points_within(v: &Value, limit: i64) -> bool {
             _ => points_within(v, limit),
         }),
         Value::Array(a) => a.iter().all(|v| points_within(v, limit)),
+        _ => true,
+    }
+}
+/// Is every whole number within ±`MAX_POINT`? All of them are lengths, angles, layers or small counts; ids are text.
+fn numbers_in_range(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => o.values().all(numbers_in_range),
+        Value::Array(a) => a.iter().all(numbers_in_range),
+        Value::Number(n) if !n.is_f64() => n
+            .as_i64()
+            .is_some_and(|n| (-MAX_POINT..=MAX_POINT).contains(&n)),
         _ => true,
     }
 }
@@ -109,8 +124,8 @@ fn read<T: Serialize + DeserializeOwned>(dir: &Path, name: &str) -> Result<T, St
                 .ok_or_else(|| err(&"missing \"format\""))?,
         )?;
     }
-    if !points_within(&value, MAX_POINT) {
-        return Err(err(&"a coordinate is out of range"));
+    if !points_within(&value, MAX_POINT) || !numbers_in_range(&value) {
+        return Err(err(&"a coordinate or length is out of range"));
     }
     let out = T::deserialize(&value).map_err(|e| err(&e))?;
     let model = serde_json::to_value(&out).map_err(|e| err(&e))?;
@@ -220,6 +235,8 @@ fn stage_all(p: &Project, dir: &Path) -> Result<(), String> {
         rules: p.rules.clone(),
         analyses: p.analyses.clone(),
         info: p.info.clone(),
+        variants: p.variants.clone(),
+        active_variant: p.active_variant,
     };
     stage(dir, MANIFEST, &manifest)
 }
@@ -264,6 +281,8 @@ pub fn load(dir: &Path) -> Result<Project, String> {
         rules: m.rules,
         analyses: m.analyses,
         info: m.info,
+        variants: m.variants,
+        active_variant: m.active_variant,
     };
     check_tree(&p)?;
     if p.format < 2 {
@@ -313,6 +332,36 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(back.format, FORMAT);
         assert_eq!(back.parts, samples::divider().parts);
+    }
+    #[test]
+    fn variants_are_saved_and_older_manifests_still_open() {
+        let dir = temp();
+        let mut p = samples::divider();
+        let symbol = *p.sheets[&p.root].symbols.keys().next().unwrap();
+        let v = Variant {
+            name: "Lite".into(),
+            not_fitted: [symbol].into(),
+            fields: [(symbol, [("value".into(), "1k".into())].into())].into(),
+        };
+        p.variants.insert(VariantId(5), v);
+        p.active_variant = Some(VariantId(5));
+        save(&p, &dir).unwrap();
+        assert_eq!(load(&dir).unwrap(), p);
+        let shown = p.resolved();
+        let fields = &shown.sheets[&p.root].symbols[&symbol].fields;
+        assert_eq!((&*fields["value"], &*fields["dnp"]), ("1k", "yes"));
+
+        let file = dir.join(MANIFEST);
+        let mut old: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .retain(|k, _| k != "variants" && k != "active_variant");
+        fs::write(&file, old.to_string()).unwrap();
+        assert_eq!(load(&dir).unwrap(), samples::divider());
+        // A variant that is gone means the base design.
+        p.variants.clear();
+        assert!(matches!(p.resolved(), std::borrow::Cow::Borrowed(_)));
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn round_trip_and_rejections() {

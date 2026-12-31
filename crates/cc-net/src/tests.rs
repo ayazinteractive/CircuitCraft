@@ -612,3 +612,242 @@ fn sheet_findings_point_at_the_sheet() {
     assert_eq!(on("port-without-label"), [Item::Sheet(root, child)]);
     assert_eq!(on("unconnected-port"), [Item::Sheet(root, child)]);
 }
+
+fn bus(name: &str) -> String {
+    bus_members(name).map_or("-".into(), |m| m.join(" "))
+}
+#[test]
+fn bus_names() {
+    assert_eq!(bus("D[0..3]"), "D0 D1 D2 D3");
+    assert_eq!(bus(" D[2..0]_N "), "D2_N D1_N D0_N");
+    assert_eq!(bus("{SDA SCL, D[0..1] SDA}"), "SDA SCL D0 D1");
+    for plain in ["D3", "D[3]", "~{RST}", "A..B", ""] {
+        assert_eq!((bus(plain).as_str(), super::bus::fault(plain)), ("-", None));
+    }
+    let long = "D[0..4294967295]";
+    for bad in [
+        "D[0..x]",
+        "[0..3]",
+        "D[00..07]",
+        "D[0..1][0..1]",
+        "{A",
+        "{}",
+        "{{A}}",
+        long,
+    ] {
+        assert_eq!(bus(bad), "-", "{bad}");
+        assert!(super::bus::fault(bad).is_some(), "{bad}");
+    }
+    assert_eq!(bus_members("D[0..255]").unwrap().len(), 256);
+    assert!(bus_members("D[0..256]").is_none());
+    let p = sheet(vec![label(&[(0, 0), (9, 0)], "D[0..x]")], vec![]);
+    assert_eq!(
+        (names(&p), codes(&p)),
+        (vec!["D[0..x]".to_string()], vec!["bus-name".to_string()])
+    );
+}
+#[test]
+fn a_bus_groups_members_and_shorts_nothing() {
+    // Named on the wire that touches, and on the next one; both ends on the bus, one in the middle of it.
+    let wires = vec![
+        label(&[(0, 0), (100, 0)], "D[0..7]"),
+        label(&[(10, 0), (10, 20)], "D1"),
+        wire(&[(20, 0), (20, 20)]),
+        label(&[(20, 20), (30, 20)], "D2"),
+        label(&[(100, 0), (100, 50)], "D[0..3]"),
+        label(&[(0, 90), (9, 90)], "D2"),
+    ];
+    let p = sheet(wires, vec![]);
+    let (nets, findings) = extract(&p);
+    assert_eq!(findings, []);
+    let wires = |n: &str| nets.iter().find(|x| x.name.0 == n).unwrap().wires.len();
+    assert_eq!(names(&p), ["D1", "D2", "D[0..3]", "D[0..7]"]);
+    assert_eq!((wires("D1"), wires("D2"), wires("D[0..7]")), (1, 3, 1));
+    // A crossing is no contact, a junction on it is.
+    let cross = vec![
+        label(&[(0, 5), (10, 5)], "D[0..7]"),
+        wire(&[(5, 0), (5, 10)]),
+    ];
+    assert!(codes(&sheet(cross.clone(), vec![])).is_empty());
+    assert_eq!(codes(&sheet(cross, vec![Pt::new(5, 5)])), ["bus-plain-net"]);
+}
+#[test]
+fn wrong_bus_connections_are_reported_and_not_made() {
+    let with = |w: Wire| sheet(vec![label(&[(0, 0), (100, 0)], "D[0..7]"), w], vec![]);
+    let one = |p: &Project| {
+        let f = extract(p).1;
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].severity, Severity::Error);
+        (f[0].code.clone(), f[0].at.unwrap(), f[0].subjects.len())
+    };
+    let missing = with(label(&[(10, 0), (10, 9)], "D9"));
+    assert_eq!(
+        one(&missing),
+        ("bus-member-missing".into(), Pt::new(10, 0), 2)
+    );
+    let plain = with(wire(&[(10, 0), (10, 9)]));
+    assert_eq!(one(&plain), ("bus-plain-net".into(), Pt::new(10, 0), 2));
+    // The bus ends in the middle of the wire.
+    let tee = with(wire(&[(100, -5), (100, 5)]));
+    assert_eq!(one(&tee), ("bus-plain-net".into(), Pt::new(100, 0), 2));
+    let other = with(label(&[(100, 0), (100, 9)], "D[6..9]"));
+    assert_eq!(one(&other).0, "bus-member-missing");
+    assert!(
+        [missing, plain, tee, other]
+            .iter()
+            .all(|p| extract(p).0.len() == 2)
+    );
+    // A bare pin on a bus.
+    let mut p = resistors();
+    p.sheets.get_mut(&SheetId(1)).unwrap().wires =
+        [(WireId(0), label(&[(10, 0), (20, 0)], "D[0..1]"))].into();
+    let f = erc(&p);
+    assert_eq!(f.iter().filter(|f| f.code == "bus-plain-net").count(), 2);
+    assert!(extract(&p).0.iter().all(|n| n.pins.len() < 2));
+}
+#[test]
+fn buses_pass_through_sheet_ports() {
+    let mut p = sheet(vec![label(&[(0, 0), (50, 0)], "D[0..3]")], vec![]);
+    p.root = SheetId(1);
+    let taps = |name: &str| {
+        vec![
+            label(&[(0, 0), (9, 0)], &format!("{name}[0..3]")),
+            label(&[(0, 5), (9, 5)], &format!("{name}2")),
+        ]
+    };
+    add_sheet(&mut p, 2, "Cpu", taps("D"));
+    add_sheet(&mut p, 3, "Ram", taps("A"));
+    // The same members by name, others in order, and a single member on the bus.
+    child(&mut p, 1, 2, &[("D[3..0]", (0, 0))]);
+    child(&mut p, 1, 3, &[("A[0..3]", (50, 0))]);
+    add_sheet(&mut p, 4, "Led", vec![label(&[(0, 0), (9, 0)], "D2")]);
+    child(&mut p, 1, 4, &[("D2", (20, 0))]);
+    let (nets, findings) = extract(&p);
+    assert_eq!(findings, []);
+    let d2 = nets.iter().find(|n| n.name.0 == "D2").unwrap();
+    let on: Vec<u128> = d2.wires.iter().map(|w| w.0.0).collect();
+    assert_eq!(on, [2, 3, 4]);
+
+    let ports = |p: &mut Project, i: usize| {
+        let s = p.sheets.get_mut(&SheetId(1)).unwrap();
+        std::mem::replace(&mut s.children[1].ports[0].0, format!("A[0..{i}]"))
+    };
+    ports(&mut p, 2);
+    assert_eq!(codes(&p), ["bus-width"]);
+    ports(&mut p, 5);
+    assert_eq!(codes(&p), ["bus-width", "bus-member-missing"]);
+    p.sheets.get_mut(&SheetId(1)).unwrap().children[1].ports[0] =
+        ("X[0..3]".into(), Pt::new(70, 70));
+    assert_eq!(codes(&p), ["port-without-label", "unconnected-port"]);
+}
+#[test]
+fn many_buses_stay_fast() {
+    let mut wires = Vec::new();
+    for i in 0..300 {
+        wires.push(label(
+            &[(0, i * 1000), (100_000, i * 1000)],
+            &format!("B{i}_[0..31]"),
+        ));
+        for k in 0..32 {
+            let x = 1000 * (k + 1);
+            wires.push(label(
+                &[(x, i * 1000), (x, i * 1000 + 500)],
+                &format!("B{i}_{k}"),
+            ));
+        }
+    }
+    let p = sheet(wires, vec![]);
+    let start = std::time::Instant::now();
+    let (nets, findings) = extract(&p);
+    println!(
+        "extract, 300 buses of 32 with 9600 taps: {:?}",
+        start.elapsed()
+    );
+    assert_eq!((nets.len(), findings.len()), (300 * 33, 0));
+    assert!(start.elapsed().as_secs() < 5);
+}
+
+#[test]
+fn ratsnest_follows_the_real_copper() {
+    let pad = |shape, size: Pt| Pad {
+        shape,
+        size,
+        ..samples::divider()
+            .board
+            .unwrap()
+            .footprints
+            .values()
+            .next()
+            .unwrap()
+            .footprint
+            .pads[0]
+            .clone()
+    };
+    let open = |pad: Pad, at: Pt, seg: Seg| {
+        let mut b = samples::divider().board.unwrap();
+        let (k, mut f) = b.footprints.pop_first().unwrap();
+        (f.at, f.rot, f.back) = (at, Default::default(), false);
+        let net = NetName("x".into());
+        f.nets = [(pad.number.clone(), net.clone())].into();
+        f.footprint.pads = vec![Pad {
+            at: Pt::default(),
+            rot: Default::default(),
+            drill: None,
+            layers: vec![F_CU],
+            ..pad
+        }];
+        b.footprints = [(k, f)].into();
+        b.tracks = [(
+            TrackId(1),
+            Track {
+                seg,
+                width: Nm::mm(0.2),
+                layer: F_CU,
+                net: Some(net),
+                locked: false,
+            },
+        )]
+        .into();
+        (b.vias, b.zones) = Default::default();
+        ratsnest(&b).len()
+    };
+    // The track ends in the notch of an L, then on its copper.
+    let l = [
+        (-2.0, -2.0),
+        (2.0, -2.0),
+        (2.0, -1.0),
+        (-1.0, -1.0),
+        (-1.0, 2.0),
+        (-2.0, 2.0),
+    ];
+    let l = PadShape::Polygon(l.map(|c| Pt::mm(c.0, c.1)).to_vec());
+    let line = |x, y| Seg::Line {
+        a: Pt::mm(x, y),
+        b: Pt::mm(30.0, 30.0),
+    };
+    let at = Pt::mm(10.0, 10.0);
+    assert_eq!(
+        open(pad(l.clone(), Pt::mm(4.0, 4.0)), at, line(11.0, 11.0)),
+        1
+    );
+    assert_eq!(open(pad(l, Pt::mm(4.0, 4.0)), at, line(8.5, 11.0)), 0);
+    // The corner of a rectangle is copper, the corner of an oval is not.
+    let corner = line(10.95, 10.45);
+    assert_eq!(
+        open(pad(PadShape::Rect, Pt::mm(2.0, 1.0)), at, corner.clone()),
+        0
+    );
+    assert_eq!(
+        open(pad(PadShape::Oval, Pt::mm(2.0, 1.0)), at, line(11.1, 10.6)),
+        1
+    );
+    // The pad lies under the chord of the arc, not under the arc.
+    let arc = Seg::Arc {
+        a: Pt::mm(10.0, 15.0),
+        mid: Pt::mm(15.0, 10.0),
+        b: Pt::mm(20.0, 15.0),
+    };
+    let round = pad(PadShape::Round, Pt::mm(1.0, 1.0));
+    assert_eq!(open(round.clone(), Pt::mm(12.5, 12.5), arc.clone()), 1);
+    assert_eq!(open(round, Pt::mm(11.5, 11.5), arc), 0);
+}

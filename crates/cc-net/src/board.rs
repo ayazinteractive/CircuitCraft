@@ -1,6 +1,7 @@
 use crate::{Dsu, extract};
 use cc_geom::{dist, dist_seg_seg, in_ring, place};
 use cc_model::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 /// Piece of copper: thickened lines or a fill.
@@ -8,12 +9,14 @@ struct Copper<'a> {
     segs: Vec<(Pt, Pt)>,
     r: f64,
     layers: (u16, u16),
-    fill: Option<&'a Poly>,
+    fill: Option<Cow<'a, Poly>>,
+    /// Where the ratsnest meets it; tracks and fills are met at their corners.
+    anchor: Option<Pt>,
 }
 
 fn touches(a: &Copper, b: &Copper, box_a: &Bounds, box_b: &Bounds) -> bool {
     let inside = |f: &Copper, o: &Copper| {
-        f.fill.is_some_and(|p| {
+        f.fill.as_ref().is_some_and(|p| {
             o.segs
                 .iter()
                 .any(|s| in_ring(s.0, &p.outer) && !p.holes.iter().any(|h| in_ring(s.0, h)))
@@ -227,17 +230,37 @@ fn ring(p: &[Pt]) -> impl Iterator<Item = (Pt, Pt)> + '_ {
 }
 
 fn pad_copper(f: &Placed, pad: &Pad) -> Vec<Copper<'static>> {
-    // shortcut: a pad counts as a capsule, so rectangle corners stick out; use polygon distance when the exact shape matters
-    let (w, h) = (pad.size.x.0, pad.size.y.0);
-    let (r, d) = (w.min(h) / 2, (w - h).abs() / 2);
-    let e = if w > h { Pt::new(d, 0) } else { Pt::new(0, d) };
+    let (w, h) = (pad.size.x.0 / 2, pad.size.y.0 / 2);
+    // Every shape is a core grown by a radius: a segment for round pads, a rectangle or the polygon itself.
+    let (core, r) = match &pad.shape {
+        PadShape::Polygon(p) => (p.clone(), 0),
+        PadShape::Round | PadShape::Oval => {
+            let r = w.min(h);
+            (vec![Pt::new(r - w, r - h), Pt::new(w - r, h - r)], r)
+        }
+        PadShape::Rect | PadShape::RoundRect { .. } => {
+            let r = match pad.shape {
+                PadShape::RoundRect { radius } => radius.0.clamp(0, w.min(h).max(0)),
+                _ => 0,
+            };
+            let (x, y) = (w - r, h - r);
+            let corners = [(-x, -y), (x, -y), (x, y), (-x, y)];
+            (corners.map(|c| Pt::new(c.0, c.1)).to_vec(), r)
+        }
+    };
     let world = |q| place(place(q, pad.at, pad.rot, false), f.at, f.rot, f.back);
-    let seg = (world(Pt::default() - e), world(e));
+    let core: Vec<Pt> = core.into_iter().map(world).collect();
     let on = |layers| Copper {
-        segs: vec![seg],
+        segs: ring(&core).collect(),
         r: r as f64,
         layers,
-        fill: None,
+        fill: (core.len() > 2).then(|| {
+            Cow::Owned(Poly {
+                outer: core.clone(),
+                holes: Vec::new(),
+            })
+        }),
+        anchor: Some(world(Pt::default())),
     };
     if pad.drill.as_ref().is_some_and(|d| d.plated) {
         return vec![on((F_CU.0, B_CU.0))];
@@ -251,13 +274,14 @@ fn pad_copper(f: &Placed, pad: &Pad) -> Vec<Copper<'static>> {
 }
 fn track_copper(t: &Track) -> Copper<'static> {
     Copper {
-        segs: match t.seg {
-            Seg::Line { a, b } => vec![(a, b)],
-            Seg::Arc { a, mid, b } => vec![(a, mid), (mid, b)],
+        segs: match flatten(&t.seg).as_slice() {
+            [p] => vec![(*p, *p)],
+            path => path.windows(2).map(|w| (w[0], w[1])).collect(),
         },
         r: t.width.0 as f64 / 2.0,
         layers: (t.layer.0, t.layer.0),
         fill: None,
+        anchor: None,
     }
 }
 fn via_copper(v: &Via) -> Copper<'static> {
@@ -266,6 +290,7 @@ fn via_copper(v: &Via) -> Copper<'static> {
         r: v.size.0 as f64 / 2.0,
         layers: (v.from.0.min(v.to.0), v.from.0.max(v.to.0)),
         fill: None,
+        anchor: Some(v.at),
     }
 }
 
@@ -306,7 +331,8 @@ pub fn ratsnest(b: &Board) -> Vec<(NetName, Pt, Pt)> {
                         .collect(),
                     r: 0.0,
                     layers: (l, l),
-                    fill: Some(p),
+                    fill: Some(Cow::Borrowed(p)),
+                    anchor: None,
                 });
             }
         }
@@ -318,10 +344,9 @@ pub fn ratsnest(b: &Board) -> Vec<(NetName, Pt, Pt)> {
             .iter()
             .enumerate()
             .flat_map(|(i, c)| {
-                // Pads and vias connect at the centre, tracks and fills at their corners.
-                let pts: Vec<Pt> = match c.segs.as_slice() {
-                    [(a, b)] if c.layers.0 != c.layers.1 || a == b => vec![mid(*a, *b)],
-                    s => s.iter().flat_map(|s| [s.0, s.1]).collect(),
+                let pts: Vec<Pt> = match c.anchor {
+                    Some(q) => vec![q],
+                    None => c.segs.iter().flat_map(|s| [s.0, s.1]).collect(),
                 };
                 pts.into_iter().map(move |p| (i, p))
             })
@@ -332,10 +357,6 @@ pub fn ratsnest(b: &Board) -> Vec<(NetName, Pt, Pt)> {
     }
     out
 }
-fn mid(a: Pt, b: Pt) -> Pt {
-    Pt::new((a.x.0 + b.x.0) / 2, (a.y.0 + b.y.0) / 2)
-}
-
 fn new_board() -> Board {
     let layer = |id, name: &str, kind, t, epsilon_r| Layer {
         id,

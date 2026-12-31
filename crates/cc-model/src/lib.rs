@@ -1,9 +1,12 @@
 //! Project data model. The types match docs/CONTRACTS.md.
+mod arc;
+pub use arc::{Circle, arc_of, flatten};
 pub mod io;
 pub mod samples;
 pub use cc_geom::{Angle, Nm, Poly, Pt, Seg};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 macro_rules! ids { ($($n:ident),*) => { $(
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,7 +30,8 @@ ids!(
     ShapeId,
     ClassId,
     RuleId,
-    AnalysisId
+    AnalysisId,
+    VariantId
 );
 
 #[derive(
@@ -53,6 +57,43 @@ pub struct Project {
     /// Title block fields: company, revision, author, date and any others.
     #[serde(default)]
     pub info: BTreeMap<String, String>,
+    #[serde(default)]
+    pub variants: BTreeMap<VariantId, Variant>,
+    /// The variant that outputs and simulation use; `None` is the base design.
+    #[serde(default)]
+    pub active_variant: Option<VariantId>,
+}
+/// What one assembly of the same board does differently from the base design.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct Variant {
+    pub name: String,
+    #[serde(default)]
+    pub not_fitted: BTreeSet<SymbolId>,
+    /// Fields that differ, per symbol; an empty value removes the field.
+    #[serde(default)]
+    pub fields: BTreeMap<SymbolId, BTreeMap<String, String>>,
+}
+impl Project {
+    /// The design with the active variant applied: its fields, and `dnp` = "yes" on what it does not fit.
+    pub fn resolved(&self) -> Cow<'_, Project> {
+        let Some(v) = self.active_variant.and_then(|id| self.variants.get(&id)) else {
+            return Cow::Borrowed(self);
+        };
+        let mut p = self.clone();
+        for (id, s) in p.sheets.values_mut().flat_map(|s| &mut s.symbols) {
+            for (k, x) in v.fields.get(id).into_iter().flatten() {
+                if x.is_empty() {
+                    s.fields.remove(k);
+                } else {
+                    s.fields.insert(k.clone(), x.clone());
+                }
+            }
+            if v.not_fitted.contains(id) {
+                s.fields.insert("dnp".into(), "yes".into());
+            }
+        }
+        Cow::Owned(p)
+    }
 }
 
 // --- Schematic ---
