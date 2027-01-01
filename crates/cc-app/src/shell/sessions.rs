@@ -617,7 +617,8 @@ fn parts_go_between_the_project_and_own_libraries() {
     assert_eq!(u.notice(), "Created: Old");
     // A part of the project is dragged into the library on view.
     let row = |u: &User, name: &str, right: bool| {
-        let dock = if right { 1000.0..1280.0 } else { 0.0..240.0 };
+        let (left, edge) = (cc_ui::dock::LEFT, 1280.0 - cc_ui::dock::RIGHT);
+        let dock = if right { edge..1280.0 } else { 0.0..left };
         let all = u.texts.iter().filter(|t| t.0 == name);
         let mut all = all.map(|t| t.1.center());
         all.rfind(|p| dock.contains(&p.x))
