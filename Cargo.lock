@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "cc-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-engine",
  "serde",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "cc-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-agent",
  "cc-canvas",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "cc-canvas"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "cc-fab",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "cc-drc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-fab",
  "cc-geom",
@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "cc-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-drc",
  "cc-fab",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "cc-fab"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-geom",
  "cc-kicad",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "cc-geom"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "i_overlay",
  "serde",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "cc-kicad"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-fab",
  "cc-geom",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "cc-library"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-geom",
  "cc-kicad",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "cc-llm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-engine",
  "cc-mcp",
@@ -794,14 +794,14 @@ dependencies = [
 
 [[package]]
 name = "cc-look"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "cc-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-engine",
  "cc-geom",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "cc-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-geom",
  "serde",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "cc-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-geom",
  "cc-model",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "cc-pour"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-drc",
  "cc-geom",
@@ -845,7 +845,7 @@ dependencies = [
 
 [[package]]
 name = "cc-route"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-drc",
  "cc-geom",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "cc-si"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-drc",
  "cc-fab",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "cc-spice"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-geom",
  "cc-model",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "cc-step"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-engine",
  "cc-geom",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "cc-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-look",
  "egui",
@@ -944,14 +944,14 @@ dependencies = [
 
 [[package]]
 name = "circuitcraft"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-app",
 ]
 
 [[package]]
 name = "circuitcraft-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc-engine",
  "cc-llm",

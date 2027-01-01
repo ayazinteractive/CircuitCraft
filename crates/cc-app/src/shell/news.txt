@@ -1,3 +1,12 @@
+## 0.2.0
+- A new look: panels and drawings are rounded sheets, and every text has a clear place on a card of its own.
+- The assistant connects to Claude, OpenAI, Gemini, OpenRouter, DeepSeek, Mistral and xAI with an API key.
+- The assistant also works with models on your own computer, through Ollama or LM Studio.
+- The assistant knows which view is open and what is selected, so "make this 10k" works.
+- A second pointer shows each change of the assistant before it is made. Its speed is in Preferences, Assistant.
+- API keys are kept in the keychain of the system, never in the project.
+- Claude, ChatGPT (Codex) and other agents installed with fnm or mise are found when CircuitCraft starts from Finder.
+- The start page shows recent projects and examples side by side.
 ## 0.1.0
 - The simulator, ngspice, is part of the packages. Nothing else has to be installed.
 - Pick and place: parts on the bottom now have the angle that KiCad gives them, 180 degrees from earlier exports.
