@@ -1,5 +1,6 @@
 //! Installed part libraries: finds them, indexes them once and loads single parts on demand.
-//! Nothing is bundled; the libraries stay where the user installed them.
+//! Those libraries stay where the user installed them; the common parts in `catalog` are our own and always there.
+mod catalog;
 pub mod checks;
 mod find;
 mod folders;
@@ -42,6 +43,9 @@ pub struct Entry {
     /// Patterns such as "SOIC*3.9x4.9mm*P1.27mm*".
     pub filters: Vec<String>,
     pub pins: u32,
+    /// What kind of part it is, in our own library.
+    #[serde(skip)]
+    pub group: String,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Index {
@@ -152,6 +156,7 @@ fn read_symbols(name: &str, path: &Path) -> (Vec<Entry>, Vec<String>) {
         footprint: h.footprint,
         filters: h.filters,
         pins: h.pins,
+        ..Default::default()
     };
     let problems = problems.into_iter().map(|p| format!("{name}: {p}"));
     (heads.into_iter().map(entry).collect(), problems.collect())
@@ -265,8 +270,11 @@ impl Index {
         }
         problems.extend(store.symbols.iter().flat_map(|l| l.problems.clone()));
         problems.extend(store.footprints.iter().flat_map(|l| l.problems.clone()));
-        let entries: Vec<Entry> = store.symbols.into_iter().flat_map(|l| l.items).collect();
-        let footprints = store.footprints.into_iter().flat_map(|l| l.items);
+        // Our own come first, so they win over others with the same name.
+        let mut entries = catalog::entries();
+        entries.extend(store.symbols.into_iter().flat_map(|l| l.items));
+        let own = catalog::footprints().into_iter();
+        let footprints = own.chain(store.footprints.into_iter().flat_map(|l| l.items));
         let mut index = Index {
             footprints: footprints.collect(),
             entries,
@@ -277,6 +285,20 @@ impl Index {
         };
         index.look_up();
         Ok(index)
+    }
+    /// Only the parts that come with the program.
+    fn own() -> Self {
+        let mut index = Index {
+            entries: catalog::entries(),
+            footprints: catalog::footprints(),
+            ..Default::default()
+        };
+        index.look_up();
+        index
+    }
+    /// Was any library found besides our own?
+    pub fn has_installed(&self) -> bool {
+        !self.symbol_files.is_empty()
     }
     /// Takes over what one library has now: its symbol file and the footprint folder beside it.
     pub fn reload(&mut self, symbols: &Path) {
@@ -351,7 +373,12 @@ impl Index {
                 rank = 2;
             }
             // The shorter name is closer to what was typed; without a query the library order stays.
-            let len = if words.is_empty() { 0 } else { name.len() };
+            // Ours are in a useful order, the usual ones first, when only the description matches.
+            let listed = || self.entries.get(i).is_some_and(|e| !e.group.is_empty());
+            let len = match () {
+                () if words.is_empty() || rank == 3 && listed() => 0,
+                () => name.len(),
+            };
             hits.push((rank, len, i));
         }
         if hits.len() > limit && limit > 0 {
@@ -381,6 +408,12 @@ impl Index {
         let Some(e) = self.entry(id) else {
             return Vec::new();
         };
+        if let Some(all) = catalog::packages(id) {
+            let known = self.footprints.iter().filter(|f| all.contains(f));
+            let mut known: Vec<&str> = known.map(String::as_str).collect();
+            known.sort_by_key(|f| all.iter().position(|a| a == f));
+            return known;
+        }
         let own = self.footprints.iter().find(|f| **f == e.footprint);
         let filters: Vec<Vec<char>> = e
             .filters
@@ -435,6 +468,13 @@ impl Index {
     pub fn part(&self, id: &str, footprint: Option<&str>) -> Result<Part, String> {
         let missing = || format!("No library part {id}");
         let e = self.entry(id).ok_or_else(missing)?;
+        if let Some(mut part) = catalog::part(&e.id) {
+            if let Some(f) = footprint.filter(|f| !f.is_empty()) {
+                part.footprint = Some(self.footprint(f)?);
+                part.fields.insert("footprint".into(), f.into());
+            }
+            return Ok(part);
+        }
         let (library, name) = e.id.split_once(':').ok_or_else(missing)?;
         let path = self.symbol_files.get(library).ok_or_else(missing)?;
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -452,6 +492,13 @@ impl Index {
         Ok(part)
     }
     pub fn footprint(&self, id: &str) -> Result<Footprint, String> {
+        let own = id
+            .strip_prefix(catalog::LIBRARY)
+            .and_then(|n| n.strip_prefix(':'));
+        if let Some(mut f) = own.and_then(catalog::footprint) {
+            f.name = id.into();
+            return Ok(f);
+        }
         let path = self.footprint_file(id)?;
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -501,10 +548,34 @@ fn matches(pattern: &[char], text: &[char]) -> bool {
 }
 
 static SHARED: RwLock<Option<Arc<Index>>> = RwLock::new(None);
-/// The index the whole process shares. `None` until `open_shared` has finished.
-pub fn shared() -> Option<Arc<Index>> {
-    let index = SHARED.read().unwrap_or_else(|e| e.into_inner());
-    index.clone()
+/// The index the whole process shares. Until `open_shared` has finished it has only our own parts.
+pub fn shared() -> Arc<Index> {
+    opened().unwrap_or_else(own_parts)
+}
+/// The index of the parts that come with the program; it is always there.
+pub fn own_parts() -> Arc<Index> {
+    static OWN: OnceLock<Arc<Index>> = OnceLock::new();
+    OWN.get_or_init(|| Arc::new(Index::own())).clone()
+}
+/// "CircuitCraft:LM358" for the name of a part that comes with the program; the simplest have a short name too.
+pub fn own_id(name: &str) -> Option<String> {
+    let name = match name {
+        "R" => "Resistor",
+        "C" => "Capacitor",
+        "L" => "Inductor",
+        name => name,
+    };
+    let id = format!("{}:{name}", catalog::LIBRARY);
+    own_parts().entry(&id).is_some().then_some(id)
+}
+/// Is it the id of a part or a footprint that comes with the program?
+pub fn is_own(id: &str) -> bool {
+    id.strip_prefix(catalog::LIBRARY)
+        .is_some_and(|n| n.starts_with(':'))
+}
+/// The index with the installed libraries; `None` while nobody has read them.
+pub fn opened() -> Option<Arc<Index>> {
+    SHARED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 /// The STEP file a footprint's model path means, with KiCad's path variables resolved. `None` if it is not installed.
 // shortcut: path variables from KiCad's own settings are not known here, only those of the environment and the
@@ -574,7 +645,7 @@ pub fn open_default(cancel: &Cancel) -> Result<Arc<Index>, String> {
     // One build at a time; the others wait for its result.
     static BUILDING: Mutex<()> = Mutex::new(());
     let _one = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(index) = shared() {
+    if let Some(index) = opened() {
         return Ok(index);
     }
     let index = Arc::new(build(&Folders::detect(), cancel)?);

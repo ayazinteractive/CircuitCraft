@@ -46,8 +46,15 @@ fn sample(name: &str) -> (Folders, PathBuf) {
     };
     (folders, dir)
 }
+/// Without the parts that come with the program.
 fn ids(v: Vec<&Entry>) -> Vec<&str> {
-    v.into_iter().map(|e| e.id.as_str()).collect()
+    let all = v.into_iter().map(|e| e.id.as_str());
+    all.filter(|id| !is_own(id)).collect()
+}
+fn count(x: &Index) -> (usize, usize) {
+    let own = own_parts();
+    let (parts, prints) = (own.entries.len(), own.footprints.len());
+    (x.entries.len() - parts, x.footprints.len() - prints)
 }
 #[test]
 fn searches_and_loads_parts() {
@@ -57,10 +64,14 @@ fn searches_and_loads_parts() {
     assert_eq!(ids(x.search("AMP1 fast", 9)), ["Lib:AMP1"]);
     assert_eq!(ids(x.search("lib:amp1", 1)), ["Lib:AMP1"]);
     // Zeta inherits the description; its name does not match, so it is last.
-    assert_eq!(ids(x.search("amplifier", 9)), ["Lib:AMP1", "Lib:Zeta"]);
+    assert_eq!(ids(x.search("amplifier", 99)), ["Lib:AMP1", "Lib:Zeta"]);
     assert!(x.search("amp1 nothing", 9).is_empty());
-    assert_eq!((x.search("", 9).len(), x.search("", 2).len()), (3, 2));
-    assert_eq!(x.search_footprints("sot 3", 9), ["Pkg:SOT-3"]);
+    assert_eq!(
+        (ids(x.search("", 999)).len(), x.search("", 2).len()),
+        (3, 2)
+    );
+    let found = x.search_footprints("sot 3", 99);
+    assert!(found.contains(&"Pkg:SOT-3") && !found.contains(&"Pkg:SOT-2_A"));
     // SOT-3 matches a filter but has three pads.
     let want = ["Pkg:Own", "Pkg:SOT-2_A", "Pkg:SOT-2_B"];
     assert_eq!(x.footprints_for("Lib:AMP1"), want);
@@ -88,20 +99,20 @@ fn the_cache_follows_the_files() {
     let (folders, dir) = sample("cache");
     let cache = dir.join("sub/cache");
     let open = || Index::open(&folders, &cache, &Cancel::default()).unwrap();
-    assert_eq!(open().entries.len(), 3);
+    assert_eq!(count(&open()).0, 3);
     // An entry that only the cache can know shows where the second index came from.
     let text = std::fs::read_to_string(&cache).unwrap();
     std::fs::write(&cache, text.replace("Fast amplifier", "From cache")).unwrap();
-    assert_eq!(open().entries[0].description, "From cache");
+    assert_eq!(open().entry("Lib:AMP1").unwrap().description, "From cache");
     std::fs::write(dir.join("Pkg.pretty/New.kicad_mod"), pads(1)).unwrap();
     let text = format!("(kicad_symbol_lib {})", symbol("ONE", ""));
     std::fs::write(dir.join("Lib.kicad_sym"), text).unwrap();
     std::fs::write(dir.join("Bad.kicad_sym"), "(oops").unwrap();
     let x = open();
-    assert_eq!((x.entries.len(), x.footprints.len()), (1, 5));
+    assert_eq!(count(&x), (1, 5));
     assert_eq!(x.problems.len(), 1, "{:?}", x.problems);
     std::fs::write(&cache, "{broken").unwrap();
-    assert_eq!(open().entries.len(), 1);
+    assert_eq!(count(&open()).0, 1);
     let stop = Cancel::default();
     stop.cancel();
     std::fs::remove_file(&cache).unwrap();
@@ -165,8 +176,8 @@ fn the_installed_libraries_are_fast_enough() {
         println!("{what}: {ms:.1} ms (limit {limit})");
         assert!(cfg!(debug_assertions) || ms < limit, "{what}: {ms} ms");
     }
-    let first = x.search("lm358", 1)[0];
-    assert_eq!(first.id, "Amplifier_Operational:LM358");
+    let first = ids(x.search("lm358", 9))[0];
+    assert_eq!(first, "Amplifier_Operational:LM358");
     assert_eq!(x.search("Device:R", 1)[0].id, "Device:R");
     std::fs::remove_dir_all(dir).unwrap();
 }

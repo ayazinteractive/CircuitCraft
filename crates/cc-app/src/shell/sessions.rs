@@ -23,7 +23,7 @@ fn stocked() -> Option<User> {
             break;
         }
     }
-    cc_library::shared().filter(|x| !x.entries.is_empty())?;
+    cc_library::opened().filter(|x| x.has_installed())?;
     Some(u)
 }
 /// Lets the background search and the loading of the preview finish.

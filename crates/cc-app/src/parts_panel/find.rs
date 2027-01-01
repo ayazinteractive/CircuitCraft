@@ -76,12 +76,16 @@ pub(crate) enum Family {
     Transistor,
     OpAmp,
     Regulator,
-    Connector,
+    Logic,
+    Interface,
+    Sensor,
     Mcu,
+    Connector,
+    Switch,
     Power,
 }
 impl Family {
-    pub const ALL: [Family; 10] = [
+    pub const ALL: [Family; 14] = [
         Family::R,
         Family::C,
         Family::L,
@@ -89,8 +93,12 @@ impl Family {
         Family::Transistor,
         Family::OpAmp,
         Family::Regulator,
-        Family::Connector,
+        Family::Logic,
+        Family::Interface,
+        Family::Sensor,
         Family::Mcu,
+        Family::Connector,
+        Family::Switch,
         Family::Power,
     ];
     pub fn label(self) -> &'static str {
@@ -102,6 +110,10 @@ impl Family {
             Family::Transistor => "Transistor",
             Family::OpAmp => "Op-amp",
             Family::Regulator => "Regulator",
+            Family::Logic => "Logic",
+            Family::Interface => "Interface",
+            Family::Sensor => "Sensor",
+            Family::Switch => "Switch",
             Family::Connector => "Connector",
             Family::Mcu => "MCU",
             Family::Power => "Power",
@@ -116,8 +128,12 @@ impl Family {
             Family::Transistor => "Transistors",
             Family::OpAmp => "Operational amplifiers",
             Family::Regulator => "Voltage regulators",
-            Family::Connector => "Connectors",
-            Family::Mcu => "Microcontrollers",
+            Family::Logic => "Logic gates, shift registers, level shifters",
+            Family::Interface => "USB, serial, CAN, I/O, converters and optocouplers",
+            Family::Sensor => "Sensors",
+            Family::Switch => "Buttons, switches and relays",
+            Family::Connector => "Terminals, headers, USB and other connectors",
+            Family::Mcu => "Microcontrollers and modules with one",
             Family::Power => "Power symbols",
         }
     }
@@ -130,12 +146,26 @@ impl Family {
             Family::Diode => prefix == "D",
             Family::Transistor => prefix == "Q",
             Family::OpAmp => {
-                library == "Amplifier_Operational"
+                library == "Amplifiers"
+                    || library == "Amplifier_Operational"
                     || note.to_lowercase().contains("operational amplifier")
             }
-            Family::Regulator => library.starts_with("Regulator_"),
+            Family::Regulator => library.starts_with("Regulator"),
             Family::Connector => prefix == "J",
-            Family::Mcu => library.starts_with("MCU_"),
+            Family::Mcu => {
+                library.starts_with("MCU_") || library == "Microcontrollers" || library == "Modules"
+            }
+            Family::Logic => {
+                library == "Logic"
+                    || ["74x", "4xxx", "Logic_"]
+                        .iter()
+                        .any(|l| library.starts_with(l))
+            }
+            Family::Interface => ["Interface", "Analog_", "Isolator"]
+                .iter()
+                .any(|l| library.starts_with(l)),
+            Family::Sensor => library.starts_with("Sensor"),
+            Family::Switch => matches!(prefix, "SW" | "K"),
             Family::Power => prefix.starts_with("#PWR") || library == "power",
         }
     }
@@ -189,7 +219,13 @@ fn installed(e: &cc_library::Entry) -> Row {
         id: e.id.clone(),
         name: name.into(),
         note: e.description.clone(),
-        library: library.into(),
+        // Our own parts say what they are instead.
+        library: if e.group.is_empty() {
+            library
+        } else {
+            &e.group
+        }
+        .into(),
         pins: e.pins,
         source: Source::Installed,
     }
@@ -219,13 +255,23 @@ pub(super) fn rows(
             (x, row)
         });
         out.extend(
-            own.filter(|(x, r)| matches(x, r) && fits(&x.prefix, "", &r.note))
-                .map(|(_, r)| r),
+            // A copy of one of our parts looks the same as the part itself, which stands below.
+            own.filter(|(x, _)| {
+                index.is_none()
+                    || !x
+                        .fields
+                        .get("library")
+                        .is_some_and(|l| cc_library::is_own(l))
+            })
+            .filter(|(x, r)| matches(x, r) && fits(&x.prefix, "", &r.note))
+            .map(|(_, r)| r),
         );
     }
     let taken: Vec<String> = out.iter().map(|r| r.name.clone()).collect();
+    // What comes with the program is in the index; the sources and symbols for the supply are only here.
     let fixed = builtin()
         .iter()
+        .filter(|x| index.is_none() || cc_library::own_id(&x.name).is_none())
         .map(|x| (x, local(x.name.clone(), x, "Built in", Source::Builtin)));
     out.extend(
         fixed
@@ -241,6 +287,11 @@ pub(super) fn rows(
             hits.into_iter()
                 .filter(|e| {
                     let library = e.id.split(':').next().unwrap_or_default();
+                    let library = if e.group.is_empty() {
+                        library
+                    } else {
+                        &e.group
+                    };
                     fits(&e.prefix, library, &e.description)
                 })
                 .map(installed),
@@ -283,7 +334,7 @@ pub(crate) struct Loaded {
 }
 /// Reads the part from the shared index, or takes it from the project or the built-in ones.
 pub(crate) fn load(row: &Row, p: &Project, footprint: Option<&str>) -> Result<Loaded, String> {
-    load_from(cc_library::shared().as_deref(), row, p, footprint)
+    load_from(Some(&*cc_library::shared()), row, p, footprint)
 }
 pub(super) fn load_from(
     index: Option<&cc_library::Index>,

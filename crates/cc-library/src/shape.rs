@@ -140,3 +140,20 @@ pub fn box_symbol(part: &mut Part) {
         holes: Vec::new(),
     }));
 }
+/// The same drawing somewhere else.
+pub(crate) fn moved(kind: &DrawingKind, by: Pt) -> DrawingKind {
+    let mut kind = kind.clone();
+    match &mut kind {
+        DrawingKind::Seg(Seg::Line { a, b }) => (*a, *b) = (*a + by, *b + by),
+        DrawingKind::Seg(Seg::Arc { a, mid, b }) => {
+            (*a, *mid, *b) = (*a + by, *mid + by, *b + by);
+        }
+        DrawingKind::Circle { c, .. } => *c = *c + by,
+        DrawingKind::Poly(q) => {
+            let holes = q.holes.iter_mut().flatten();
+            q.outer.iter_mut().chain(holes).for_each(|p| *p = *p + by);
+        }
+        DrawingKind::Text { at, .. } => *at = *at + by,
+    }
+    kind
+}

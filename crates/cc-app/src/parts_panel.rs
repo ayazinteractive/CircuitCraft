@@ -42,7 +42,7 @@ pub(crate) enum Libraries {
 }
 pub(crate) fn libraries(s: &AppState) -> Libraries {
     match cc_library::shared() {
-        Some(x) if !x.entries.is_empty() => Libraries::Ready,
+        x if x.has_installed() => Libraries::Ready,
         _ if s.libraries.busy() => Libraries::Loading,
         _ => Libraries::Missing,
     }
@@ -54,6 +54,8 @@ pub struct PartsPanel {
     pub(crate) own: Option<Vec<String>>,
     /// What was chosen in the menu of a row.
     pub(crate) wanted: Option<crate::library::Step>,
+    /// The user wants to make the part that was not found.
+    make: bool,
     /// The user asked for Preferences; the shell opens them and clears this.
     pub open_preferences: bool,
     query: String,
@@ -138,14 +140,14 @@ impl PartsPanel {
             family: self.family,
             only,
             scope,
-            ready: cc_library::shared().map_or(0, |x| x.entries.len()),
+            ready: cc_library::shared().entries.len(),
             revision: s.session.revision(),
         };
         if self.asked.as_ref() != Some(&request) {
             let (project, recent) = (s.session.project().clone(), self.marks().recent.clone());
             self.asked = Some(request.clone());
             self.search.ask(ctx, move || {
-                find::rows(&request, &project, &recent, cc_library::shared().as_deref())
+                find::rows(&request, &project, &recent, Some(&*cc_library::shared()))
             });
         }
         if let Some(rows) = self.search.poll() {
@@ -242,6 +244,11 @@ fn draw(ui: &mut Ui, panel: &mut PartsPanel, s: &mut AppState) -> Option<Event> 
             list(ui, panel, s, Scope::All)
         })
         .inner;
+    if std::mem::take(&mut panel.make) {
+        s.go = Some(crate::state::Workspace::Library);
+        crate::library::action(s, "part.new");
+        crate::library::action(s, "part.wizard");
+    }
     panel.update_preview(ui.ctx(), s);
     if panel.selected.is_some() && bottom.height() > 40.0 {
         ui.scope_builder(UiBuilder::new().max_rect(bottom), |ui| {
@@ -300,8 +307,15 @@ pub(crate) fn list(ui: &mut Ui, panel: &mut PartsPanel, s: &AppState, scope: Sco
     panel.update(ui.ctx(), s, scope);
     status(ui, panel, state, &tk);
 
+    // Only while nothing is searched or selected: then it is in nobody's way.
+    let state = match state {
+        Libraries::Missing if panel.selected.is_some() || !panel.query.is_empty() => {
+            Libraries::Ready
+        }
+        state => state,
+    };
     let note = if state == Libraries::Missing {
-        96.0
+        130.0
     } else {
         0.0
     };
@@ -321,14 +335,18 @@ pub(crate) fn list(ui: &mut Ui, panel: &mut PartsPanel, s: &AppState, scope: Sco
             panel.pins.clear();
             (panel.family, panel.package, panel.favorites) = (None, 0, false);
         }
+        if scope == Scope::All && !panel.query.trim().is_empty() {
+            let text = "You can make it yourself: type the sizes and the pins from its datasheet.";
+            panel.make |= dock::empty(ui, text, Some("Make a new part"));
+        }
     } else {
         let height = (ui.available_height() - note).max(ROW);
         open |= results(ui, panel, height);
     }
     if state == Libraries::Missing {
         let text = match &s.libraries.problem {
-            Some(e) => format!("The installed libraries were not read: {e} The built-in parts still work."),
-            None => "No installed part libraries were found. The built-in parts still work. Install KiCad or add your own library folders.".into(),
+            Some(e) => format!("The installed libraries were not read: {e} The parts that come with CircuitCraft still work."),
+            None => "These parts come with CircuitCraft. Thousands more appear here when KiCad is installed.".into(),
         };
         if dock::empty(ui, &text, Some("Open Preferences")) {
             panel.open_preferences = true;
@@ -359,16 +377,13 @@ fn status(ui: &mut Ui, panel: &PartsPanel, state: Libraries, tk: &Tokens) {
             let n = panel.rows.len();
             let unit = if n == 1 { "part" } else { "parts" };
             ui.label(small(format!("{} {unit}", thousands(n))));
-            let bad = cc_library::shared().map_or(0, |x| x.problems.len());
+            let bad = cc_library::shared().problems.len();
             if bad > 0 {
                 let text = RichText::new(format!("{} not read", cc_look::text::count(bad, "file")))
                     .size(Tokens::SMALL)
                     .color(tk.warning);
                 ui.label(text).on_hover_ui(|ui| {
-                    for x in cc_library::shared()
-                        .iter()
-                        .flat_map(|x| x.problems.iter().take(12))
-                    {
+                    for x in cc_library::shared().problems.iter().take(12) {
                         ui.label(x);
                     }
                 });

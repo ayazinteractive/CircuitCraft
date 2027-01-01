@@ -49,7 +49,12 @@ fn names(rows: &[Row]) -> Vec<&str> {
 fn installed_parts_are_found_loaded_and_get_another_footprint() {
     let index = index("load").expect("the index reads the test folder");
     let p = samples::divider();
-    let find = |q: &str, f| find::rows(&request(q, f), &p, &[], Some(&index));
+    // Without the parts that come with the program.
+    let find = |q: &str, f| {
+        let mut all = find::rows(&request(q, f), &p, &[], Some(&index));
+        all.retain(|r| !cc_library::is_own(&r.id));
+        all
+    };
     assert_eq!(names(&find("dual", None)), ["OP1"]);
     assert_eq!(names(&find("", Some(Family::OpAmp))), ["OPAMP", "OP1"]);
     assert_eq!(names(&find("", Some(Family::Connector))), ["Conn"]);
@@ -204,21 +209,24 @@ fn typing_arrows_and_enter_place_a_part() {
     click(&ctx, &mut s, field);
     frame(&ctx, &mut s, vec![Input::Text("transistor".into())]);
     settle(&ctx, &mut s);
-    assert_eq!(names(&s.parts.rows), ["2N3904", "2N3906"]);
+    assert_eq!(names(&s.parts.rows)[..2], ["2N3904", "MMBT3904"]);
     assert_eq!(s.parts.selected.as_ref().unwrap().name, "2N3904");
     frame(&ctx, &mut s, key(Key::ArrowDown));
     settle(&ctx, &mut s);
     let shown = s.parts.preview.as_ref().unwrap().as_ref().unwrap();
-    assert_eq!(shown.part.name, "2N3906");
+    assert_eq!(shown.part.name, "MMBT3904");
     let place = |part: &str| Event::Place {
         part: part.into(),
         footprint: None,
     };
-    assert_eq!(frame(&ctx, &mut s, key(Key::Enter)), Some(place("2N3906")));
+    assert_eq!(
+        frame(&ctx, &mut s, key(Key::Enter)),
+        Some(place("CircuitCraft:MMBT3904"))
+    );
     assert!(ctx.text_edit_focused(), "the search keeps the keyboard");
     s.parts.query.clear();
     settle(&ctx, &mut s);
-    assert_eq!(s.parts.rows[0].name, "2N3906", "the last used part leads");
+    assert_eq!(s.parts.rows[0].name, "MMBT3904", "the last used part leads");
 }
 #[test]
 fn double_click_places_and_other_keys_are_left_alone() {

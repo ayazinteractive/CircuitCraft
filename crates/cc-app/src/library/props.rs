@@ -246,7 +246,7 @@ fn footprint_rows(ui: &mut Ui, l: &mut Library, p: &mut Part, notice: &mut Optio
     let now = p.footprint.as_ref().map_or("", |f| &f.name).to_string();
     if let Some(id) = chooser(ui, &mut l.chooser, ("part", &p.prefix), &now, &l.fits) {
         l.footprint_file.ask(ui.ctx(), move || {
-            let index = cc_library::shared().ok_or("The installed libraries are not ready yet.")?;
+            let index = cc_library::shared();
             index.footprint(&id)
         });
     }

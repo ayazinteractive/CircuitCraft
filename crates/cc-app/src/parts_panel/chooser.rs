@@ -97,7 +97,7 @@ pub(crate) fn chooser(
                     let start = format!("{prefix}_").to_lowercase();
                     c.search.ask(ui.ctx(), move || {
                         let index = cc_library::shared();
-                        let hits = index.iter().flat_map(|x| x.search_footprints(&query, 2000));
+                        let hits = index.search_footprints(&query, 2000).into_iter();
                         let mut hits: Vec<String> = hits.map(Into::into).collect();
                         hits.sort_by_cached_key(|id| rank(id, &query, &start));
                         hits
@@ -111,8 +111,6 @@ pub(crate) fn chooser(
             if list.is_empty() {
                 let text = if c.search.busy() {
                     "Searching…"
-                } else if cc_library::shared().is_none_or(|x| x.footprints.is_empty()) {
-                    "No installed footprint libraries were found."
                 } else if c.asked.is_empty() {
                     "The part suggests no footprint. Type to search all of them."
                 } else {

@@ -35,7 +35,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Search library",
         "search",
         Read,
-        r#"{"type":"object","description":"Every word must match. installed_error says why the installed libraries could not be read","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Default 50"},"installed":{"type":"boolean","description":"true: only installed libraries; false: only built-in and project parts"}},"required":["query"],"additionalProperties":false}"#
+        r#"{"type":"object","description":"Every word must match. installed_error says why the installed libraries could not be read","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Default 50"},"installed":{"type":"boolean","description":"true: only installed libraries; false: only project parts and the several hundred common ones that come with the program"}},"required":["query"],"additionalProperties":false}"#
     ),
     command!(
         "library.footprints",
@@ -86,7 +86,14 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
         "schematic.set_model" => parse(v).and_then(|q| set_model(next, q, access)),
         "schematic.place" => {
             let part = v.get("part")?.as_str()?;
-            if !part.contains(':') || find(next, part).is_some() {
+            if find(next, part).is_some() {
+                return None;
+            }
+            // The plain name of a part that comes with the program will do, except for the simple ones.
+            let simple = |n: &str| samples::parts().iter().any(|x| x.name == n);
+            let ours = cc_library::own_id(part).filter(|_| !simple(part));
+            let part = ours.as_deref().unwrap_or(part);
+            if !part.contains(':') {
                 return None;
             }
             // A further unit is of its component's part, which may have got a footprint of its own.
@@ -106,6 +113,13 @@ pub fn run(id: &str, v: &Value, next: &mut Arc<Project>, access: &Access) -> Opt
     })
 }
 
+/// The index that knows these ids: nobody has to wait for the installed libraries to use a part of ours.
+fn index_of(ids: &[Option<&str>], cancel: &Cancel) -> Res<Arc<Index>> {
+    match ids.iter().flatten().all(|id| cc_library::is_own(id)) {
+        true => Ok(cc_library::own_parts()),
+        false => index(cancel),
+    }
+}
 /// The installed libraries; the first call reads them.
 fn index(cancel: &Cancel) -> Res<Arc<Index>> {
     cc_library::open_default(cancel).map_err(|e| err("library", e))
@@ -124,6 +138,7 @@ fn search(v: &Value, next: &Project, access: &Access) -> Res<Value> {
     if q.installed != Some(true) {
         let library = samples::parts()
             .into_iter()
+            .filter(|x| cc_library::own_id(&x.name).is_none())
             .map(|x| (x.name.clone(), x, "built-in"));
         let own = next
             .parts
@@ -143,27 +158,40 @@ fn search(v: &Value, next: &Project, access: &Access) -> Res<Value> {
     }
     let mut parts: Vec<Value> = found.into_values().take(limit).collect();
     let mut out = json!({});
+    let row = |e: &cc_library::Entry, source: &str| {
+        json!({"id": e.id, "name": e.id.split_once(':').map_or("", |x| x.1),
+            "description": e.description, "pins": e.pins, "footprint": e.footprint,
+            "source": source})
+    };
+    if q.installed != Some(true) {
+        let own = cc_library::own_parts();
+        let hits = own.search(&q.query, limit - parts.len());
+        parts.extend(hits.into_iter().map(|e| row(e, "built-in")));
+    }
     if q.installed != Some(false) {
         match index(&access.cancel) {
             Err(e) => out["installed_error"] = json!(e.message),
             Ok(index) => {
-                let mut hits = index.search(&q.query, limit - parts.len());
+                let room = limit - parts.len();
+                let others = |query: &str, n: usize| {
+                    let hits = index.search(query, usize::MAX).into_iter();
+                    hits.filter(|e| !cc_library::is_own(&e.id))
+                        .take(n)
+                        .collect::<Vec<_>>()
+                };
+                let mut hits = others(&q.query, room);
                 // Every word has to match, which a description in one's own words rarely does.
                 let mut words: Vec<&str> = q.query.split_whitespace().collect();
                 while hits.is_empty() && parts.is_empty() && words.len() > 1 {
                     words.pop();
                     let fewer = words.join(" ");
-                    hits = index.search(&fewer, limit);
+                    hits = others(&fewer, limit);
                     if !hits.is_empty() {
                         out["hint"] =
                             json!(format!("Nothing has every word; these match \"{fewer}\""));
                     }
                 }
-                parts.extend(hits.into_iter().map(|e| {
-                    json!({"id": e.id, "name": e.id.split_once(':').map_or("", |x| x.1),
-                "description": e.description, "pins": e.pins, "footprint": e.footprint,
-                "source": "installed"})
-                }));
+                parts.extend(hits.into_iter().map(|e| row(e, "installed")));
             }
         }
     }
@@ -177,10 +205,13 @@ fn find(p: &Project, key: &str) -> Option<PartId> {
 }
 fn footprints(p: &Project, q: Footprints, access: &Access) -> Res<Value> {
     let limit = limit(q.limit)?;
-    let index = index(&access.cancel)?;
     let own = find(p, &q.part).and_then(|id| p.parts.get(&id));
     let id = own.and_then(|x| x.fields.get("library"));
     let id = id.unwrap_or(&q.part);
+    let index = match q.query {
+        None => index_of(&[Some(id)], &access.cancel)?,
+        Some(_) => index(&access.cancel)?,
+    };
     if own.is_none() && index.entry(id).is_none() {
         return Err(CommandError {
             field: Some("part".into()),
@@ -208,7 +239,7 @@ pub fn installed(id: &str) -> Option<Res<Part>> {
     id.contains(':').then(|| load(id, None, &Cancel::default()))
 }
 fn load(id: &str, footprint: Option<&str>, cancel: &Cancel) -> Res<Part> {
-    let index = index(cancel)?;
+    let index = index_of(&[Some(id), footprint], cancel)?;
     if index.entry(id).is_none() {
         let hint = if index.entries.is_empty() {
             "no installed KiCad libraries were found"
@@ -320,7 +351,7 @@ fn set_footprint(p: &mut Arc<Project>, q: SetFootprint, access: &Access) -> Res<
     let name = q.footprint;
     let mut footprint = None;
     if !name.is_empty() {
-        let f = index(&access.cancel)?.footprint(&name);
+        let f = index_of(&[Some(&name)], &access.cancel)?.footprint(&name);
         let part = Part {
             footprint: Some(f.map_err(|e| bad("footprint", e))?),
             ..Part::default()

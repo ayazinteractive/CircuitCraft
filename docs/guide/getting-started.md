@@ -27,9 +27,10 @@ The programs are then in `target/release`.
 The packages bring their simulator, ngspice. KiCad's libraries are optional. The start page says what is missing and has a
 button **Check again**.
 
-**KiCad libraries** give you about 23,000 parts with footprints and 3D bodies. Install [KiCad](https://www.kicad.org);
+**Parts**: more than 400 common ones are built in, from resistors and transistors to USB connectors, an ESP32 and the
+chips of the Arduino and the Raspberry Pi Pico. KiCad's libraries add about 23,000 with 3D bodies. Install [KiCad](https://www.kicad.org);
 CircuitCraft finds its libraries by itself. If they are in an unusual place, add the folder under **Preferences**,
-**Libraries**. Without them you still have a dozen built-in parts, which are enough for the examples.
+**Libraries**.
 
 **ngspice** runs the simulations. Only a CircuitCraft that you built yourself needs it installed:
 
@@ -76,7 +77,7 @@ An LED with its resistor, from an empty sheet to files. It uses built-in parts o
 1. Click the house, then **New project**.
 2. Press `P`. The search on the left is ready to type: type `voltage`, look that the voltage source `V` is marked, and
    press `Enter`. Click on the sheet to place it, then press `Esc` twice.
-3. Do the same with `resistor` for the resistor `R`, and with `led` for the `LED`. Place them to the right of the source,
+3. Do the same with `resistor` and with `led`. Place them to the right of the source,
    the LED below the resistor.
 4. Click **Power port**, choose `GND`, and place it below the source.
 5. Press `W` and click two pins to connect them: the top of the source to the top of the resistor, the bottom of the

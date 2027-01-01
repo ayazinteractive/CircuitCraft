@@ -4,6 +4,7 @@ The goal is the work a small team does every day in Altium Designer, not every f
 
 | Area | Feature | State |
 |---|---|---|
+| Libraries | More than 400 common parts of our own, without any installation | Yes |
 | Libraries | Search installed KiCad libraries, place with footprint, change the footprint | Yes |
 | Libraries | Own folders, symbol and footprint editor with a wizard, SPICE model from a file | Yes |
 | Libraries | Footprint wizard after IPC-7351, own libraries with versions and updates, search by pins and package | Yes |

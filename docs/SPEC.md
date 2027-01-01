@@ -295,7 +295,7 @@ If there is no answer, work proceeds with the "Proposal" column.
 | # | Decision | Proposal | Why |
 |---|---|---|---|
 | K1 | License to use | MIT OR Apache-2.0 | Compatible with the dependencies |
-| K2 | Should the KiCad libraries be distributed with the application? | No, read them from the user's installation | CC-BY-SA; brings attribution and share-alike obligations |
+| K2 | Should the KiCad libraries be distributed with the application? | No, read them from the user's installation; the common parts are drawn by our own code (2027-01) | CC-BY-SA; brings attribution and share-alike obligations |
 | K3 | File format | Text JSON, project folder | Readable diffs in Git |
 | K4 | Icons | About 60 SVGs from scratch, with SolidCraft's line widths and sizes | Brand license; the alternative is asking the developers for written permission |
 | K5 | Should old CircuitAI documents open? | No | The documents are in the browser (IndexedDB); export was never built |

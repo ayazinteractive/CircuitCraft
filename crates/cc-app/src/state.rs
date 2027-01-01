@@ -685,7 +685,7 @@ impl AppState {
     }
     /// Are there parts to search? `None` while the libraries are read.
     pub fn has_libraries(&self) -> Option<bool> {
-        let filled = || cc_library::shared().is_some_and(|x| !x.entries.is_empty());
+        let filled = || cc_library::shared().has_installed();
         (!self.libraries.busy()).then(filled)
     }
     /// `true` if the same action was already refused once for exactly the same unsaved work.

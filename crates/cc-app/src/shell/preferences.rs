@@ -100,7 +100,7 @@ impl Page {
             shell::progress(ui, t("Reading the libraries…"));
         } else if let Some(e) = &s.libraries.problem {
             dock::note(ui, Tone::Error, e);
-        } else if let Some(x) = index.filter(|x| !x.entries.is_empty()) {
+        } else if let Some(x) = Some(index).filter(|x| x.has_installed()) {
             let (parts, prints) = (x.entries.len(), x.footprints.len());
             let text = format!(
                 "{} parts and {} footprints are ready.",
@@ -117,7 +117,7 @@ impl Page {
                 dock::note(ui, Tone::Warning, &text);
             }
         } else {
-            let text = "No libraries found. Install KiCad or add a folder below.";
+            let text = "Only the parts that come with CircuitCraft are there. Install KiCad for thousands more, or add a folder below.";
             dock::note(ui, Tone::Plain, text);
         }
         let found = s.libraries.detected.clone().unwrap_or_default();

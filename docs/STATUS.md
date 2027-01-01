@@ -101,13 +101,16 @@ The file and terminal tools of the agent itself do not pass CircuitCraft's permi
    The current schema of IPC-2581 could not be read. Distances to panel cuts are typical values: ask your manufacturer.
 5. The footprint wizard follows IPC-7351 from memory and public summaries and matches KiCad's footprints closely. Its
    numbers have not been checked against the standard.
-6. Altium's own files (`.SchDoc`, `.PcbDoc`, `.SchLib`, `.PcbLib`) are not read; go through KiCad's importer.
-7. No rigid-flex, embedded parts, or live stock and prices.
-8. The last channel of a box cannot become a sheet of its own, and channels share one footprint and SPICE model.
-9. LAPLACE sources with delays or roots, and FREQ tables, are refused with the reason, for ngspice cannot run them.
+6. The built-in parts (`crates/cc-library/src/catalog`) carry no order numbers or datasheet links, and most ICs have no SPICE
+   model. Pins and lands are compared with KiCad's by `cargo test -p cc-library compare -- --ignored --nocapture`; about 40
+   parts have no counterpart there and are unchecked. The datasheets were not opened one by one.
+7. Altium's own files (`.SchDoc`, `.PcbDoc`, `.SchLib`, `.PcbLib`) are not read; go through KiCad's importer.
+8. No rigid-flex, embedded parts, or live stock and prices.
+9. The last channel of a box cannot become a sheet of its own, and channels share one footprint and SPICE model.
+10. LAPLACE sources with delays or roots, and FREQ tables, are refused with the reason, for ngspice cannot run them.
    Model cards with XSPICE parts are refused on purpose.
-10. The current limits follow a published fit of the IPC-2152 chart, not the standard. Crosstalk is right to about a factor
+11. The current limits follow a published fit of the IPC-2152 chart, not the standard. Crosstalk is right to about a factor
     of 2. No eye diagram of a track, IBIS models or field solver.
-11. The router does not know "match within x mm", only lengths from and to.
-12. KiCad judges a whole track where we judge the part inside a stricter area; the note of the export names these areas.
+12. The router does not know "match within x mm", only lengths from and to.
+13. KiCad judges a whole track where we judge the part inside a stricter area; the note of the export names these areas.
 13. Parts dragged very often leave some short track pieces behind.

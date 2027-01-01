@@ -1,0 +1,292 @@
+# The parts that come with the program. Written by hand from general knowledge of these parts, then compared with KiCad's
+# libraries; the datasheets were not opened one by one. Symbols and footprints are drawn by our code.
+# [Group]
+# name ; kind and its pins ; footprints, the usual one first ; description ; what the simulation needs
+# Pins of a box in the order of their numbers: ^ supply in, ! supply out, < input, > output, = both ways,
+# % open collector, ~ not connected, nothing: passive. "A4:VBUS" gives the number. A name may stand for many: P0..7.
+# Names that differ by a few letters share a line: LM358/LM2904.
+
+[Passives]
+Resistor ; resistor ; 0603 0402 0805 1206 1210 2010 2512 R_Axial_P10.16 R_Axial_P7.62 ; Resistor ; 10k
+Capacitor ; capacitor ; 0603 0402 0805 1206 1210 1812 C_Disc_P2.50 C_Disc_P5.00 ; Capacitor, ceramic or film, not polarized ; 100n
+Capacitor, polarized ; electrolytic ; CP_Radial_D5_P2.0 CP_Radial_D6.3_P2.5 CP_Radial_D8_P3.5 CP_Radial_D10_P5.0 CP_Radial_D12.5_P5.0 CP_Elec_5x5.4 CP_Elec_6.3x7.7 CP_Elec_8x10.5 CP_Elec_10x10.5 Tantalum_A Tantalum_B Tantalum_C Tantalum_D ; Capacitor, polarized, electrolytic or tantalum ; 10u
+Inductor ; inductor ; 0603 0805 1206 1210 L_4x4 L_6x6 L_8x8 L_12x12 L_Radial_D8_P5.0 R_Axial_P10.16 ; Inductor ; 10u
+Ferrite bead ; bead ; 0603 0402 0805 1206 ; Ferrite bead, filters noise on a supply ; 600R
+Fuse ; fuse ; 1206 0603 0805 1812 Fuse_5x20_Clips ; Fuse, or resettable fuse (PTC) ; 1A
+Potentiometer ; pot ; Pot_RK09K Pot_3296W ; Potentiometer or trimmer, variable resistor ; 10k
+Thermistor ; resistor ; 0603 0805 R_Axial_P7.62 C_Disc_P2.50 ; NTC thermistor, temperature dependent resistor ; 10k
+LDR ; resistor ; C_Disc_P5.00 C_Disc_P2.50 ; Photoresistor, light dependent resistor ; 10k
+Crystal ; crystal ; HC-49 Crystal_5032-2 Crystal_3215-2 ; Crystal with two pins ; 16MHz
+Crystal 4 pins ; crystal4 ; Crystal_3225-4 ; Crystal with a grounded case, 3.2 x 2.5 mm ; 16MHz
+
+[Diodes]
+LED ; led ; LED_0603 LED_0805 LED_1206 LED_D3.0mm LED_D5.0mm ; Light emitting diode, red, green, blue or white ; vf=2@0.02 n=2
+1N4148 ; diode ; DO-35_P7.62 ; Fast signal diode, 100 V, 200 mA ; vf=0.72@0.01 n=1.75 bv=100 cj=4p tt=20n
+1N4148W ; diode ; SOD-123 SOD-323 ; Fast signal diode, 100 V, 150 mA ; vf=0.72@0.01 n=1.75 bv=100 cj=4p tt=20n
+1N4001/1N4004/1N4007 ; diode ; DO-41_P10.16 ; Rectifier diode, 1 A ; vf=0.93@1 n=1.8 bv=1000 cj=15p tt=5u
+M7 ; diode ; SMA ; Rectifier diode, 1000 V, 1 A, the 1N4007 for surface mounting ; vf=0.93@1 n=1.8 bv=1000 cj=15p tt=5u
+1N5408 ; diode ; DO-201_P15.24 ; Rectifier diode, 1000 V, 3 A ; vf=0.95@3 n=1.8 bv=1000 cj=50p tt=5u
+UF4007 ; diode ; DO-41_P10.16 ; Ultrafast rectifier diode, 1000 V, 1 A, 75 ns ; vf=1.5@1 n=2 bv=1000 cj=17p tt=75n
+US1M ; diode ; SMA ; Ultrafast rectifier diode, 1000 V, 1 A, 75 ns ; vf=1.5@1 n=2 bv=1000 cj=15p tt=75n
+1N5817/1N5818/1N5819 ; schottky ; DO-41_P10.16 ; Schottky diode, 1 A, low voltage drop ; vf=0.5@1 n=1.05 bv=40 cj=110p
+1N5822 ; schottky ; DO-201_P15.24 ; Schottky diode, 40 V, 3 A ; vf=0.5@3 n=1.05 bv=40 cj=190p
+B5819W ; schottky ; SOD-123 ; Schottky diode, 40 V, 1 A ; vf=0.55@1 n=1.05 bv=40 cj=110p
+SS14 ; schottky ; SMA ; Schottky diode, 40 V, 1 A ; vf=0.5@1 n=1.05 bv=40 cj=110p
+SS24 ; schottky ; SMA SMB ; Schottky diode, 40 V, 2 A ; vf=0.5@2 n=1.05 bv=40 cj=150p
+SS34 ; schottky ; SMA SMB SMC ; Schottky diode, 40 V, 3 A, for switching regulators ; vf=0.5@3 n=1.05 bv=40 cj=200p
+SS54 ; schottky ; SMC SMB SMA ; Schottky diode, 40 V, 5 A, for switching regulators ; vf=0.55@5 n=1.05 bv=40 cj=300p
+BAT54 ; schottky A1 K3 ; SOT-23 ; Small Schottky diode, 30 V, 200 mA ; vf=0.4@0.01 n=1.05 bv=30 cj=10p
+BAT54S ; box A1 K2 =COM ; SOT-23 ; Two small Schottky diodes in series, 30 V
+BAV99 ; box A1 K2 =COM ; SOT-23 ; Two fast diodes in series, to protect a signal
+BZT52C3V3 ; zener ; SOD-123 ; Zener diode, 3.3 V, 0.5 W ; vz=3.3
+BZT52C5V1 ; zener ; SOD-123 ; Zener diode, 5.1 V, 0.5 W ; vz=5.1
+BZT52C12 ; zener ; SOD-123 ; Zener diode, 12 V, 0.5 W ; vz=12
+1N4728A ; zener ; DO-41_P10.16 ; Zener diode, 3.3 V, 1 W ; vz=3.3
+1N4733A ; zener ; DO-41_P10.16 ; Zener diode, 5.1 V, 1 W ; vz=5.1
+1N4742A ; zener ; DO-41_P10.16 ; Zener diode, 12 V, 1 W ; vz=12
+SMAJ5.0A ; zener ; SMA ; TVS diode, protects a 5 V line against surges, 400 W ; vz=6.7
+SMAJ12A ; zener ; SMA ; TVS diode, protects a 12 V line against surges, 400 W ; vz=14
+SMAJ24A ; zener ; SMA ; TVS diode, protects a 24 V line against surges, 400 W ; vz=28
+SMBJ5.0A ; zener ; SMB ; TVS diode, protects a 5 V line against surges, 600 W ; vz=6.7
+SMBJ24A ; zener ; SMB ; TVS diode, protects a 24 V line against surges, 600 W ; vz=28
+USBLC6-2SC6 ; box =IO1 ^GND =IO2 =IO2 ^VBUS =IO1 ; SOT-23-6 ; ESD protection for the two data lines of USB
+MB6S ; box AC1 AC2 !+ !- ; MBS-4 ; Bridge rectifier, 600 V, 0.5 A ;
+WS2812B ; box ^VDD >DOUT ^GND <DIN ; LED_5050 ; RGB LED with its own controller, addressable, NeoPixel
+
+[Transistors]
+2N3904 ; npn E1 B2 C3 ; TO-92 TO-92_Wide ; NPN transistor, 40 V, 200 mA ; hfe=200 vaf=74 cj=4p
+MMBT3904 ; npn B1 E2 C3 ; SOT-23 ; NPN transistor, 40 V, 200 mA ; hfe=200 vaf=74 cj=4p
+PN2222A ; npn E1 B2 C3 ; TO-92 TO-92_Wide ; NPN transistor, 40 V, 600 mA, the plastic 2N2222A ; hfe=200 vaf=74 cj=8p
+MMBT2222A ; npn B1 E2 C3 ; SOT-23 ; NPN transistor, 40 V, 600 mA, the 2N2222A for surface mounting ; hfe=200 vaf=74 cj=8p
+S8050 ; npn E1 B2 C3 ; TO-92 TO-92_Wide ; NPN transistor, 25 V, 500 mA ; hfe=200 vaf=100 cj=9p
+SS8050 ; npn B1 E2 C3 ; SOT-23 ; NPN transistor, 25 V, 1.5 A ; hfe=200 vaf=100 cj=9p
+BC547/BC548/BC549 ; npn C1 B2 E3 ; TO-92 TO-92_Wide ; NPN transistor, 100 mA, for signals ; hfe=290 vaf=63 cj=4p
+BC337 ; npn C1 B2 E3 ; TO-92 TO-92_Wide ; NPN transistor, 45 V, 800 mA ; hfe=250 vaf=80 cj=10p
+BC847/BC848/BC817 ; npn B1 E2 C3 ; SOT-23 ; NPN transistor, 45 V, for signals ; hfe=290 vaf=63 cj=4p
+BD139 ; npn E1 C2 B3 ; TO-126-3 ; NPN transistor, 80 V, 1.5 A ; hfe=100 vaf=100 cj=20p
+TIP31C ; npn B1 C2 E3 ; TO-220-3 ; NPN power transistor, 100 V, 3 A ; hfe=40 vaf=100 cj=100p
+TIP41C ; npn B1 C2 E3 ; TO-220-3 ; NPN power transistor, 100 V, 6 A ; hfe=40 vaf=100 cj=150p
+TIP120/TIP122 ; npn B1 C2 E3 ; TO-220-3 ; NPN Darlington power transistor, 5 A ;
+2N3906 ; pnp E1 B2 C3 ; TO-92 TO-92_Wide ; PNP transistor, 40 V, 200 mA ; hfe=180 vaf=19 cj=5p
+MMBT3906 ; pnp B1 E2 C3 ; SOT-23 ; PNP transistor, 40 V, 200 mA ; hfe=180 vaf=19 cj=5p
+PN2907A ; pnp E1 B2 C3 ; TO-92 TO-92_Wide ; PNP transistor, 60 V, 600 mA ; hfe=200 vaf=115 cj=8p
+MMBT2907A ; pnp B1 E2 C3 ; SOT-23 ; PNP transistor, 60 V, 600 mA ; hfe=200 vaf=115 cj=8p
+S8550 ; pnp E1 B2 C3 ; TO-92 TO-92_Wide ; PNP transistor, 25 V, 500 mA ; hfe=200 vaf=100 cj=15p
+SS8550 ; pnp B1 E2 C3 ; SOT-23 ; PNP transistor, 25 V, 1.5 A ; hfe=200 vaf=100 cj=15p
+BC557/BC558/BC559 ; pnp C1 B2 E3 ; TO-92 TO-92_Wide ; PNP transistor, 100 mA, for signals ; hfe=250 vaf=37 cj=4.5p
+BC327 ; pnp C1 B2 E3 ; TO-92 TO-92_Wide ; PNP transistor, 45 V, 800 mA ; hfe=250 vaf=40 cj=12p
+BC857/BC858/BC807 ; pnp B1 E2 C3 ; SOT-23 ; PNP transistor, 45 V, for signals ; hfe=250 vaf=37 cj=4.5p
+BD140 ; pnp E1 C2 B3 ; TO-126-3 ; PNP transistor, 80 V, 1.5 A ; hfe=100 vaf=100 cj=30p
+TIP32C ; pnp B1 C2 E3 ; TO-220-3 ; PNP power transistor, 100 V, 3 A ; hfe=40 vaf=100 cj=150p
+TIP42C ; pnp B1 C2 E3 ; TO-220-3 ; PNP power transistor, 100 V, 6 A ; hfe=40 vaf=100 cj=200p
+TIP125/TIP127 ; pnp B1 C2 E3 ; TO-220-3 ; PNP Darlington power transistor, 5 A ;
+2N7000 ; nmos S1 G2 D3 ; TO-92 TO-92_Wide ; N-channel MOSFET, 60 V, 200 mA ; vth=2.1 rds=1.8@10
+BS170 ; nmos D1 G2 S3 ; TO-92 TO-92_Wide ; N-channel MOSFET, 60 V, 500 mA ; vth=2.1 rds=1.8@10
+2N7002 ; nmos G1 S2 D3 ; SOT-23 ; N-channel MOSFET, 60 V, 115 mA ; vth=2.1 rds=2.5@10
+BSS138 ; nmos G1 S2 D3 ; SOT-23 ; N-channel MOSFET, 50 V, 200 mA, for level shifters ; vth=1.3 rds=1@4.5
+AO3400A ; nmos G1 S2 D3 ; SOT-23 ; N-channel MOSFET, 30 V, 5.7 A, switched by 3.3 V logic ; vth=1.05 rds=0.024@4.5
+SI2302 ; nmos G1 S2 D3 ; SOT-23 ; N-channel MOSFET, 20 V, 2.6 A, switched by 3.3 V logic ; vth=0.85 rds=0.045@4.5
+IRLML2502 ; nmos G1 S2 D3 ; SOT-23 ; N-channel MOSFET, 20 V, 4.2 A, switched by 3.3 V logic ; vth=0.9 rds=0.035@4.5
+IRLML6344 ; nmos G1 S2 D3 ; SOT-23 ; N-channel MOSFET, 30 V, 5 A, switched by 3.3 V logic ; vth=0.8 rds=0.022@4.5
+IRF520N ; nmos G1 D2 S3 ; TO-220-3 ; N-channel power MOSFET, 100 V, 9.7 A ; vth=3 rds=0.2@10
+IRF540N ; nmos G1 D2 S3 ; TO-220-3 ; N-channel power MOSFET, 100 V, 33 A ; vth=3 rds=0.044@10
+IRF3205 ; nmos G1 D2 S3 ; TO-220-3 ; N-channel power MOSFET, 55 V, 110 A ; vth=3 rds=0.008@10
+IRF840 ; nmos G1 D2 S3 ; TO-220-3 ; N-channel power MOSFET, 500 V, 8 A ; vth=3 rds=0.85@10
+IRFZ44N ; nmos G1 D2 S3 ; TO-220-3 ; N-channel power MOSFET, 55 V, 49 A ; vth=3 rds=0.0175@10
+IRLZ44N ; nmos G1 D2 S3 ; TO-220-3 ; N-channel power MOSFET, 55 V, 47 A, switched by 5 V logic ; vth=1.5 rds=0.025@5
+IRLB8721 ; nmos G1 D2 S3 ; TO-220-3 ; N-channel power MOSFET, 30 V, 62 A, switched by 5 V logic ; vth=1.8 rds=0.013@4.5
+IRFP460 ; nmos G1 D2 S3 ; TO-247-3 ; N-channel power MOSFET, 500 V, 20 A ; vth=3 rds=0.27@10
+IRLR7843 ; nmos G1 D2 S3 ; TO-252-2 ; N-channel power MOSFET, 30 V, 161 A ; vth=1.8 rds=0.0032@4.5
+AO3401A ; pmos G1 S2 D3 ; SOT-23 ; P-channel MOSFET, 30 V, 4 A, switched by 3.3 V logic ; vth=0.9 rds=0.047@4.5
+SI2301 ; pmos G1 S2 D3 ; SOT-23 ; P-channel MOSFET, 20 V, 2.3 A, switched by 3.3 V logic ; vth=0.7 rds=0.1@4.5
+IRLML6402 ; pmos G1 S2 D3 ; SOT-23 ; P-channel MOSFET, 20 V, 3.7 A, switched by 3.3 V logic ; vth=0.55 rds=0.05@4.5
+BSS84 ; pmos G1 S2 D3 ; SOT-23 ; P-channel MOSFET, 50 V, 130 mA ; vth=1.7 rds=5@5
+IRF9540N ; pmos G1 D2 S3 ; TO-220-3 ; P-channel power MOSFET, 100 V, 23 A ; vth=3 rds=0.117@10
+IRF4905 ; pmos G1 D2 S3 ; TO-220-3 ; P-channel power MOSFET, 55 V, 74 A ; vth=3 rds=0.02@10
+IRF5305 ; pmos G1 D2 S3 ; TO-220-3 ; P-channel power MOSFET, 55 V, 31 A ; vth=3 rds=0.06@10
+AO4407A ; pmos S1,2,3 G4 D5,6,7,8 ; SOIC-8 ; P-channel MOSFET, 30 V, 12 A ; vth=2 rds=0.011@10
+BT136 ; box A1 A2 <G ; TO-220-3 ; Triac, 600 V, 4 A, switches mains
+
+[Regulators]
+L7805/L7809/L7812/L7815/L7824 ; box ^IN ^GND !OUT ; TO-220-3 TO-252-2 ; Linear regulator, 1.5 A, the last two digits are the output voltage
+L7905/L7912 ; box ^GND ^IN !OUT ; TO-220-3 ; Negative linear regulator, 1.5 A, the last two digits are the output voltage
+78L05/78L12 ; box !OUT ^GND ^IN ; TO-92 SOT-89-3 ; Small linear regulator, 100 mA, the last two digits are the output voltage
+LM317T ; box ADJ !OUT ^IN ; TO-220-3 ; Adjustable linear regulator, 1.25 to 37 V, 1.5 A
+LM337T ; box ADJ ^IN !OUT ; TO-220-3 ; Adjustable negative linear regulator, -1.25 to -37 V, 1.5 A
+AMS1117-3.3/AMS1117-5.0/AMS1117-1.8 ; box ^GND !VO ^VI ; SOT-223 ; Linear regulator, 1 A, the name ends in the output voltage
+AMS1117-ADJ ; box ADJ !VO ^VI ; SOT-223 ; Adjustable linear regulator, 1 A
+LD1117S33/LD1117S50 ; box ^GND !VO ^VI ; SOT-223 ; Linear regulator, 800 mA, 3.3 V or 5 V
+HT7333/HT7350 ; box ^GND ^VIN !VOUT ; SOT-89-3 TO-92 ; Linear regulator for batteries, 250 mA, 3.3 V or 5 V, 4 uA of its own
+MCP1700-3302E/TO ; box ^GND ^VIN !VOUT ; TO-92 ; Linear regulator for batteries, 3.3 V, 250 mA
+MCP1700-3302E/TT ; box ^GND !VOUT ^VIN ; SOT-23 ; Linear regulator for batteries, 3.3 V, 250 mA
+XC6206P332MR ; box ^VSS !VOUT ^VIN ; SOT-23 ; Linear regulator for batteries, 3.3 V, 200 mA
+ME6211C33M5G ; box ^VIN ^GND <CE ~ !VOUT ; SOT-23-5 ; Linear regulator, 3.3 V, 500 mA
+AP2112K-3.3 ; box ^VIN ^GND <EN ~ !VOUT ; SOT-23-5 ; Linear regulator, 3.3 V, 600 mA
+MIC5219-3.3 ; box ^IN ^GND <EN BYP !OUT ; SOT-23-5 ; Linear regulator, 3.3 V, 500 mA, low noise
+LP5907MFX-3.3 ; box ^IN ^GND <EN ~ !OUT ; SOT-23-5 ; Linear regulator, 3.3 V, 250 mA, very low noise
+TL431 ; box REF A K ; TO-92 ; Adjustable voltage reference, 2.5 to 36 V
+TL431DBZ ; box K REF A ; SOT-23 ; Adjustable voltage reference, 2.5 to 36 V
+LM2596S-5.0/LM2596S-3.3/LM2596S-ADJ ; box ^VIN !OUT ^GND <FB <ON/OFF ; TO-263-5 ; Step-down switching regulator, 3 A, 150 kHz
+LM2596T-5.0/LM2596T-ADJ ; box ^VIN !OUT ^GND <FB <ON/OFF ; TO-220-5 ; Step-down switching regulator, 3 A, 150 kHz
+MC34063A ; box SWC SWE TC ^GND <FB ^VCC <IPK DRC ; SOIC-8 DIP-8 ; Switching regulator, step-up, step-down or inverting, 1.5 A
+MP1584EN ; box >SW <EN COMP <FB ^GND FREQ ^VIN BST ^GND ; SOIC-8-EP ; Step-down switching regulator, 4.5 to 28 V, 3 A
+TPS5430DDA ; box BOOT ~ ~ <VSENSE <ENA ^GND ^VIN >PH ^GND ; SOIC-8-EP ; Step-down switching regulator, 5.5 to 36 V, 3 A
+TPS54331D ; box BOOT ^VIN <EN SS <VSENSE COMP ^GND >PH ; SOIC-8 ; Step-down switching regulator, 3.5 to 28 V, 3 A
+TPS54302 ; box ^GND >SW ^VIN <FB <EN BOOT ; SOT-23-6 ; Step-down switching regulator, 4.5 to 28 V, 3 A
+TPS562201 ; box ^GND >SW ^VIN <VFB <EN VBST ; SOT-23-6 ; Step-down switching regulator, 4.5 to 17 V, 2 A
+AP63203WU ; box <FB <EN ^VIN ^GND >SW BST ; SOT-23-6 ; Step-down switching regulator, 3.8 to 32 V in, 3.3 V, 2 A
+MT3608 ; box >SW ^GND <FB <EN ^IN ~ ; SOT-23-6 ; Step-up switching regulator, 2 to 24 V in, up to 28 V, 2 A
+XL6009 ; box ^GND <EN >SW ^VIN <FB ; TO-263-5 ; Step-up switching regulator, 5 to 32 V in, 4 A
+TP4056 ; box <TEMP PROG ^GND ^VCC !BAT %STDBY %CHRG <CE ^EP ; SOIC-8-EP ; Charger for one lithium cell, 1 A
+MCP73831-2-OT ; box >STAT ^VSS !VBAT ^VDD PROG ; SOT-23-5 ; Charger for one lithium cell, 500 mA
+DW01A ; box >OD <CS >OC TD ^VCC ^GND ; SOT-23-6 ; Protection of one lithium cell, drives two MOSFETs
+
+[Amplifiers]
+LM358/LM2904 ; opamp2 ; SOIC-8 DIP-8 ; Two operational amplifiers, 3 to 32 V, down to the negative supply
+TL072/TL082 ; opamp2 ; SOIC-8 DIP-8 ; Two operational amplifiers with JFET inputs, 3 MHz
+NE5532 ; opamp2 ; SOIC-8 DIP-8 ; Two low-noise operational amplifiers for audio, 10 MHz
+MCP6002 ; opamp2 ; SOIC-8 DIP-8 MSOP-8 ; Two operational amplifiers, 1.8 to 6 V, rail to rail, 1 MHz
+LMV358 ; opamp2 ; SOIC-8 MSOP-8 ; Two operational amplifiers, 2.7 to 5.5 V, 1 MHz
+OPA2134 ; opamp2 ; SOIC-8 DIP-8 ; Two operational amplifiers for audio, 8 MHz
+LM324 ; opamp4 ; SOIC-14 DIP-14 TSSOP-14 ; Four operational amplifiers, 3 to 32 V, down to the negative supply
+TL074/TL084 ; opamp4 ; SOIC-14 DIP-14 TSSOP-14 ; Four operational amplifiers with JFET inputs, 3 MHz
+MCP6004 ; opamp4 ; SOIC-14 DIP-14 TSSOP-14 ; Four operational amplifiers, 1.8 to 6 V, rail to rail, 1 MHz
+LM741 ; opamp1 O6 P3 N2 V7 G4 ; DIP-8 SOIC-8 ; Operational amplifier, the classic one
+TL071/TL081 ; opamp1 O6 P3 N2 V7 G4 ; SOIC-8 DIP-8 ; Operational amplifier with JFET inputs, 3 MHz
+OP07 ; opamp1 O6 P3 N2 V7 G4 ; SOIC-8 DIP-8 ; Operational amplifier with a very low offset
+MCP6001 ; opamp1 O1 P3 N4 V5 G2 ; SOT-23-5 ; Operational amplifier, 1.8 to 6 V, rail to rail, 1 MHz
+LMV321 ; opamp1 O4 P1 N3 V5 G2 ; SOT-23-5 ; Operational amplifier, 2.7 to 5.5 V, 1 MHz
+LM393 ; comparator2 ; SOIC-8 DIP-8 ; Two comparators, open collector outputs
+LM339 ; box %OUT2 %OUT1 ^VCC <IN1- <IN1+ <IN2- <IN2+ <IN3- <IN3+ <IN4- <IN4+ ^GND %OUT4 %OUT3 ; SOIC-14 DIP-14 TSSOP-14 ; Four comparators, open collector outputs
+LM311 ; box ^GND <IN+ <IN- ^V- BAL STRB %OUT ^V+ ; SOIC-8 DIP-8 ; Comparator, open collector output
+AD620/INA128 ; box RG1 <IN- <IN+ ^V- <REF >OUT ^V+ RG8 ; SOIC-8 DIP-8 ; Instrumentation amplifier, one resistor sets the gain
+LM386 ; box GAIN1 <IN- <IN+ ^GND >OUT ^VS BYPASS GAIN8 ; SOIC-8 DIP-8 ; Audio power amplifier, 0.5 W
+PAM8403 ; box >OUTL+ ^PGND >OUTL- ^PVDD <MUTE ^VDD <INL VREF ~ <INR ^GND <SHDN ^PVDD >OUTR- ^PGND >OUTR+ ; SOIC-16 ; Stereo class D audio amplifier, 2 x 3 W
+TDA2030A ; box <IN+ <IN- ^V- >OUT ^V+ ; TO-220-5 ; Audio power amplifier, 14 W
+
+[Logic]
+74HC00 ; box <1A <1B >1Y <2A <2B >2Y ^GND >3Y <3A <3B >4Y <4A <4B ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Four NAND gates with two inputs
+74HC02 ; box >1Y <1A <1B >2Y <2A <2B ^GND <3A <3B >3Y <4A <4B >4Y ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Four NOR gates with two inputs
+74HC04/74HC14 ; box <1A >1Y <2A >2Y <3A >3Y ^GND >4Y <4A >5Y <5A >6Y <6A ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Six inverters, the 14 with Schmitt trigger inputs
+74HC08 ; box <1A <1B >1Y <2A <2B >2Y ^GND >3Y <3A <3B >4Y <4A <4B ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Four AND gates with two inputs
+74HC32 ; box <1A <1B >1Y <2A <2B >2Y ^GND >3Y <3A <3B >4Y <4A <4B ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Four OR gates with two inputs
+74HC86 ; box <1A <1B >1Y <2A <2B >2Y ^GND >3Y <3A <3B >4Y <4A <4B ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Four XOR gates with two inputs
+74HC74 ; box <1CLR <1D <1CLK <1PRE >1Q >1/Q ^GND >2/Q >2Q <2PRE <2CLK <2D <2CLR ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Two D flip-flops with set and reset
+74HC125 ; box <1OE <1A >1Y <2OE <2A >2Y ^GND >3Y <3A <3OE >4Y <4A <4OE ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Four buffers with three-state outputs
+74HC138 ; box <A0..2 <E1..3 >Y7 ^GND >Y6..0 ^VCC ; SOIC-16 DIP-16 TSSOP-16 ; Decoder, 3 to 8 lines
+74HC157 ; box <S <1A <1B >1Y <2A <2B >2Y ^GND >3Y <3B <3A >4Y <4B <4A <G ^VCC ; SOIC-16 DIP-16 TSSOP-16 ; Four multiplexers, 2 to 1 line
+74HC164 ; box <DSA <DSB >Q0..3 ^GND <CP <MR >Q4..7 ^VCC ; SOIC-14 DIP-14 TSSOP-14 ; Shift register, serial in, 8 parallel outputs
+74HC165 ; box <PL <CP <D4..7 >/Q7 ^GND >Q7 <DS <D0..3 <CE ^VCC ; SOIC-16 DIP-16 TSSOP-16 ; Shift register, 8 parallel inputs, serial out
+74HC245 ; box <DIR =A0..7 ^GND =B7..0 <OE ^VCC ; SOIC-20W DIP-20 TSSOP-20 ; Eight bus transceivers, three-state
+74HC595 ; box >QB >QC >QD >QE >QF >QG >QH ^GND >QH' <SRCLR <SRCLK <RCLK <OE <SER >QA ^VCC ; SOIC-16 DIP-16 TSSOP-16 ; Shift register, serial in, 8 latched outputs
+74HC4051 ; box =Y4 =Y6 =Z =Y7 =Y5 <E ^VEE ^GND <S2 <S1 <S0 =Y3 =Y0 =Y1 =Y2 ^VCC ; SOIC-16 DIP-16 TSSOP-16 ; Analog multiplexer, 8 channels
+CD4017 ; box >Q5 >Q1 >Q0 >Q2 >Q6 >Q7 >Q3 ^VSS >Q8 >Q4 >Q9 >CO <CE <CLK <RST ^VDD ; DIP-16 SOIC-16 ; Decade counter with ten decoded outputs
+CD4066 ; box =1A =1B =2B =2A <2C <3C ^VSS =3A =3B =4B =4A <4C <1C ^VDD ; DIP-14 SOIC-14 ; Four analog switches
+74LVC1G04 ; box ~ <A ^GND >Y ^VCC ; SOT-23-5 SOT-353 ; One inverter
+74LVC1G08 ; box <A <B ^GND >Y ^VCC ; SOT-23-5 SOT-353 ; One AND gate
+74LVC1G14 ; box ~ <A ^GND >Y ^VCC ; SOT-23-5 SOT-353 ; One inverter with a Schmitt trigger input
+74LVC1G125 ; box <OE <A ^GND >Y ^VCC ; SOT-23-5 SOT-353 ; One buffer with a three-state output
+TXS0108EPW ; box =A1 ^VCCA =A2..8 <OE ^GND =B8..2 ^VCCB =B1 ; TSSOP-20 ; Level shifter, 8 channels, finds the direction itself
+TXB0104PW ; box ^VCCA =A1..4 ~ ^GND <OE ~ =B4..1 ^VCCB ; TSSOP-14 ; Level shifter, 4 channels, finds the direction itself
+
+[Timers and clocks]
+NE555/LM555/TLC555 ; box ^GND <TR >Q <R CV <THR %DIS ^VCC ; SOIC-8 DIP-8 ; Timer, the classic 555
+NE556 ; box %DIS1 <THR1 CV1 <R1 >Q1 <TR1 ^GND <TR2 >Q2 <R2 CV2 <THR2 %DIS2 ^VCC ; DIP-14 SOIC-14 ; Two timers of the 555 kind
+DS1307 ; box X1 X2 ^VBAT ^GND =SDA <SCL %SQW ^VCC ; SOIC-8 DIP-8 ; Real-time clock, I2C, needs a 32.768 kHz crystal
+DS3231 ; box %32KHZ ^VCC %INT/SQW =RST ^GND ^GND ^GND ^GND ^GND ^GND ^GND ^GND ^GND ^VBAT =SDA <SCL ; SOIC-16W ; Very accurate real-time clock with its own crystal, I2C
+PCF8563T ; box OSCI OSCO %INT ^VSS =SDA <SCL %CLKOUT ^VDD ; SOIC-8 ; Real-time clock, I2C, needs a 32.768 kHz crystal
+
+[Interfaces]
+MAX232/MAX3232 ; box C1+ VS+ C1- C2+ C2- VS- >T2OUT <R2IN >R2OUT <T2IN <T1IN >R1OUT <R1IN >T1OUT ^GND ^VCC ; SOIC-16 DIP-16 ; RS-232 transceiver, two each way; the 3232 works from 3 V
+MAX485/MAX3485 ; box >RO <RE <DE <DI ^GND =A =B ^VCC ; SOIC-8 DIP-8 ; RS-485 transceiver, 5 V; the 3485 for 3.3 V
+SN65HVD230 ; box <D ^GND ^VCC >R !VREF =CANL =CANH <RS ; SOIC-8 ; CAN bus transceiver, 3.3 V
+MCP2551 ; box <TXD ^VSS ^VDD >RXD !VREF =CANL =CANH <RS ; SOIC-8 DIP-8 ; CAN bus transceiver, 5 V
+TJA1050 ; box <TXD ^GND ^VCC >RXD !VREF =CANL =CANH <S ; SOIC-8 ; CAN bus transceiver, 5 V
+MCP2515 ; box >TXCAN <RXCAN >CLKOUT <TX0RTS <TX1RTS <TX2RTS OSC2 OSC1 ^VSS >RX1BF >RX0BF >INT <SCK <SI >SO <CS <RESET ^VDD ; SOIC-18W DIP-18 ; CAN bus controller, SPI
+CH340C ; box ^GND >TXD <RXD V3 =UD+ =UD- ~ ~ <CTS <DSR <RI <DCD >DTR >RTS <R232 ^VCC ; SOIC-16 ; USB to serial, needs no crystal
+CH340G ; box ^GND >TXD <RXD V3 =UD+ =UD- XI XO <CTS <DSR <RI <DCD >DTR >RTS <R232 ^VCC ; SOIC-16 ; USB to serial, needs a 12 MHz crystal
+CP2102 ; box <DCD <RI ^GND =D+ =D- !VDD ^REGIN <VBUS =RST ~ >/SUSPEND >SUSPEND ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ <CTS >RTS <RXD >TXD <DSR >DTR ^GND ; QFN-28 ; USB to serial, needs no crystal
+FT232RL ; box >TXD >DTR >RTS ^VCCIO <RXD <RI ^GND ~ <DSR <DCD <CTS =CBUS4 =CBUS2 =CBUS3 =USBDP =USBDM !3V3OUT ^GND <RESET ^VCC ^GND =CBUS1 =CBUS0 ~ ^AGND <TEST OSCI OSCO ; SSOP-28 ; USB to serial, needs no crystal
+PCF8574 ; box <A0..2 =P0..3 ^VSS =P4..7 %INT <SCL =SDA ^VDD ; SOIC-16W DIP-16 ; 8 more inputs or outputs, I2C
+MCP23017 ; box =GPB0..7 ^VDD ^VSS ~ <SCL =SDA ~ <A0..2 <RESET >INTB >INTA =GPA0..7 ; SOIC-28W DIP-28 SSOP-28 ; 16 more inputs or outputs, I2C
+TCA9548APW ; box <A0 <A1 <RESET =SD0 =SC0 =SD1 =SC1 =SD2 =SC2 =SD3 =SC3 ^GND =SD4 =SC4 =SD5 =SC5 =SD6 =SC6 =SD7 =SC7 <A2 <SCL =SDA ^VCC ; TSSOP-24 ; I2C multiplexer, 8 channels
+PCA9685PW ; box <A0..4 >LED0..7 ^VSS >LED8..15 <OE <A5 <EXTCLK <SCL =SDA ^VDD ; TSSOP-28 ; 16 PWM outputs for servos or LEDs, I2C
+ADS1115 ; box <ADDR >ALERT ^GND <AIN0..3 ^VDD =SDA <SCL ; MSOP-10 ; A/D converter, 16 bit, 4 channels, I2C
+MCP3008 ; box <CH0..7 ^DGND <CS <DIN >DOUT <CLK ^AGND <VREF ^VDD ; DIP-16 SOIC-16 ; A/D converter, 10 bit, 8 channels, SPI
+MCP4725 ; box >VOUT ^VSS ^VDD =SDA <SCL <A0 ; SOT-23-6 ; D/A converter, 12 bit, I2C
+HX711 ; box ^VSUP BASE ^AVDD <VFB ^AGND VBG <INA- <INA+ <INB- <INB+ <PD_SCK >DOUT XO XI <RATE ^DVDD ; SOIC-16 ; A/D converter for load cells, 24 bit
+PC817/EL817 ; box A K E C ; DIP-4 ; Optocoupler with a transistor output
+4N35 ; box A K ~ E C B ; DIP-6 ; Optocoupler with a transistor output and its base
+6N137 ; box ~ A K ~ ^GND %VO <VE ^VCC ; DIP-8 ; Fast optocoupler with a logic output, 10 Mbit/s
+MOC3021 ; box A K ~ MT1 ~ MT2 ; DIP-6 ; Optocoupler that fires a triac
+
+[Motor drivers]
+L293D ; box <EN1,2 <1A >1Y ^GND ^GND >2Y <2A ^VCC2 <EN3,4 <3A >3Y ^GND ^GND >4Y <4A ^VCC1 ; DIP-16 ; Two full bridges for motors, 600 mA
+L298N ; box SENSA >OUT1 >OUT2 ^VS <IN1 <ENA <IN2 ^GND ^VSS <IN3 <ENB <IN4 >OUT3 >OUT4 SENSB ; MultiWatt-15 ; Two full bridges for motors, 2 A
+ULN2003A ; box <I1..7 ^GND COM %O7..1 ; SOIC-16 DIP-16 ; Seven Darlington drivers for relays and steppers, 500 mA
+ULN2803A ; box <I1..8 ^GND COM %O8..1 ; DIP-18 SOIC-18W ; Eight Darlington drivers for relays, 500 mA
+DRV8833PWP ; box <nSLEEP >AOUT1 AISEN >AOUT2 >BOUT2 BISEN >BOUT1 %nFAULT <BIN1 <BIN2 VCP ^VM ^GND VINT <AIN2 <AIN1 ^GND ; TSSOP-16-EP ; Two full bridges for motors, 2.7 to 10.8 V, 1.5 A
+DRV8825PWP ; box CP1 CP2 VCP ^VMA >AOUT1 ISENA >AOUT2 >BOUT2 ISENB >BOUT1 ^VMB <AVREF <BVREF ^GND !V3P3OUT <nRESET <nSLEEP %nFAULT <DECAY <DIR <nENBL <STEP ~ <MODE0..2 %nHOME ^GND ^GND ; TSSOP-28-EP ; Stepper driver, 8.2 to 45 V, 2.5 A, up to 1/32 step
+TB6612FNG ; box >AO1 >AO1 ^PGND1 ^PGND1 >AO2 >AO2 >BO2 >BO2 ^PGND2 ^PGND2 >BO1 >BO1 ^VM2 ^VM3 <PWMB <BIN2 <BIN1 ^GND <STBY ^VCC <AIN1 <AIN2 <PWMA ^VM1 ; SSOP-24 ; Two full bridges for motors, 15 V, 1.2 A
+IR2104 ; box ^VCC <IN <SD ^COM >LO VS >HO VB ; SOIC-8 DIP-8 ; Half bridge gate driver, 600 V
+
+[Sensors]
+DS18B20 ; box ^GND =DQ ^VDD ; TO-92 ; Temperature sensor, 1-Wire, -55 to 125 °C
+LM35 ; box ^VS >VOUT ^GND ; TO-92 ; Temperature sensor, analog, 10 mV for each °C
+TMP36 ; box ^VS >VOUT ^GND ; TO-92 ; Temperature sensor, analog, from 2.7 V
+LM75B ; box =SDA <SCL %OS ^GND <A2 <A1 <A0 ^VCC ; SOIC-8 MSOP-8 ; Temperature sensor, I2C
+BME280 ; box ^GND <CSB =SDI <SCK =SDO ^VDDIO ^GND ^VDD ; LGA-8_2.5x2.5 ; Temperature, humidity and pressure sensor, I2C or SPI
+BMP280 ; box ^GND <CSB =SDI <SCK =SDO ^VDDIO ^GND ^VDD ; LGA-8_2.5x2.5 ; Temperature and pressure sensor, I2C or SPI
+MPU-6050 ; box <CLKIN ~ ~ ~ ~ =AUX_SDA =AUX_SCL ^VLOGIC <AD0 REGOUT <FSYNC >INT ^VDD ~ ~ ~ ~ ^GND ~ CPOUT ~ ~ <SCL =SDA ; QFN-24 ; Accelerometer and gyroscope, I2C
+ACS712 ; box IP+ IP+ IP- IP- ^GND FILTER >VIOUT ^VCC ; SOIC-8 ; Current sensor, isolated, 5, 20 or 30 A
+INA219AID ; box <A1 <A0 =SDA <SCL ^VS ^GND <IN- <IN+ ; SOIC-8 ; Current and power sensor, I2C, 26 V
+MAX6675 ; box ^GND <T- <T+ ^VCC <SCK <CS >SO ~ ; SOIC-8 ; Converter for a K type thermocouple, SPI
+DHT22/DHT11 ; box ^VDD =DATA ~ ^GND ; Header_1x04 ; Temperature and humidity sensor with four pins
+
+[Memory]
+24LC256/AT24C256/AT24C32/AT24C02 ; box <A0..2 ^VSS =SDA <SCL <WP ^VCC ; SOIC-8 DIP-8 TSSOP-8 ; EEPROM, I2C
+25LC256 ; box <CS >SO <WP ^VSS <SI <SCK <HOLD ^VCC ; SOIC-8 DIP-8 ; EEPROM, SPI, 256 kbit
+W25Q128JVS/W25Q64JVS/W25Q32JVS ; box <CS =DO =WP ^GND =DI <CLK =HOLD ^VCC ; SOIC-8_5.3mm ; Flash memory, SPI
+
+[Microcontrollers]
+ATtiny85-20P ; box =PB5 =PB3 =PB4 ^GND =PB0 =PB1 =PB2 ^VCC ; DIP-8 ; 8-bit AVR, 8 KB flash, RESET is PB5
+ATtiny85-20S ; box =PB5 =PB3 =PB4 ^GND =PB0 =PB1 =PB2 ^VCC ; SOIC-8_5.3mm ; 8-bit AVR, 8 KB flash, RESET is PB5
+ATmega328P-P ; box =PC6/RESET =PD0..4 ^VCC ^GND =PB6/XTAL1 =PB7/XTAL2 =PD5..7 =PB0..5 ^AVCC AREF ^GND =PC0..5 ; DIP-28 ; 8-bit AVR, 32 KB flash, the chip of the Arduino Uno
+ATmega328P-A ; box =PD3 =PD4 ^GND ^VCC ^GND ^VCC =PB6/XTAL1 =PB7/XTAL2 =PD5..7 =PB0..5 ^AVCC <ADC6 AREF ^GND <ADC7 =PC0..5 =PC6/RESET =PD0..2 ; TQFP-32 ; 8-bit AVR, 32 KB flash, the chip of the Arduino Nano
+ATmega32U4-A ; box =PE6 ^UVCC =D- =D+ ^UGND UCAP <VBUS =PB0..3 =PB7 <RESET ^VCC ^GND XTAL2 XTAL1 =PD0..3 =PD5 ^GND ^AVCC =PD4 =PD6 =PD7 =PB4..6 =PC6 =PC7 =PE2 ^VCC ^GND =PF7..4 =PF1 =PF0 AREF ^GND ^AVCC ; TQFP-44 ; 8-bit AVR with USB, 32 KB flash, the chip of the Arduino Leonardo
+STM32F103C8T6 ; box ^VBAT =PC13 =PC14 =PC15 =PD0/OSC_IN =PD1/OSC_OUT <NRST ^VSSA ^VDDA =PA0..7 =PB0 =PB1 =PB2 =PB10 =PB11 ^VSS ^VDD =PB12..15 =PA8..13 ^VSS ^VDD =PA14 =PA15 =PB3..7 <BOOT0 =PB8 =PB9 ^VSS ^VDD ; LQFP-48 ; 32-bit Arm Cortex-M3, 72 MHz, 64 KB flash, the chip of the Blue Pill
+STM32F401CCU6/STM32F411CEU6 ; box ^VBAT =PC13 =PC14 =PC15 =PH0 =PH1 <NRST ^VSSA ^VDDA =PA0..7 =PB0 =PB1 =PB2 =PB10 VCAP1 ^VSS ^VDD =PB12..15 =PA8..13 ^VSS ^VDD =PA14 =PA15 =PB3..7 <BOOT0 =PB8 =PB9 ^VSS ^VDD ^VSS ; QFN-48 ; 32-bit Arm Cortex-M4, the chip of the Black Pill
+STM32F405RGT6 ; box ^VBAT =PC13 =PC14 =PC15 =PH0 =PH1 <NRST =PC0..3 ^VSSA ^VDDA =PA0..3 ^VSS ^VDD =PA4..7 =PC4 =PC5 =PB0..2 =PB10 =PB11 VCAP1 ^VDD =PB12..15 =PC6..9 =PA8..13 VCAP2 ^VDD =PA14 =PA15 =PC10..12 =PD2 =PB3..7 <BOOT0 =PB8 =PB9 ^VSS ^VDD ; LQFP-64 ; 32-bit Arm Cortex-M4, 168 MHz, 1 MB flash
+STM32F030F4P6 ; box <BOOT0 =PF0 =PF1 <NRST ^VDDA =PA0..7 =PB1 ^VSS ^VDD =PA9 =PA10 =PA13 =PA14 ; TSSOP-20 ; 32-bit Arm Cortex-M0, 48 MHz, 16 KB flash
+RP2040 ; box ^IOVDD =GPIO0..7 ^IOVDD =GPIO8..15 <TESTEN XIN XOUT ^IOVDD ^DVDD <SWCLK =SWDIO <RUN =GPIO16..21 ^IOVDD =GPIO22..25 =GPIO26 =GPIO27 =GPIO28 =GPIO29 ^IOVDD ^ADC_AVDD ^VREG_VIN !VREG_VOUT =USB_DM =USB_DP ^USB_VDD ^IOVDD ^DVDD =QSPI_SD3 >QSPI_SCLK =QSPI_SD0 =QSPI_SD2 =QSPI_SD1 =QSPI_SS ^GND ; QFN-56 ; Two Arm Cortex-M0+ cores, 133 MHz, the chip of the Raspberry Pi Pico
+
+[Modules]
+ESP32-WROOM-32E ; box ^GND ^VDD <EN <SENSOR_VP <SENSOR_VN <IO34 <IO35 =IO32 =IO33 =IO25 =IO26 =IO27 =IO14 =IO12 ^GND =IO13 ~ ~ ~ ~ ~ ~ =IO15 =IO2 =IO0 =IO4 =IO16 =IO17 =IO5 =IO18 =IO19 ~ =IO21 =RXD0/IO3 =TXD0/IO1 =IO22 =IO23 ^GND ^GND ; ESP32-WROOM-32 ; Wi-Fi and Bluetooth module, two cores, 240 MHz
+ESP32-S3-WROOM-1 ; box ^GND ^3V3 <EN =IO4..7 =IO15..18 =IO8 =IO19 =IO20 =IO3 =IO46 =IO9..14 =IO21 =IO47 =IO48 =IO45 =IO0 =IO35..42 =RXD0 =TXD0 =IO2 =IO1 ^GND ^GND ; ESP32-S3-WROOM-1 ; Wi-Fi and Bluetooth module with USB, two cores, 240 MHz
+ESP-12F ; box <RST <ADC <EN =GPIO16 =GPIO14 =GPIO12 =GPIO13 ^VCC =CS0 =MISO =GPIO9 =GPIO10 =MOSI =SCLK ^GND =GPIO15 =GPIO2 =GPIO0 =GPIO4 =GPIO5 =GPIO3/RXD =GPIO1/TXD ; ESP-12F ; Wi-Fi module with the ESP8266
+Raspberry Pi Pico ; box =GP0 =GP1 ^GND =GP2..5 ^GND =GP6..9 ^GND =GP10..13 ^GND =GP14 =GP15 =GP16 =GP17 ^GND =GP18..21 ^GND =GP22 <RUN =GP26 =GP27 ^AGND =GP28 ADC_VREF !3V3 <3V3_EN ^GND ^VSYS =VBUS ; RaspberryPi_Pico ; Microcontroller board with the RP2040
+Arduino Nano ; box =D1/TX =D0/RX <RESET ^GND =D2..13 !3V3 AREF =A0..7 !+5V <RESET2 ^GND ^VIN ; Arduino_Nano ; Microcontroller board with the ATmega328P
+NRF24L01+ module ; box ^GND ^VCC <CE <CSN <SCK <MOSI >MISO >IRQ ; NRF24L01_Module ; 2.4 GHz radio module with 8 pins, SPI
+OLED display I2C ; box ^GND ^VCC <SCL =SDA ; Header_1x04 ; Display module, 0.96 inch, 128 x 64, SSD1306, I2C
+Servo ; box ^GND ^VCC <PWM ; Header_1x03 ; Connector for a hobby servo motor
+
+[Connectors]
+USB-C receptacle 16 pins ; box A1/B12:^GND A4/B9:^VBUS B8:=SBU2 A5:=CC1 B7:=D-_ A6:=D+ A7:=D- B6:=D+_ A8:=SBU1 B5:=CC2 A9/B4:^VBUS_ A12/B1:^GND_ SH:SHIELD ; USB_C_16P ; USB Type-C connector for power and USB 2.0
+USB Micro-B receptacle ; box ^VBUS =D- =D+ =ID ^GND SH:SHIELD ; USB_Micro-B ; USB Micro-B connector
+USB-A receptacle ; box ^VBUS =D- =D+ ^GND SH:SHIELD ; USB_A ; USB type A connector for devices
+Barrel jack ; box + - SWITCH ; BarrelJack_2.1mm ; DC power connector, 2.1 mm pin, 5.5 mm plug
+
+[Switches and relays]
+Push button ; button ; Button_6x6 Button_6x6_SMD ; Push button, 6 x 6 mm
+Slide switch ; box A COM B ; Slide_SPDT_P2.54 ; Slide switch, connects the middle pin to one of the others
+Relay 5V SPDT ; box COM COIL1 NO NC COIL2 ; Relay_SRD ; Relay, 5 V coil, one changeover contact 10 A, SRD-05VDC-SL-C
+Buzzer ; box + - ; Buzzer_12mm_P7.6 ; Buzzer, 12 mm
+Battery holder CR2032 ; box !+ !- ; Battery_CR2032 ; Holder for a CR2032 coin cell
+
+[Mechanical]
+Mounting hole M2 ; hole ; MountingHole_M2 ; Hole for an M2 screw
+Mounting hole M2.5 ; hole ; MountingHole_M2.5 ; Hole for an M2.5 screw
+Mounting hole M3 ; hole ; MountingHole_M3 ; Hole for an M3 screw
+Mounting hole M4 ; hole ; MountingHole_M4 ; Hole for an M4 screw
+Mounting hole M3 grounded ; point ; MountingHole_M3_Pad ; Hole for an M3 screw with a pad to connect
+Test point ; point ; TestPoint_1.5mm TestPoint_Hole ; Place for a probe

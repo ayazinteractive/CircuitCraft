@@ -150,8 +150,7 @@ fn list(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
 }
 /// What is not installed, what that means and how to get it.
 fn missing(ui: &mut Ui, setup: &Setup) -> Option<Event> {
-    let parts = "No part libraries were found. The built-in parts work without them; thousands more come with KiCad from \
-                 kicad.org.";
+    let parts = "Common parts are built in. Thousands more come with KiCad, free from kicad.org.";
     let sim = format!(
         "ngspice was not found, so circuits cannot be simulated. {}",
         cc_spice::install()
@@ -165,7 +164,12 @@ fn missing(ui: &mut Ui, setup: &Setup) -> Option<Event> {
     dock::card(ui, |ui| {
         Frame::NONE.inner_margin(12).show(ui, |ui| {
             for (_, text) in lines.iter().filter(|l| gone(l.0)) {
-                dock::note(ui, cc_ui::shell::Tone::Warning, text);
+                let tone = if *text == parts {
+                    cc_ui::shell::Tone::Plain
+                } else {
+                    cc_ui::shell::Tone::Warning
+                };
+                dock::note(ui, tone, text);
             }
             ui.add_space(Tokens::GAP);
             ui.horizontal(|ui| {

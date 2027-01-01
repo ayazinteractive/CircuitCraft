@@ -80,7 +80,10 @@ pub fn tabs(s: &AppState) -> Vec<Tab> {
     };
     let act = |id: &str, label, enabled| button(id, label, id, enabled, false);
     let parts = PARTS.map(|(name, icon, label)| {
-        let active = c.tool == "place" && c.ghost == Some(samples::part_id(name));
+        let active = c.tool == "place"
+            && c.source
+                .as_ref()
+                .is_some_and(|x| cc_library::own_id(name).as_ref() == Some(&x.0));
         button(&format!("place:{name}"), label, icon, true, active)
     });
     let up = parent(s.session.project(), c.sheet).is_some();
@@ -369,16 +372,16 @@ fn set_tool(s: &mut AppState, tool: &str) {
 }
 /// Starts placing: `id` is a project part id, the name of a built-in part or "Library:Symbol".
 fn pick(s: &mut AppState, id: &str, footprint: Option<String>) {
+    let own = cc_library::own_id(id);
+    let id = own.as_deref().unwrap_or(id);
     let own = PartId::try_from(id.to_string()).ok();
     let own = own.and_then(|k| Some((k, s.session.project().parts.get(&k)?.clone())));
     let found = match own {
         Some(x) => Ok(x),
-        None if id.contains(':') => match cc_library::shared() {
-            Some(index) => index
-                .part(id, footprint.as_deref())
-                .map(|part| (PartId::new(), part)),
-            None => Err("The installed libraries are still being read. Try again soon.".into()),
-        },
+        None if id.contains(':') => {
+            let part = cc_library::shared().part(id, footprint.as_deref());
+            part.map(|part| (PartId::new(), part))
+        }
         None => samples::parts()
             .into_iter()
             .find(|x| x.name == id)

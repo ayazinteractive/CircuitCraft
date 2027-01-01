@@ -11,6 +11,13 @@ list by kind, and **Package, pins** by package and number of pins. The preview s
 Below the preview you choose the footprint. The menu lists the ones that fit; type in it to search all of them.
 **Favorite** keeps a part in the filter **Favorites**.
 
+More than 400 common parts are built in and need nothing else: passives, diodes, transistors, regulators, op-amps, logic,
+interfaces, sensors, memories, microcontrollers, modules, connectors, switches and relays. Search by name, such as
+`ao3400`, or by what it does, such as `npn`, `screw terminal`, `charger` or `usb to serial`. They come first in the list,
+the usual ones before the others. If KiCad is installed, its parts follow.
+
+If nothing matches, **Make a new part** opens the footprint wizard.
+
 Placing a part copies it into the project. The project therefore stays complete on a computer without these libraries,
 and an update of KiCad does not change it.
 
@@ -53,7 +60,17 @@ Your libraries are KiCad files in `Documents/CircuitCraft/Libraries`, so KiCad r
 the old one stays under **Old versions**. **Compare all parts** shows which parts of the project differ from their library
 and can update them. A changed footprint reaches the board with the next **Update PCB**.
 
+> [!IMPORTANT]
+> The pins and lands of the built-in parts were written by hand and compared with a second library, not with every
+> datasheet. Still check
+> the package, pin 1 and the numbers of the pins against the datasheet of the very part you buy. Some makers give a
+> transistor of the same name other pins.
+
 ## Models for the simulation
+
+The built-in resistors, capacitors, inductors, diodes, transistors and op-amps have models. They are our own, made from
+values in the datasheet such as the forward voltage or the on-resistance: good enough to see how a circuit works, not to
+prove its limits. For that, attach the model of the manufacturer.
 
 KiCad's parts often have no SPICE model, and such a part is left out of the simulation. Get the `.lib` or `.mod` file
 from the manufacturer, select the part in the schematic and press **Attach a model…**. For a subcircuit, choose which pin

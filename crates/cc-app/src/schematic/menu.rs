@@ -54,9 +54,7 @@ fn power(ui: &mut Ui, s: &mut AppState) {
             pick(s, name, None);
         }
     }
-    let Some(index) = cc_library::shared() else {
-        return;
-    };
+    let index = cc_library::shared();
     let ids = POWER.map(|n| (n, format!("power:{n}")));
     let known = |id: &str| index.entries.iter().any(|e| e.id == id);
     for (i, (name, id)) in ids.iter().filter(|x| known(&x.1)).enumerate() {

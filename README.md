@@ -20,9 +20,10 @@
 
 ## What it does
 
-- **Libraries:** finds the KiCad libraries installed on your computer. Search for a part, and it is placed with its
-  footprint, its 3D model and, where you attach one, its SPICE model. Draw your own symbols, let the wizard
-  make a footprint from the datasheet's dimensions, and keep both in libraries of your own.
+- **Libraries:** more than 400 common parts are built in: transistors, capacitors, regulators, op-amps, logic, sensors,
+  microcontrollers, USB and screw terminals. With KiCad installed, its libraries are there too. A part is placed with its
+  footprint, its 3D model and, where there is one, its SPICE model. Draw your own symbols, let the wizard make a
+  footprint from the datasheet's dimensions, and keep both in libraries of your own.
 - **Schematic:** sheets inside sheets, one sheet drawn once and used for many channels, buses, parts in several units, design
   variants, signal harnesses, electrical rule checks, and a parts table that copies to and from a spreadsheet.
 - **Simulation:** operating point, transient, AC, DC sweep, noise and FFT on a real

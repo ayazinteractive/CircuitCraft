@@ -487,3 +487,59 @@ fn guide() {
     settle(&mut u);
     u.shot("footprint-wizard");
 }
+/// The parts that come with the program, as somebody without any library sees them.
+#[test]
+#[ignore = "only pictures"]
+fn own_parts() {
+    let mut u = user(vec2(1440.0, 900.0), true);
+    go(&mut u, 0);
+    u.app.action("tool.part");
+    settle(&mut u);
+    u.shot("all");
+    for (i, query) in [
+        "npn",
+        "irlz44n",
+        "capacitor",
+        "screw terminal",
+        "usb-c",
+        "esp32",
+        "lm358",
+        "74hc595",
+        "rp2040",
+        "stm32f103",
+        "ne555",
+        "ams1117-3.3",
+        "push button",
+        "relay",
+        "ss34",
+        "electrolytic",
+        "crystal 4",
+        "pin header 2x05",
+        "potentiometer",
+    ]
+    .iter()
+    .enumerate()
+    {
+        u.app.s.parts.search_for(query);
+        settle(&mut u);
+        u.shot(&query.replace(' ', "-"));
+        u.click_text("Place");
+        let (x, y) = (i as i64 % 5 * 32 - 64, i as i64 / 5 * 26 - 40);
+        let sheet = u.app.s.schematic.sheet;
+        let id = u.app.s.parts.selected.clone().unwrap().id;
+        let at = cc_model::Pt::new(x * 1_270_000, y * 1_270_000);
+        let q = serde_json::json!({"part": id, "at": at, "sheet": sheet});
+        u.app.s.run("schematic.place", q);
+        u.press(Key::Escape);
+    }
+    u.app.s.schematic.fitted = false;
+    settle(&mut u);
+    u.shot("sheet");
+    u.app
+        .s
+        .run("board.update_from_schematic", serde_json::json!({}));
+    go(&mut u, 1);
+    u.shot("board");
+    go(&mut u, 3);
+    u.shot("3d");
+}

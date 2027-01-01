@@ -775,7 +775,7 @@ impl Wizard {
     }
     /// Body outline on the fabrication layer, the same outline clear of the pads on the silkscreen, and the marks of
     /// pin 1: a cut corner on the fabrication layer, on the silkscreen a dot, an open corner or a bar.
-    fn art(&self, f: &mut Footprint, w: f64, h: f64) {
+    pub(crate) fn art(&self, f: &mut Footprint, w: f64, h: f64) {
         let cut = if self.family == Family::Chip {
             0.0
         } else {

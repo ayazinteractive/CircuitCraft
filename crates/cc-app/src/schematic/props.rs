@@ -627,7 +627,9 @@ fn footprint(
         return;
     };
     // The command reads the installed libraries if nobody did yet, which takes seconds.
-    let ready = cc_library::shared().is_some();
+    let part = p.parts.get(&first);
+    let own = part.and_then(|x| x.fields.get("library"));
+    let ready = cc_library::opened().is_some() || own.is_some_and(|l| cc_library::is_own(l));
     if ready && c.fits.as_ref().is_none_or(|x| x.0 != first) {
         let q = json!({"part": first, "limit": 200});
         let found = s.run("library.footprints", q);

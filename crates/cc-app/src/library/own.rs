@@ -198,7 +198,7 @@ pub fn read(s: &mut AppState) {
 fn compare(ctx: &egui::Context, f: &mut Form, p: &std::sync::Arc<Project>) {
     let p = p.clone();
     f.comparing.ask(ctx, move || {
-        let index = cc_library::shared().ok_or("The installed libraries are not ready yet.")?;
+        let index = cc_library::shared();
         let all = own::compare(&p, &index, &Cancel::default());
         let mut all = all.ok_or("Comparing the parts was cancelled.")?;
         all.retain(|c| !c.differences.is_empty());
