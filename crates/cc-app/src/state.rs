@@ -28,8 +28,9 @@ pub struct Work {
     rx: Receiver<(Session, Outcome, usize)>,
 }
 /// In the order of the top bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Workspace {
+    #[default]
     Schematic,
     Pcb,
     Simulate,
@@ -52,6 +53,9 @@ pub struct AppState {
     pub board: cc_canvas::board::State,
     pub sim: crate::simulate::Sim,
     pub chat: crate::chat::Chat,
+    pub pointer: crate::pointer::Pointer,
+    /// The workspace on the screen.
+    pub here: Workspace,
     pub board3d: cc_canvas::board3d::State,
     pub library: crate::library::Library,
     pub parts: crate::parts_panel::PartsPanel,
@@ -215,6 +219,8 @@ impl AppState {
             board: Default::default(),
             sim: Default::default(),
             chat: Default::default(),
+            pointer: Default::default(),
+            here: Default::default(),
             board3d: Default::default(),
             library: Default::default(),
             parts: Default::default(),

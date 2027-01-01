@@ -36,7 +36,7 @@ of this too, with the same commands.
 | Autorouting | Whole board, selected nets or selected area; cancellable, a single undo step | Automatic placement (only rough clustering) |
 | Output | Gerber X2, Excellon, BOM, pick-and-place, PDF, `.kicad_pcb` | ODB++, IPC-2581 |
 | 3D | Board, copper, mask, silkscreen and box bodies | STEP bodies; for those the board is opened in SolidCraft |
-| Agent | MCP (stdio + loopback HTTP), ACP chat panel | Our own model service or account |
+| Agent | MCP (stdio + loopback HTTP), ACP chat panel, services with the user's API key | Our own model service or account |
 
 Out of scope, and not to be added unless someone asks: plugin system, web/wasm build, cloud sync, accounts,
 usage statistics, theme editor, 3D mouse, scripting language.
@@ -210,6 +210,8 @@ single undo step.
 These are two separate things, and they point in opposite directions:
 
 - **We are the MCP server.** The agent calls CircuitCraft's tools.
+- **We are also an ACP agent.** For a service with an API key the agent is our own, `circuitcraft-cli agent` (`cc-llm`), so it
+  passes the same gate. It has the MCP tools and nothing else.
 - **We are the ACP client.** The application starts an agent that the user has already installed, such as Claude Code, Codex
   or OpenCode, as a child process, shows the chat in the panel and gives the session its own MCP server.
 
@@ -246,11 +248,13 @@ Rule: **an agent can do everything a human can do.** A test verifies that every 
 - `cc-agent` speaks the protocol itself, version 1, without a crate. File system and terminal capabilities are not advertised.
 - Agent discovery: `claude-agent-acp`, `codex-acp`, `opencode acp`. If one is not installed, the install command is shown; it
   is not installed.
-- We hold no credentials. If sign-in is needed, the agent's own method is shown.
+- We hold no credentials of an agent. If sign-in is needed, its own method is shown. The key of a service is in the system's
+  keychain, and goes only to our agent and only to the address of that service.
+- Before a change the assistant's pointer goes to its place (`cc-app/src/pointer.rs`), at most 1.8 s for one request.
 - **The permission gate** is ours, not the agent's: *Ask first* / *Make edits* (default) / *Do everything*. In plan mode no
   change is made. Overwriting and discarding unsaved changes always ask, except in *Do everything*.
 - Each user message is a single undo step.
-- Buttons to attach the selection and the view: "selected net", "this image".
+- Each message says what is open and selected. Buttons attach findings and pictures.
 - No process starts while the panel is closed.
 
 ## 9. Simulation

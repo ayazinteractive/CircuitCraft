@@ -26,6 +26,7 @@ other than `cc-look`, `cc-ui`, `cc-canvas` and `cc-app` may depend on `egui`. `t
 | 5 | `cc-engine` | Session, command registry, undo/redo, long jobs |
 | 6 | `cc-mcp` | MCP tools, bridge to the application |
 | 6 | `cc-agent` | ACP client, permission gate, chat state (no UI) |
+| 7 | `cc-llm` | Services with an API key: keychain, three wire formats, our own ACP agent |
 | 6 | `cc-look` | `Tokens`, `EdaTokens`, icons, fonts, text catalog |
 | 7 | `cc-ui` | Shared components on `egui`: ribbon, tree, panel, form, menu, command search, chat |
 | 7 | `cc-canvas` | Schematic, PCB, plot and 3D drawing; hit testing |

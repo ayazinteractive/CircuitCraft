@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cc-llm.workspace = true
 cc-mcp.workspace = true
 cc-engine.workspace = true
 cc-model.workspace = true

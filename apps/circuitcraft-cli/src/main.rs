@@ -10,6 +10,15 @@ fn run() -> Result<(), String> {
     let mut session = Session::new(cc_model::Project::default());
     match args[..] {
         ["mcp", ref rest @ ..] => mcp(session, rest),
+        // The app starts this one for the services that take a key.
+        ["agent", service, url, model] => cc_llm::serve(
+            service,
+            cc_llm::Choice {
+                url: url.into(),
+                model: model.into(),
+                ..Default::default()
+            },
+        ),
         ["commands"] => {
             for c in cc_engine::commands() {
                 println!("{}\t{}", c.id, c.label);

@@ -34,6 +34,9 @@ pub struct AgentKind {
     pub name: &'static str,
     pub program: &'static str,
     pub args: &'static [&'static str],
+    /// Arguments after those, and variables only this process gets.
+    pub more: Vec<String>,
+    pub env: Vec<(&'static str, String)>,
     /// The command that installs it. We show it and never run it.
     pub install: &'static str,
     /// The command that signs in when the agent itself offers no way.
@@ -55,7 +58,7 @@ fn find(folders: &[PathBuf]) -> Vec<AgentKind> {
             ..Default::default()
         },
         AgentKind {
-            name: "Codex",
+            name: "ChatGPT (Codex)",
             program: "codex-acp",
             install: "npm install -g @agentclientprotocol/codex-acp",
             login: "codex login",
@@ -121,20 +124,27 @@ pub(crate) fn folders() -> Vec<PathBuf> {
             add(home.join(d));
         }
         // Every Node version has programs of its own; the newest comes first.
+        let places = [
+            (".nvm/versions/node", "bin"),
+            (".local/share/fnm/node-versions", "installation/bin"),
+            (
+                "Library/Application Support/fnm/node-versions",
+                "installation/bin",
+            ),
+            (".local/share/mise/installs/node", "bin"),
+        ];
         let number = |p: &PathBuf| -> Vec<u32> {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
             let parts = name.trim_start_matches('v').split('.');
             parts.filter_map(|n| n.parse().ok()).collect()
         };
-        let all = std::fs::read_dir(home.join(".nvm/versions/node"));
-        let mut all: Vec<PathBuf> = all
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        all.sort_by_key(|p| std::cmp::Reverse(number(p)));
-        all.into_iter().for_each(|p| add(p.join("bin")));
+        for (place, bin) in places {
+            let all = std::fs::read_dir(home.join(place));
+            let all = all.into_iter().flatten().flatten();
+            let mut all: Vec<PathBuf> = all.map(|e| e.path()).collect();
+            all.sort_by_key(|p| std::cmp::Reverse(number(p)));
+            all.into_iter().for_each(|p| add(p.join(bin)));
+        }
     }
     add("/opt/homebrew/bin".into());
     add("/usr/local/bin".into());
@@ -156,7 +166,7 @@ mod tests {
         }
         let found = find(&[dir.join("no"), dir.clone()]);
         let there: Vec<_> = found.iter().filter(|a| a.path.is_some()).collect();
-        assert_eq!((there.len(), there[0].name), (1, "Codex"));
+        assert_eq!((there.len(), there[0].name), (1, "ChatGPT (Codex)"));
         assert!(
             found
                 .iter()

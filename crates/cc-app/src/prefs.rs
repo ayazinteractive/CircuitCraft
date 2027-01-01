@@ -45,6 +45,11 @@ pub struct Prefs {
     pub maximized: bool,
     /// Index into the assistant's permission modes.
     pub permission: usize,
+    /// Index into the speeds of the assistant's pointer, and whether the view goes along with it.
+    pub pointer: usize,
+    pub follow_agent: bool,
+    /// The services with an API key that the user has set up, by name. The keys are in the system's keychain.
+    pub services: std::collections::BTreeMap<String, cc_llm::Choice>,
     pub schematic_grid: bool,
     pub board_grid: bool,
     /// Push other tracks aside while routing by hand.
@@ -91,6 +96,9 @@ impl Default for Prefs {
             size: None,
             maximized: false,
             permission: 1,
+            pointer: 2,
+            follow_agent: true,
+            services: Default::default(),
             schematic_grid: true,
             board_grid: true,
             push: true,
@@ -122,6 +130,9 @@ impl Prefs {
         // The careful one, not the usual one.
         if self.permission >= crate::chat::MODES.len() {
             self.permission = 0;
+        }
+        if self.pointer >= crate::pointer::SPEEDS.len() {
+            self.pointer = 2;
         }
         if self.mask >= cc_canvas::board3d::MASKS.len() {
             self.mask = 0;

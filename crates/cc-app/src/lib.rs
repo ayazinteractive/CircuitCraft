@@ -7,6 +7,7 @@ mod panel;
 pub mod parts_panel;
 pub mod pcb;
 mod pick;
+mod pointer;
 pub mod prefs;
 pub mod schematic;
 pub mod shell;

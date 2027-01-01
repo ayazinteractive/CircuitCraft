@@ -92,6 +92,9 @@ An LED with its resistor, from an empty sheet to files. It uses built-in parts o
 
 ![The finished first circuit](images/first-circuit.png)
 
+The program has a short tour: **Show the tour** in the search. If text is too small, change **Text size** under
+**Preferences**, **General**. There, **Export…** and **Import…** take your settings to another computer.
+
 Save with `Cmd+S`. The first time you choose a name and a place; the project is a folder with that name.
 
 Next: [Schematic](schematic.md) · [Board](board.md) · [Back to the guide](README.md)

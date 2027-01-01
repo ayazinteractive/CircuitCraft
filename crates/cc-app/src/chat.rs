@@ -1,5 +1,7 @@
 //! The assistant panel: one agent, one conversation per project, and the gate its tool calls go through.
-use crate::state::{AppState, Done};
+mod service;
+use crate::pointer;
+use crate::state::{AppState, Done, Workspace};
 use cc_agent::client::{Attachment, Setting, SignIn};
 use cc_agent::gate::{self, Mode, Verdict};
 use cc_agent::{Call, Client, ClientEvent, Entry, PermissionOption};
@@ -17,8 +19,7 @@ pub const MODES: [(&str, Mode); 3] = [
     ("Do everything", Mode::DoEverything),
 ];
 /// What the user can attach to a message.
-const ATTACH: [&str; 4] = [
-    "Selection",
+const ATTACH: [&str; 3] = [
     "ERC and DRC findings",
     "Picture of the sheet",
     "Picture of the board",
@@ -64,9 +65,14 @@ pub struct Chat {
     signing_in: bool,
     settings: Vec<Setting>,
     show_settings: bool,
+    /// The service being set up, and the one whose key the keychain is asked for.
+    form: Option<service::Form>,
+    waiting: Option<(usize, service::Waiting)>,
     commands: Vec<(String, String)>,
     usage: String,
     attached: Vec<Attachment>,
+    /// What is open and selected as the message is sent.
+    screen: String,
     /// The last message, to send it again after a failure.
     last: Option<(String, Vec<Attachment>)>,
     failed: bool,
@@ -99,6 +105,17 @@ struct Kept {
     agent: String,
     session: Option<String>,
     entries: Vec<Entry>,
+}
+/// Our program for agents. It is beside this one.
+fn program() -> PathBuf {
+    let name = format!("circuitcraft-cli{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe().map_or(name.clone().into(), |p| p.with_file_name(name))
+}
+/// The agents on this computer, and the services with a key.
+fn look() -> Vec<cc_agent::AgentKind> {
+    let mut all = cc_agent::discover();
+    all.extend(service::agents());
+    all
 }
 /// A batch gets the verdict of its strictest step. An unknown command does not run anyway.
 fn verdict(mode: Mode, planning: bool, cmds: &[(String, serde_json::Value)]) -> Verdict {
@@ -142,7 +159,7 @@ fn requested(r: &Request) -> String {
     let all = r.commands.iter().map(|(id, p)| format!("{id} {p}"));
     cc_agent::client::visible(&all.collect::<Vec<_>>().join("\n"))
 }
-fn label(id: &str) -> &str {
+pub(crate) fn label(id: &str) -> &str {
     let found = cc_engine::commands().iter().find(|c| c.id == id);
     found.map_or(id, |c| c.label)
 }
@@ -244,7 +261,11 @@ impl Chat {
         self.first += self.entries.len();
         self.entries.clear();
     }
-    fn name(&self) -> &'static str {
+    /// The agent works on a message.
+    pub(crate) fn working(&self) -> bool {
+        self.busy
+    }
+    pub(crate) fn name(&self) -> &'static str {
         let agents = self.agents.as_deref().unwrap_or_default();
         let agent = self.agent.and_then(|i| agents.get(i));
         agent.map_or("the agent", |a| a.name)
@@ -284,16 +305,16 @@ impl Chat {
     }
     /// Called only when the user picks an agent.
     fn connect(&mut self, i: usize, dir: &Path, ctx: &egui::Context) {
-        let cli = std::env::current_exe()
-            .map(|p| p.with_file_name(format!("circuitcraft-cli{}", std::env::consts::EXE_SUFFIX)));
-        match cli {
-            Ok(cli) if cli.exists() => self.connect_with(i, dir, &cli, ctx),
-            Ok(cli) => self.note(format!(
-                "{} is missing. Reinstall or rebuild CircuitCraft.",
-                cli.display()
-            )),
-            Err(e) => self.note(format!("Could not find the CircuitCraft program: {e}")),
+        let agent = self.agents.as_ref().and_then(|a| a.get(i));
+        let own = agent.filter(|a| service::of(a.name).is_some());
+        let cli = own.and_then(|a| a.path.clone()).unwrap_or_else(program);
+        if cli.exists() {
+            return self.connect_with(i, dir, &cli, ctx);
         }
+        self.note(format!(
+            "{} is missing. Reinstall or rebuild CircuitCraft.",
+            cli.display()
+        ));
     }
     fn connect_with(&mut self, i: usize, dir: &Path, cli: &Path, ctx: &egui::Context) {
         let Some(agent) = self.agents.as_ref().and_then(|a| a.get(i)).cloned() else {
@@ -347,6 +368,12 @@ impl Chat {
             with.push(Attachment::Text {
                 name: "Note".into(),
                 text: "The user has undone all changes your last answer made to the project. Files it wrote are still there.".into(),
+            });
+        }
+        if !self.screen.is_empty() {
+            with.push(Attachment::Text {
+                name: "Screen".into(),
+                text: std::mem::take(&mut self.screen),
             });
         }
         let sent = match &mut self.client {
@@ -437,7 +464,7 @@ fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
 }
 /// Is there an agent to ask? For buttons that lead here.
 pub fn installed(s: &mut AppState) -> bool {
-    let agents = s.chat.agents.get_or_insert_with(cc_agent::discover);
+    let agents = s.chat.agents.get_or_insert_with(look);
     agents.iter().any(|a| a.path.is_some())
 }
 /// Opens the panel with a finding attached and a question the user can change and send.
@@ -466,19 +493,67 @@ pub fn ask_menu(row: &egui::Response, s: &mut AppState, finding: &str) {
         }
     });
 }
+fn selected(s: &AppState) -> &[cc_model::Item] {
+    match s.here {
+        Workspace::Schematic => &s.schematic.selected,
+        Workspace::Pcb => &s.board.selected,
+        _ => &[],
+    }
+}
+/// What is open and selected, for a line in the panel and for the agent.
+fn screen(s: &AppState) -> (String, String) {
+    let p = s.session.project();
+    let (mut short, mut long) = match s.here {
+        Workspace::Schematic => {
+            let sheet = p.sheets.get(&s.schematic.sheet).map_or("", |x| &x.name);
+            (
+                format!("sheet {sheet}"),
+                format!("the schematic editor with the sheet {}", json!(sheet)),
+            )
+        }
+        Workspace::Pcb => ("board".to_owned(), "the board editor".to_owned()),
+        Workspace::Simulate => ("simulation".to_owned(), "the simulation".to_owned()),
+        Workspace::View3d => ("3D view".to_owned(), "the 3D view of the board".to_owned()),
+        Workspace::Library => ("library".to_owned(), "the library".to_owned()),
+    };
+    long.insert_str(0, "Open: ");
+    let picked = selection(s);
+    if !picked.is_empty() {
+        let names: Vec<&str> = selected(s)
+            .iter()
+            .filter_map(|i| designator(p, i))
+            .take(4)
+            .collect();
+        let count = selected(s).len();
+        let names = match names.len() {
+            0 => format!("{count} selected"),
+            n if n < count => format!("{} and {} more", names.join(", "), count - n),
+            _ => names.join(", "),
+        };
+        short += &format!(" · {names}");
+        long += &format!("\nSelected, which is what \"this\" means:\n{picked}");
+    }
+    (short, long)
+}
+fn designator<'a>(p: &'a Project, item: &cc_model::Item) -> Option<&'a str> {
+    match item {
+        cc_model::Item::Symbol(sheet, id) => {
+            p.sheets.get(sheet)?.symbols.get(id).map(|x| &*x.designator)
+        }
+        cc_model::Item::Footprint(id) | cc_model::Item::Pad(id, _) => {
+            p.board.as_ref()?.footprints.get(id).map(|x| &*x.designator)
+        }
+        _ => None,
+    }
+}
 /// The selected things by the names that commands take.
 fn selection(s: &AppState) -> String {
     let p: &Project = s.session.project();
     let mut out = Vec::new();
-    for item in s.schematic.selected.iter().chain(&s.board.selected) {
+    for item in selected(s) {
         let mut line = json!(item);
-        let names = json!({"ref": match item {
-            cc_model::Item::Symbol(sheet, id) => p.sheets.get(sheet).and_then(|s| s.symbols.get(id)).map(|x| x.designator.clone()),
-            cc_model::Item::Footprint(id) | cc_model::Item::Pad(id, _) => p.board.as_ref().and_then(|b| b.footprints.get(id)).map(|x| x.designator.clone()),
-            _ => None,
-        }});
-        if !names["ref"].is_null() {
-            line = json!({"designator": names["ref"], "item": line});
+        if let Some(name) = designator(p, item) {
+            line = json!({"designator": name, "item": line});
         }
         out.push(line.to_string());
         if out.len() == 200 {
@@ -509,11 +584,7 @@ fn attach(s: &mut AppState, what: usize) {
         text,
     };
     let made = match what {
-        0 => match selection(s) {
-            t if t.is_empty() => Err("Nothing is selected.".into()),
-            t => Ok(text(t)),
-        },
-        1 => {
+        0 => {
             let mut copy = s.session.clone();
             let mut out = String::new();
             for id in ["erc.run", "drc.run"] {
@@ -525,7 +596,7 @@ fn attach(s: &mut AppState, what: usize) {
             }
             Ok(text(out))
         }
-        2 => picture("schematic").map_err(|e| e.message),
+        1 => picture("schematic").map_err(|e| e.message),
         _ => picture("board").map_err(|e| e.message),
     };
     match made {
@@ -539,14 +610,17 @@ fn attach(s: &mut AppState, what: usize) {
 /// Called every frame, even while the panel is closed.
 pub fn poll(ctx: &egui::Context, s: &mut AppState) {
     follow(s);
+    if let Some((i, key)) = service::poll(&mut s.chat, &s.prefs) {
+        start(ctx, s, i, Some(key));
+    }
     let (now, by_agent) = (s.session.project().clone(), s.in_turn());
     if s.chat.busy {
         let before = s.chat.before.get_or_insert_with(|| now.clone());
         s.chat.mixed |= !by_agent && !Arc::ptr_eq(before, &now);
     }
-    tools(s);
+    tools(ctx, s);
     // A tool call that is still running belongs to the turn that started it.
-    if !s.chat.busy && s.work.is_none() {
+    if !s.chat.busy && s.work.is_none() && !s.pointer.busy() {
         s.end_turn();
         // Offered only if one step brings back exactly what was there before the answer.
         if let Some(before) = s.chat.before.take()
@@ -565,6 +639,7 @@ pub fn poll(ctx: &egui::Context, s: &mut AppState) {
     let Some(client) = &mut chat.client else {
         return;
     };
+    let mut refused = None;
     for event in client.poll() {
         match event {
             ClientEvent::Ready { resumed } => {
@@ -631,6 +706,9 @@ pub fn poll(ctx: &egui::Context, s: &mut AppState) {
                 }
                 chat.save();
             }
+            ClientEvent::NeedsLogin { why, .. } if service::of(chat.name()).is_some() => {
+                refused = Some(why);
+            }
             ClientEvent::NeedsLogin { why, methods } => {
                 chat.signing_in = false;
                 chat.open = true;
@@ -645,6 +723,13 @@ pub fn poll(ctx: &egui::Context, s: &mut AppState) {
                 chat.save();
             }
         }
+    }
+    if let Some(why) = refused
+        && let (Some(i), Some(x)) = (chat.agent, service::of(chat.name()))
+    {
+        chat.disconnect();
+        chat.open = true;
+        service::open(chat, &s.prefs, i, x, Some(why));
     }
     chat.trim();
     let pause = if chat.busy { 100 } else { 500 };
@@ -684,7 +769,7 @@ fn follow(s: &mut AppState) {
             chat.undone = None;
             let kept = new.map(|p| chat.load(&p)).unwrap_or_default();
             if chat.client.is_none() && !kept.agent.is_empty() {
-                let agents = chat.agents.get_or_insert_with(cc_agent::discover);
+                let agents = chat.agents.get_or_insert_with(look);
                 chat.agent = agents.iter().position(|a| a.name == kept.agent);
                 chat.session = kept.session;
             }
@@ -703,7 +788,7 @@ fn follow(s: &mut AppState) {
     }
 }
 /// Passes the agent's tool call through the permission gate.
-fn tools(s: &mut AppState) {
+fn tools(ctx: &egui::Context, s: &mut AppState) {
     if let (Some(w), Some(c)) = (&s.work, &s.chat.running)
         && c.is_cancelled()
         && matches!(w.done(), Done::Agent(_))
@@ -714,8 +799,16 @@ fn tools(s: &mut AppState) {
     if s.chat.asking.as_ref().is_some_and(gone) {
         s.chat.asking = None;
     }
+    if let Some(r) = pointer::step(ctx, s) {
+        carry_out(s, r);
+    }
+    if (s.chat.stopping || s.chat.server.is_none())
+        && let Some(r) = s.pointer.stop()
+    {
+        r.refuse(STOPPED);
+    }
     loop {
-        let waits = s.work.is_some() || s.chat.asking.is_some();
+        let waits = s.work.is_some() || s.chat.asking.is_some() || s.pointer.busy();
         if waits && !s.chat.stopping {
             return;
         }
@@ -734,7 +827,7 @@ fn tools(s: &mut AppState) {
             .get(s.prefs.permission)
             .map_or(Mode::AskFirst, |m| m.1);
         match verdict(mode, s.chat.planning, &request.commands) {
-            Verdict::Allow => launch(s, request),
+            Verdict::Allow => launch(ctx, s, request),
             Verdict::Refuse => {
                 let what = names(&request);
                 s.chat.note(format!(
@@ -768,7 +861,15 @@ fn names(r: &Request) -> String {
     };
     all.join(", ") + &more
 }
-fn launch(s: &mut AppState, request: Request) {
+fn launch(ctx: &egui::Context, s: &mut AppState, request: Request) {
+    if let Some(r) = pointer::start(ctx, s, request) {
+        carry_out(s, r);
+    }
+}
+fn carry_out(s: &mut AppState, request: Request) {
+    if request.cancel.is_cancelled() {
+        return;
+    }
     // The project may have been saved elsewhere since the agent started.
     let roots = s.chat.root.iter().chain(&s.path).cloned().collect();
     let access = Access {
@@ -853,7 +954,7 @@ fn ask(ui: &mut egui::Ui, s: &mut AppState) {
         answered(ui);
     }
     match (answer, answer.and_then(|_| s.chat.asking.take())) {
-        (Some(true), Some(r)) => launch(s, r),
+        (Some(true), Some(r)) => launch(ui.ctx(), s, r),
         (_, Some(r)) => {
             s.chat.note(format!("You denied: {what}"));
             r.refuse("The user denied this request");
@@ -990,6 +1091,11 @@ fn login(ui: &mut egui::Ui, chat: &mut Chat) -> Option<Event> {
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let names = MODES.map(|m| m.0);
     cc_ui::dock::title(ui, "Assistant", None);
+    service::show(ui, &mut s.chat, &mut s.prefs);
+    if s.chat.form.is_some() {
+        return;
+    }
+    let (sees, _) = screen(s);
     let chat = &mut s.chat;
     let mut set = None;
     egui::Frame::NONE
@@ -1008,10 +1114,21 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
                 }
             }
         });
-    if let (Some((id, value)), Some(c)) = (set, &mut chat.client)
-        && let Err(e) = c.set(&id, &value)
-    {
-        chat.note(e.to_string());
+    if let (Some((id, value)), Some(c)) = (set, &mut chat.client) {
+        match c.set(&id, &value) {
+            Ok(()) => {
+                // Our own agent forgets it with its process.
+                if let Some(x) = s
+                    .prefs
+                    .services
+                    .get_mut(chat.name())
+                    .filter(|_| id == "model")
+                {
+                    x.model = value;
+                }
+            }
+            Err(e) => chat.note(e.to_string()),
+        }
     }
     let mut event = login(ui, chat);
     // One question at a time, so that none moves under the pointer.
@@ -1021,22 +1138,25 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         permission(ui, &mut s.chat);
     }
     let chat = &mut s.chat;
-    let agents = chat.agents.get_or_insert_with(cc_agent::discover);
+    let agents = chat.agents.get_or_insert_with(look);
     let agents: Vec<cc_ui::chat::Agent> = agents
         .iter()
         .map(|a| cc_ui::chat::Agent {
             name: a.name,
             install: a.path.is_none().then_some(a.install),
+            service: service::of(a.name).is_some(),
+            set_up: s.prefs.services.contains_key(a.name),
         })
         .collect();
-    let any = agents.iter().any(|a| a.install.is_none());
+    let any = agents.iter().any(|a| a.install.is_none() && !a.service);
     let connected = chat.client.is_some();
     let status = match () {
+        () if chat.waiting.is_some() => "Waiting for the keychain…",
         () if !connected && any => {
-            "Connect an agent that is installed on this computer. It works with your own account."
+            "These use the account you are signed in with on this computer, such as a Claude or ChatGPT subscription."
         }
         () if !connected => {
-            "The assistant is a coding agent that you install yourself. None was found on this computer."
+            "To use a Claude or ChatGPT subscription, install its agent. None was found on this computer."
         }
         () if chat.login.is_some() => "Sign-in needed",
         () if !chat.ready => "Connecting…",
@@ -1081,6 +1201,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         commands: &chat.commands,
         attached: &attached,
         attach: &ATTACH,
+        screen: &sees,
         busy: chat.busy,
         stopping: chat.stopping,
     };
@@ -1090,6 +1211,22 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     }
 }
 fn connect(ctx: &egui::Context, s: &mut AppState, i: usize) {
+    let agents = s.chat.agents.as_deref().unwrap_or_default();
+    match agents.get(i).and_then(|a| service::of(a.name)) {
+        Some(x) => service::pick(&mut s.chat, &s.prefs, i, x, ctx),
+        None => start(ctx, s, i, None),
+    }
+}
+/// Starts the agent; a service needs its key.
+fn start(ctx: &egui::Context, s: &mut AppState, i: usize, key: Option<String>) {
+    if let Some(key) = key
+        && let Some(a) = s.chat.agents.as_mut().and_then(|a| a.get_mut(i))
+    {
+        let choice = s.prefs.services.get(a.name).cloned().unwrap_or_default();
+        let url = service::of(a.name).map_or("", |x| service::address(x, &choice));
+        a.more = vec!["agent".into(), a.name.into(), url.into(), choice.model];
+        a.env = vec![(cc_llm::KEY_ENV, key)];
+    }
     match s.path.clone().or_else(crate::state::projects_dir) {
         Some(dir) => s.chat.connect(i, &dir, ctx),
         None => s
@@ -1104,7 +1241,13 @@ fn act(ctx: &egui::Context, s: &mut AppState, event: Event) {
     chat.undone.take_if(|was| Arc::ptr_eq(was, project));
     match event {
         Event::Connect(i) => connect(ctx, s, i),
-        Event::Look => chat.agents = Some(cc_agent::discover()),
+        Event::SetUp(i) => {
+            let agents = chat.agents.as_deref().unwrap_or_default();
+            if let Some(x) = agents.get(i).and_then(|a| service::of(a.name)) {
+                service::open(chat, &s.prefs, i, x, None);
+            }
+        }
+        Event::Look => chat.agents = Some(look()),
         Event::Disconnect => {
             chat.disconnect();
             chat.save();
@@ -1123,6 +1266,8 @@ fn act(ctx: &egui::Context, s: &mut AppState, event: Event) {
         Event::Settings => chat.show_settings = !chat.show_settings,
         Event::Send => {
             s.end_turn();
+            s.pointer.away = false;
+            s.chat.screen = screen(s).1;
             s.chat.send();
         }
         Event::Retry => {
@@ -1172,6 +1317,27 @@ fn act(ctx: &egui::Context, s: &mut AppState, event: Event) {
                 chat.permissions.clear();
             }
         }
+    }
+}
+#[cfg(test)]
+pub fn only_services(cli: &Path) -> Vec<cc_agent::AgentKind> {
+    let path = Some(cli.to_owned());
+    let all = service::agents();
+    all.map(|a| cc_agent::AgentKind {
+        path: path.clone(),
+        ..a
+    })
+    .collect()
+}
+#[cfg(test)]
+pub fn open_form(s: &mut AppState, at: usize) {
+    s.chat.form = None;
+    service::open(&mut s.chat, &s.prefs, at, &cc_llm::SERVICES[at], None);
+}
+#[cfg(test)]
+impl Chat {
+    pub fn is_ready(&self) -> bool {
+        self.ready
     }
 }
 /// A request that waits for an answer, for the pictures.

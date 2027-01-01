@@ -6,7 +6,7 @@ two ways, and they are independent of each other.
 | | The assistant panel | An MCP client |
 |---|---|---|
 | Works on | The project that is open in the window; you watch | Its own copy in memory; it opens and saves files |
-| Agent | A coding agent installed on your computer | Any program that speaks MCP |
+| Agent | Your Claude or ChatGPT subscription, or a service with an API key | Any program that speaks MCP |
 | Limits | The permission you choose in the panel | The folders you allow, and the settings of your client |
 
 Read what an agent made as you would read a colleague's work. It can be confident and wrong. The checks of the program
@@ -15,16 +15,47 @@ do not find a wrong pin or an unsuitable part.
 ## The assistant panel
 
 > [!NOTE]
-> This panel has been tested with a simulated agent, not yet with a real one.
+> This panel has been tested with a simulated agent and a simulated service, not yet with real ones.
 
-1. Press `Cmd+J`. The panel lists the agents that are installed, and the command that installs each of the others. It
-   knows Claude, Codex, Gemini and OpenCode.
-2. Press **Connect** beside one. If it needs you to sign in, the panel says how.
-3. Set **Permission**.
-4. Write what you want, and press `Enter`. `Shift`+`Enter` starts a new line.
+1. Press `Cmd+J` and press **Connect** beside what you want to use; see below.
+2. Set **Permission**.
+3. Write what you want, and press `Enter`. `Shift`+`Enter` starts a new line.
 
-The plus sign attaches the selection, the findings of the checks, or a picture of the sheet or the board. A right-click on
-a finding offers **Ask about this**. **Stop** ends an answer, and **Undo the changes of this answer** takes back what it
+### With a subscription
+
+A subscription such as Claude or ChatGPT works through the agent of its maker, which you install once. The panel lists the
+agents it finds, Claude, ChatGPT (Codex), Gemini and OpenCode, and shows the command that installs the others. If one needs
+you to sign in, the panel says how.
+
+### With an API key
+
+The panel offers the APIs of Claude, OpenAI, Gemini, OpenRouter, DeepSeek, Mistral and xAI. **Get a key** opens the page of
+the service. Enter the key and press **Connect**. The service bills its use to your account, apart from a subscription.
+
+Ollama and LM Studio run models on your own computer and need no key. **Another service** takes the address of anything
+that understands OpenAI's Chat Completions. A small model often cannot draw a circuit.
+
+The button with the sliders at the top of the conversation shows the **Model**. The key is kept in the keychain of your
+system: not in the project, and not in the preferences. To change or remove it, disconnect and press the sliders beside
+the service; there is **Forget the key**. A service forgets the conversation when it is disconnected; the panel still shows it.
+
+### What it sees
+
+With each message goes what is open and what is selected, so you can select a part and write "make this 10k". The line
+above the message shows it. The plus sign also attaches the findings of the checks, or a picture of the sheet or the board.
+A right-click on a finding offers **Ask about this**.
+
+### Its pointer
+
+A violet pointer with the name of the assistant goes to the place of each change and presses there, then the change is
+made. The view goes along, to another sheet or to the board, until you open another workspace yourself.
+
+![The pointer of the assistant on the sheet](images/assistant-pointer.png)
+
+**Preferences**, **Assistant** has its speed, **Its pointer**, and **Show the place it works on**.
+
+### While it works
+ **Stop** ends an answer, and **Undo the changes of this answer** takes back what it
 changed in the project.
 
 ### Permission
@@ -40,8 +71,8 @@ changed in the project.
 A request shows the command as it will run, with its values. Read it before you press **Allow once**.
 
 These settings rule the tools of CircuitCraft. Many agents have tools of their own for files and the terminal, and those
-follow the settings of the agent, not these. The agent talks to its own service with your account; CircuitCraft itself
-sends nothing.
+follow the settings of the agent, not these. With an API key there are only the tools of CircuitCraft. Your messages and what
+the assistant reads of the project go to the service you connected; otherwise CircuitCraft sends nothing.
 
 ## Any agent over MCP
 

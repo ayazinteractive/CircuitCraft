@@ -951,6 +951,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         l.active = at.is_some_and(|q| canvas.contains(q));
     }
     let sheet = s.schematic.sheet;
+    s.pointer.canvas[0] = Some(canvas);
     for e in cc_canvas::schematic::show(ui, &p, sheet, &mut s.schematic) {
         handle(s, sheet, e);
     }

@@ -343,6 +343,8 @@ impl Client {
         let mut command = Command::new(program);
         command
             .args(agent.args)
+            .args(&agent.more)
+            .envs(agent.env.iter().map(|(k, v)| (k, v)))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

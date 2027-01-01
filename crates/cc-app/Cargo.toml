@@ -17,6 +17,7 @@ cc-engine.workspace = true
 cc-fab.workspace = true
 cc-spice.workspace = true
 cc-agent.workspace = true
+cc-llm.workspace = true
 cc-look.workspace = true
 cc-ui.workspace = true
 cc-canvas.workspace = true

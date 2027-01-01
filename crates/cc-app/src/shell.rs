@@ -592,6 +592,7 @@ impl App {
         }
         if self.workspace != before {
             self.tab = 0;
+            self.s.pointer.away = true;
         }
         line(ui);
         let tabs = self.tabs(self.workspace);
@@ -984,7 +985,9 @@ impl App {
         }
         self.s.poll_work();
         self.s.libraries.poll();
+        self.s.here = Workspace::ALL[self.workspace.min(LIBRARY)];
         chat::poll(&ctx, &mut self.s);
+        self.s.pointer.canvas = Default::default();
         pcb::poll(&ctx, &mut self.s);
         self.guard_close(&ctx);
         self.yields = self.makes_room(ctx.content_rect().width());
@@ -1019,6 +1022,7 @@ impl App {
             self.s.fail(e);
         }
         self.show_tour(&ctx);
+        crate::pointer::paint(&ctx, &self.s);
         self.toast(&ctx);
         self.comfort(&ctx);
         self.focus(&ctx);
@@ -1125,6 +1129,8 @@ mod channels;
 mod drive;
 #[cfg(test)]
 mod far;
+#[cfg(test)]
+mod helper;
 #[cfg(test)]
 mod look;
 #[cfg(test)]

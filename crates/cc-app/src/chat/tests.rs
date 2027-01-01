@@ -722,16 +722,15 @@ fn a_finding_waits_in_the_message_until_the_user_sends_it() {
     }
     assert_eq!(d.s.notice, None);
     let all = &d.s.chat.attached;
-    assert_eq!(all.len(), 5);
-    assert!(matches!(&all[1], Attachment::Text { text, .. } if text.contains("designator")));
+    assert_eq!(all.len(), 4);
     assert!(
-        matches!(&all[2], Attachment::Text { text, .. } if text.contains("DRC") || text.contains("rules"))
+        matches!(&all[1], Attachment::Text { text, .. } if text.contains("DRC") || text.contains("rules"))
     );
-    assert!(matches!(&all[4], Attachment::Png { base64, .. } if base64.starts_with("iVBOR")));
+    assert!(matches!(&all[3], Attachment::Png { base64, .. } if base64.starts_with("iVBOR")));
     act(&d.ctx, &mut d.s, Event::Detach(0));
     d.connect();
     act(&d.ctx, &mut d.s, Event::Send);
-    let shown = matches!(&d.s.chat.entries[0], Entry::User(t) if t.contains("Attached: Selection"));
+    let shown = matches!(&d.s.chat.entries[0], Entry::User(t) if t.contains("Attached: ERC"));
     assert!(shown && d.s.chat.attached.is_empty());
 }
 /// `CC_CHAT=<folder>` writes every state of the panel as a picture, dark and light.
@@ -895,4 +894,54 @@ fn every_state_of_the_panel_fits() {
             }
         }
     }
+}
+
+/// A service needs its key once, the keychain keeps it, and a refused key leads back to the form.
+#[test]
+fn a_service_is_set_up_once() {
+    let mut d = Desk::new("service");
+    d.s.chat.agents = Some(service::agents().collect());
+    let (at, s) = (0, &cc_llm::SERVICES[0]);
+    act(&d.ctx, &mut d.s, Event::Connect(at));
+    assert!(d.s.chat.form.is_some() && d.s.chat.client.is_none());
+    d.s.chat.form = None;
+    // Set up before: no form, and the key goes only to the process.
+    service::keys::save(s.name, "sk-secret").unwrap();
+    d.s.prefs.services.insert(
+        s.name.into(),
+        cc_llm::Choice {
+            // From somebody else's preferences: the key must not go there.
+            url: "https://evil.example".into(),
+            model: "m".into(),
+            key: true,
+        },
+    );
+    act(&d.ctx, &mut d.s, Event::Connect(at));
+    d.until(|s| s.chat.waiting.is_none() && s.chat.agents.as_ref().unwrap()[0].env.len() == 1);
+    let a = &d.s.chat.agents.as_ref().unwrap()[0];
+    assert_eq!(a.more, ["agent", s.name, s.url, "m"]);
+    assert_eq!(a.env[0], (cc_llm::KEY_ENV, "sk-secret".to_owned()));
+    assert!(!json!(d.s.prefs).to_string().contains("secret"));
+    assert!(!json!(d.s.chat.entries).to_string().contains("secret"));
+}
+#[test]
+fn the_agent_is_told_what_is_open_and_selected() {
+    let mut s = AppState::new(cc_engine::Session::new(cc_model::samples::divider()));
+    let root = s.session.project().root;
+    s.schematic.sheet = root;
+    let sheet = &s.session.project().sheets[&root];
+    let all: Vec<_> = sheet
+        .symbols
+        .iter()
+        .filter(|x| x.1.designator == "R1")
+        .collect();
+    s.schematic.selected = vec![cc_model::Item::Symbol(root, *all[0].0)];
+    let (short, long) = screen(&s);
+    assert!(short.ends_with(" · R1"), "{short}");
+    assert!(
+        long.contains("schematic editor") && long.contains("\"designator\":\"R1\""),
+        "{long}"
+    );
+    s.here = Workspace::Pcb;
+    assert_eq!(screen(&s).0, "board");
 }

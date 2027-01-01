@@ -381,6 +381,18 @@ fn search_button(ui: &mut Ui, width: f32, key: &str) -> bool {
     r.clicked()
 }
 
+fn place_id(id: &str) -> egui::Id {
+    egui::Id::unique(("cc_button_at", id))
+}
+fn keep_place(ui: &Ui, id: &str, rect: egui::Rect) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|d| d.insert_temp(place_id(id), (pass, rect)));
+}
+/// Where the toolbar shows the button with this id, if it does.
+pub fn button_at(ctx: &egui::Context, id: &str) -> Option<egui::Rect> {
+    let (pass, rect) = ctx.data(|d| d.get_temp::<(u64, egui::Rect)>(place_id(id)))?;
+    (pass + 2 >= ctx.cumulative_pass_nr()).then_some(rect)
+}
 /// The 40 pt row of tools: tab names, icons in groups, and the labelled main action at the right. Tools that do
 /// not fit go to a menu. `main` is the id of one of the buttons; `key` gives the shortcut of an id.
 pub fn toolbar(
@@ -409,6 +421,7 @@ pub fn toolbar(
             let r = ui.add_enabled_ui(b.enabled, |ui| {
                 crate::forms::button(ui, &tk, &b.label, primary)
             });
+            keep_place(ui, &b.id, r.inner.rect);
             if tip(r.inner, &b.label, &key(&b.id)).clicked() {
                 clicked = Some(b.id.clone());
             }
@@ -446,6 +459,7 @@ pub fn toolbar(
                 }
                 room -= step;
                 let r = icon_button(ui, &b.icon, &b.label, &key(&b.id), b.enabled, b.active);
+                keep_place(ui, &b.id, r.rect);
                 if r.clicked() {
                     clicked = Some(b.id.clone());
                 }

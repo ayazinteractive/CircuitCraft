@@ -135,6 +135,7 @@ struct Look<'a> {
     unit: &'a str,
     bad: bool,
     mono: bool,
+    secret: bool,
 }
 /// A 28 pt text field with the given id, as wide as the space left.
 fn field(ui: &mut Ui, id: egui::Id, look: &Look, draft: &mut String, left: i8) -> Response {
@@ -170,6 +171,7 @@ fn field(ui: &mut Ui, id: egui::Id, look: &Look, draft: &mut String, left: i8) -
         vec2(ui.available_width(), Tokens::CONTROL),
         TextEdit::singleline(draft)
             .id(id)
+            .password(look.secret)
             .font(font)
             .text_color(if ui.is_enabled() {
                 tk.text
@@ -261,6 +263,7 @@ fn typed_row(ui: &mut Ui, label: &str, value: &mut String, mono: bool) -> bool {
             unit: "",
             bad: false,
             mono,
+            secret: false,
         };
         let Some((text, enter)) = draft_field(ui, label, value, &mut look, |_| true) else {
             return false;
@@ -279,6 +282,7 @@ pub fn mixed_row(ui: &mut Ui, label: &str, value: &mut Option<String>) -> bool {
             unit: "",
             bad: false,
             mono: false,
+            secret: false,
         };
         match draft_field(ui, label, &now, &mut look, |_| true) {
             Some((text, _)) if text != now => {
@@ -299,6 +303,7 @@ pub fn number_row(ui: &mut Ui, label: &str, value: &mut Option<f64>, unit: &str)
             unit,
             bad: false,
             mono: true,
+            secret: false,
         };
         let good = |s: &str| number::parse(s, unit).is_some();
         let typed = draft_field(ui, label, &now, &mut look, good);
@@ -331,6 +336,7 @@ pub fn live_field(ui: &mut Ui, hint: &str, text: &mut String, take: bool) -> Res
         unit: "",
         bad: false,
         mono: false,
+        secret: false,
     };
     let r = field(ui, id, &look, text, 8);
     named(&r, hint, text);
@@ -339,6 +345,22 @@ pub fn live_field(ui: &mut Ui, hint: &str, text: &mut String, take: bool) -> Res
         select_all(ui, id, text);
     }
     r
+}
+/// A field for a password or a key, which it never shows. `true` on Enter.
+pub fn secret_row(ui: &mut Ui, label: &str, hint: &str, text: &mut String) -> bool {
+    row(ui, label, |ui, _| {
+        let id = ui.make_persistent_id(("secret_row", label));
+        let look = Look {
+            hint,
+            unit: "",
+            bad: false,
+            mono: false,
+            secret: true,
+        };
+        let r = field(ui, id, &look, text, 8);
+        named(&r, label, if text.is_empty() { "" } else { "•••" });
+        r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+    })
 }
 /// A field with a lens and a button that clears it. It changes on every keystroke.
 pub fn search_field(ui: &mut Ui, hint: &str, text: &mut String) -> Response {
@@ -349,6 +371,7 @@ pub fn search_field(ui: &mut Ui, hint: &str, text: &mut String) -> Response {
         unit: "",
         bad: false,
         mono: false,
+        secret: false,
     };
     let mut r = field(ui, id, &look, text, 28);
     named(&r, hint, text);

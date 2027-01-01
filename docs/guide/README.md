@@ -18,7 +18,7 @@ For people who know electronics and are new to this program. Words in bold are w
 | [Outputs and panels](outputs.md) | Files for the manufacturer, and what to check first |
 | [Channels and variants](channels-variants.md) | One drawing used many times, one board in several versions |
 | [KiCad projects](kicad.md) | Open a KiCad project, and go back to KiCad |
-| [AI agents](ai-agents.md) | Connect an agent over MCP, the assistant panel, permissions |
+| [AI agents](ai-agents.md) | The assistant panel with a subscription or an API key, its pointer, permissions, agents over MCP |
 | [Keyboard shortcuts](shortcuts.md) | Every key |
 | [Your files](files.md) | Where things are stored, and how to get work back |
 | [Questions and problems](problems.md) | What to do when something does not work |

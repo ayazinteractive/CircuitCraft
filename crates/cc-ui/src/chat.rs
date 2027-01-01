@@ -29,6 +29,8 @@ pub enum Event {
     Send,
     Stop,
     Connect(usize),
+    /// Change the address or the key of a service.
+    SetUp(usize),
     /// Look for installed agents again.
     Look,
     Disconnect,
@@ -47,6 +49,10 @@ pub struct Agent<'a> {
     pub name: &'a str,
     /// The command that installs it, if it is not there.
     pub install: Option<&'a str>,
+    /// A service that takes a key, not a program.
+    pub service: bool,
+    /// It was set up before, which can be changed.
+    pub set_up: bool,
 }
 pub struct View<'a> {
     pub agents: &'a [Agent<'a>],
@@ -64,6 +70,8 @@ pub struct View<'a> {
     pub commands: &'a [(String, String)],
     /// What goes along with the next message.
     pub attached: &'a [&'a str],
+    /// What the agent is told about the screen with the next message.
+    pub screen: &'a str,
     /// What can be attached.
     pub attach: &'a [&'a str],
     pub busy: bool,
@@ -182,26 +190,36 @@ fn header(ui: &mut Ui, tk: &Tokens, v: &View, agent: &str) -> Option<Event> {
 /// The agents to choose from: a button for those that are there, the way to get the others.
 fn agents(ui: &mut Ui, tk: &Tokens, v: &View) -> Option<Event> {
     let mut event = None;
-    let any = v.agents.iter().any(|a| a.install.is_none());
+    let any = v.agents.iter().any(|a| a.install.is_none() && !a.service);
     ui.add(Label::new(body(v.status, tk.text_dim)).wrap());
-    let mut main = true;
-    for (i, a) in v.agents.iter().enumerate() {
-        if a.install.is_none() {
-            let size = vec2(ui.available_width(), Tokens::CONTROL);
-            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                let r = button(ui, tk, t("Connect"), std::mem::take(&mut main));
-                r.widget_info(|| {
-                    let name = format!("{} {}", t("Connect"), a.name);
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, name)
-                });
-                if r.clicked() {
-                    event = Some(Event::Connect(i));
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(Label::new(body(a.name, tk.text)).truncate());
-                });
-            });
+    let (mut main, mut first_service) = (any, true);
+    let here = |service| move |x: &(usize, &Agent)| x.1.service == service && x.1.install.is_none();
+    let all = || v.agents.iter().enumerate();
+    for (i, a) in all().filter(here(false)).chain(all().filter(here(true))) {
+        if a.service && std::mem::take(&mut first_service) {
+            ui.add_space(Tokens::GAP);
+            ui.add(Label::new(body(t("Or use a service with an API key:"), tk.text_dim)).wrap());
         }
+        let size = vec2(ui.available_width(), Tokens::CONTROL);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            let r = button(ui, tk, t("Connect"), std::mem::take(&mut main));
+            r.widget_info(|| {
+                let name = format!("{} {}", t("Connect"), a.name);
+                egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+            });
+            if r.clicked() {
+                event = Some(Event::Connect(i));
+            }
+            if a.set_up {
+                let text = format!("{} {}", t("Change"), a.name);
+                if icon_button(ui, "settings", &text, "", true, false).clicked() {
+                    event = Some(Event::SetUp(i));
+                }
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(body(a.name, tk.text)).truncate());
+            });
+        });
     }
     if v.agents.iter().all(|a| a.install.is_none()) {
         return event;
@@ -458,6 +476,12 @@ fn compose(ui: &mut Ui, tk: &Tokens, v: &View, draft: &mut String) -> Option<Eve
     let mut send = false;
     let mut event = None;
     suggestions(ui, v, draft);
+    if v.agent.is_some() && !v.screen.is_empty() {
+        let text = format!("{} {}", t("Sees:"), v.screen);
+        let about = t("The assistant is told what is open and selected when you send a message.");
+        ui.add(Label::new(body(&text, tk.text_dim)).truncate())
+            .on_hover_text(about);
+    }
     if !v.attached.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(4.0);
@@ -557,6 +581,7 @@ mod test {
     fn view<'a>(count: usize, item: &'a dyn Fn(usize) -> Item<'a>) -> View<'a> {
         View {
             agents: &[],
+            screen: "",
             agent: Some("Claude"),
             status: "Ready",
             settings: None,

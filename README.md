@@ -42,7 +42,8 @@
 - **Your work is safe:** unsaved work is copied every two minutes and offered after a crash, and earlier saves can be opened
   again.
 - **KiCad projects:** open one directly. What cannot be carried over is listed.
-- **AI agents:** a built-in MCP server, and an assistant panel that connects to a coding agent you already use.
+- **AI agents:** a built-in MCP server, and an assistant panel for Claude, ChatGPT and other models. You
+  see its pointer work on the sheet and the board.
 
 | Schematic | Simulation |
 |---|---|
@@ -122,9 +123,13 @@ folders you allow, and it must say so explicitly to overwrite a file.
 
 `circuitcraft-cli commands` lists every command, and `circuitcraft-cli commands <id>` shows its parameters.
 
-The **Assistant** panel in the app speaks the [Agent Client Protocol](https://agentclientprotocol.com). Its agent works
-on the project you have open, and you choose whether it asks first, makes edits, or does everything. This panel has been
-tested with a simulated agent, not yet with a real one.
+The **Assistant** panel in the app works on the project you have open. It takes a Claude or ChatGPT subscription through the
+agent of its maker ([Agent Client Protocol](https://agentclientprotocol.com)), an API key of Claude, OpenAI, Gemini, OpenRouter
+and others, or a local model. It knows what you have selected, its own pointer shows each change, and you choose whether it
+asks first, makes edits, or does everything. See the [guide](docs/guide/ai-agents.md). The panel has been tested with a simulated
+agent and service, not yet with real ones.
+
+![The assistant places a part on the sheet](docs/guide/images/assistant-pointer.png)
 
 ## How it is built
 
@@ -136,7 +141,7 @@ same ones.
 | Foundation | `cc-geom` (integer nanometre geometry), `cc-model` (project and file format) |
 | Rules | `cc-net` (connectivity, ERC), `cc-drc` (design rules) |
 | Work | `cc-spice`, `cc-route`, `cc-pour`, `cc-kicad`, `cc-library`, `cc-step`, `cc-fab`, `cc-si` |
-| Commands | `cc-engine` (commands, undo, permissions), `cc-mcp`, `cc-agent` |
+| Commands | `cc-engine` (commands, undo, permissions), `cc-mcp`, `cc-agent`, `cc-llm` |
 | Interface | `cc-look`, `cc-ui`, `cc-canvas`, `cc-app` |
 
 Projects are saved as plain JSON files, so they work well with git. Run the tests with:
@@ -150,7 +155,7 @@ Design documents: [specification](docs/SPEC.md), [interface](docs/DESIGN.md), [c
 
 ## Not there yet
 
-- A trial of the assistant panel with a real agent
+- A trial of the assistant panel with a real agent or service
 - Testing by hand on Windows and Linux
 - Altium's own file formats, rigid-flex, live stock and prices
 - Signed packages

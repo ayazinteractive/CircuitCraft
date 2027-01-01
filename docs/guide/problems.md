@@ -73,7 +73,12 @@ stricter area. Look at each one. If you think it is a real error, report it.
 
 ### No agent is listed
 
-Install one with the command that the panel shows, then press **Look again**.
+Install one with the command that the panel shows, then press **Look again**. Or use a service with an API key.
+
+### The service does not accept the key
+
+Check that you copied all of it and that it belongs to this service. A subscription such as Claude Pro or ChatGPT Plus does
+not include an API key; use its agent instead.
 
 ### The agent says it cannot read or write a file
 

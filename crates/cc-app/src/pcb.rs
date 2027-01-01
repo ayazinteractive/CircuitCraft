@@ -1003,6 +1003,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     prune(s, p.board.as_ref());
     let canvas: Rect = ui.available_rect_before_wrap();
     local(|l| l.canvas = Some(canvas));
+    s.pointer.canvas[1] = Some(canvas);
     let events = board::show(ui, &p, &mut s.board);
     integrity::overlay(ui, s, canvas);
     if !events.is_empty() {

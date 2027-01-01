@@ -35,6 +35,7 @@ cc-fab = { path = "crates/cc-fab" }
 cc-engine = { path = "crates/cc-engine" }
 cc-mcp = { path = "crates/cc-mcp" }
 cc-agent = { path = "crates/cc-agent" }
+cc-llm = { path = "crates/cc-llm" }
 cc-look = { path = "crates/cc-look" }
 cc-ui = { path = "crates/cc-ui" }
 cc-canvas = { path = "crates/cc-canvas" }

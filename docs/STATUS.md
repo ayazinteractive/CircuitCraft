@@ -71,11 +71,13 @@ next start if PowerShell is blocked). THD needs at least 5 periods for the Hanni
 A project is open in one window at a time. If another program, such as git or the CLI, changes its files meanwhile, the next
 save says so and asks again before it replaces them. An assistant cannot replace a project with unsaved changes.
 
-Nothing is sent anywhere. An assistant you connect is a program of its own and talks to its own service.
+Nothing is sent anywhere, except by an assistant you connect: it talks to its own service. API keys are in the keychain of the
+system under "CircuitCraft".
 
 ## First run with a real assistant
 
-The assistant panel has only met a scripted agent so far. Look at these the first time:
+The assistant panel has only met a scripted agent and a scripted service so far. The addresses of the services were tried with a
+wrong key. Look at these the first time:
 
 1. Started from Finder, is the installed agent listed, and does it reach "Ready"? Signed out, does "Sign in" help?
 2. Ask what is in the project. Does the agent use the CircuitCraft tools and not the files on disk?
@@ -89,7 +91,8 @@ The file and terminal tools of the agent itself do not pass CircuitCraft's permi
 
 ## Remaining work
 
-1. The assistant panel has not been tried with a real ACP agent; see above.
+1. The assistant panel has not been tried with a real ACP agent or a real key; see above. A service forgets the conversation
+   when it is disconnected, and a conversation longer than the model can hold has to be started anew.
 2. Windows, Linux and macOS packages are built and tried by GitHub: each starts, exports a board and shows its window.
    Nobody has used the Windows and Linux ones by hand.
 3. On macOS a double click in Finder does not open a project: that needs `unsafe` code, which the project forbids so far.

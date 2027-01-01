@@ -367,6 +367,12 @@ fn assistant(ui: &mut Ui, p: &mut Prefs) {
         _ => "It asks before every change.",
     };
     ui.label(dim(ui, text));
+    ui.add_space(8.0);
+    let speeds = crate::pointer::SPEEDS.map(|m| m.0);
+    forms::choice_row(ui, t("Its pointer"), &speeds, &mut p.pointer);
+    forms::check_row(ui, t("Show the place it works on"), &mut p.follow_agent);
+    let text = "A second pointer shows each change before it is made. The view goes along until you open another workspace yourself.";
+    ui.label(dim(ui, text));
 }
 /// "22,937"
 fn thousands(n: usize) -> String {
