@@ -301,7 +301,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     });
     // The fields come before the views: text is committed before a click changes the selection.
     dock::right(ui, "library_right", |ui| props::show(ui, s, &p));
-    middle(ui, s, &p);
+    dock::stage(ui, |ui| middle(ui, s, &p));
     match s.library.pick.take() {
         Some(Pick::Row(id)) => browse(&mut s.library, &p, &id),
         Some(Pick::Part(x)) => {
@@ -368,14 +368,16 @@ mod tests {
         frame(&ctx, &mut s, vec![]);
         (ctx, s)
     }
+    // Between the docks and above the status bar, half of the width each.
     const SYMBOL: Rect = Rect {
-        min: pos2(240.0, 0.0),
-        max: pos2(580.0, 672.0),
+        min: pos2(dock::LEFT + 4.0, 4.0),
+        max: pos2(MIDDLE, 696.0 - cc_ui::shell::STATUS_BAR),
     };
     const FOOTPRINT: Rect = Rect {
-        min: pos2(580.0, 0.0),
-        max: pos2(920.0, 672.0),
+        min: pos2(MIDDLE, 4.0),
+        max: pos2(1196.0 - dock::RIGHT, 696.0 - cc_ui::shell::STATUS_BAR),
     };
+    const MIDDLE: f32 = (dock::LEFT + 1200.0 - dock::RIGHT) / 2.0;
     #[test]
     fn dragging_a_pin_and_a_pad_is_one_undo_step_each() {
         let (ctx, mut s) = start();
@@ -423,7 +425,7 @@ mod tests {
         assert_eq!(s.library.sel, Some(Sel::Pin(0)));
         frame(&ctx, &mut s, vec![]);
         // The Number field is the first row under the header.
-        let field = pos2(1100.0, 36.0 + 4.0 + Tokens::CONTROL / 2.0);
+        let field = pos2(1100.0, 8.0 + 38.0 + 11.0 + Tokens::CONTROL / 2.0);
         click(&ctx, &mut s, field);
         assert!(ctx.text_edit_focused());
         frame(&ctx, &mut s, vec![Event::Text("7".into())]);

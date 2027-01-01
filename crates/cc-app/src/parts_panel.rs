@@ -25,7 +25,7 @@ pub enum Event {
         footprint: Option<String>,
     },
 }
-const ROW: f32 = 38.0;
+const ROW: f32 = 42.0;
 /// Packages to choose from; `Query` finds them in the names and the filters.
 const PACKAGES: [&str; 13] = [
     "Any", "0402", "0603", "0805", "1206", "SOT-23", "SOIC", "SSOP", "QFP", "QFN", "DFN", "BGA",
@@ -485,12 +485,20 @@ fn show_row(
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &row.name));
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 0.0, tk.accent_soft);
+        p.rect_filled(
+            rect.shrink2(vec2(Tokens::GUTTER, 0.0)),
+            Tokens::RADIUS,
+            tk.accent_soft,
+        );
     } else if r.hovered() || r.has_focus() {
-        p.rect_filled(rect, 0.0, tk.hover);
+        p.rect_filled(
+            rect.shrink2(vec2(Tokens::GUTTER, 0.0)),
+            Tokens::RADIUS,
+            tk.hover,
+        );
     }
-    let (left, right) = (rect.left() + 12.0, rect.right() - 12.0);
-    let (y1, y2) = (rect.top() + 4.0, rect.top() + 21.0);
+    let (left, right) = (rect.left() + 18.0, rect.right() - 18.0);
+    let (y1, y2) = (rect.top() + 5.0, rect.top() + 23.0);
     let small = Tokens::SMALL;
     let end = |text: &str, y: f32, max: f32| {
         let g = line(ui, text, small, tk.text_dim, max);
@@ -616,6 +624,10 @@ pub(crate) fn web(url: &str) -> bool {
 fn message(ui: &mut Ui, rect: Rect, text: &str, color: egui::Color32) {
     let tk = Tokens::get(ui.ctx());
     ui.painter().rect_filled(rect, Tokens::RADIUS, tk.canvas);
+    if rect.width() > 200.0 {
+        // A view of its own, not a small picture in a dock.
+        return dock::placeholder(ui, rect, "view3d", text, tk.accent);
+    }
     let font = FontId::proportional(Tokens::SMALL);
     let g = ui
         .painter()

@@ -61,7 +61,7 @@ fn show_row(
     mark(ui, rect, &hit, row.selected);
     let mut event = hit.clicked().then(|| Event::Select(row.id.clone()));
     let cell = |x: f32| Rect::from_center_size(pos2(x, rect.center().y), vec2(ICON, ICON));
-    let mut x = rect.left() + 14.0 + row.depth as f32 * INDENT;
+    let mut x = rect.left() + 18.0 + row.depth as f32 * INDENT;
     if let Some(open) = row.open {
         let c = cell(x).center();
         let pts = if open {
@@ -87,9 +87,9 @@ fn show_row(
         &row.icon,
         if row.selected { tk.accent } else { tk.text_dim },
     );
-    let mut right = rect.right() - 8.0;
+    let mut right = rect.right() - 14.0;
     if let Some(visible) = row.visible {
-        let eye = cell(rect.right() - 16.0);
+        let eye = cell(rect.right() - 22.0);
         right = eye.left() - 6.0;
         let r = ui
             .interact(eye.expand(4.0), id.with("eye"), Sense::click())
@@ -124,7 +124,7 @@ fn show_row(
 /// The background of a row: selected, hovered or focused. It keeps a small distance to the edges of a dock.
 fn mark(ui: &Ui, rect: Rect, r: &Response, selected: bool) {
     let tk = Tokens::get(ui.ctx());
-    let rect = rect.shrink2(vec2(4.0, 0.0));
+    let rect = rect.shrink2(vec2(Tokens::GUTTER, 0.0));
     if selected {
         ui.painter()
             .rect_filled(rect, Tokens::RADIUS, tk.accent_soft);
@@ -145,14 +145,14 @@ pub struct Entry<'a> {
     pub selected: bool,
     pub tall: bool,
 }
-/// Draws an entry over the full width: 28 pt, or 44 pt with the detail on a second line.
+/// Draws an entry over the full width: one line, or a taller one with the detail on a second line.
 pub fn entry(ui: &mut Ui, e: &Entry) -> Response {
     entry_with(ui, e, Sense::click())
 }
 /// `entry` that can also be dragged, with the `sense` for it.
 pub fn entry_with(ui: &mut Ui, e: &Entry, sense: Sense) -> Response {
     let tk = Tokens::get(ui.ctx());
-    let height = if e.tall { 44.0 } else { Tokens::CONTROL };
+    let height = if e.tall { 48.0 } else { Tokens::CONTROL };
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), sense);
     let enabled = ui.is_enabled();
     r.widget_info(|| {
@@ -163,8 +163,8 @@ pub fn entry_with(ui: &mut Ui, e: &Entry, sense: Sense) -> Response {
     let quiet = tk.text_dim;
     let ink = if enabled { tk.text } else { tk.text_dim };
     let icon = if e.selected { tk.accent } else { quiet };
-    crate::base::icon_at(ui, pos2(rect.left() + 20.0, y), e.icon, icon);
-    let (body, right) = (fonts::body(), pos2(rect.right() - 12.0, y));
+    crate::base::icon_at(ui, pos2(rect.left() + 25.0, y), e.icon, icon);
+    let (body, right) = (fonts::body(), pos2(rect.right() - 18.0, y));
     let end = line(
         ui,
         right,
@@ -174,7 +174,7 @@ pub fn entry_with(ui: &mut Ui, e: &Entry, sense: Sense) -> Response {
         quiet,
         200.0,
     );
-    let left = rect.left() + 38.0;
+    let left = rect.left() + 44.0;
     let room = right.x - end - 12.0 - left;
     if e.tall {
         let font = fonts::medium(ui.ctx(), Tokens::BODY);

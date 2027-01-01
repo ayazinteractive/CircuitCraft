@@ -837,7 +837,7 @@ fn status(s: &AppState, l: &Local, d: &Derived) -> Vec<Status> {
 /// Status bar, docks and canvas.
 pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     if s.schematic.tool == "table" {
-        return table::show(ui, s);
+        return dock::stage(ui, |ui| table::show(ui, s));
     }
     let shared = local(ui.ctx());
     let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -942,33 +942,35 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     // The docks may have changed it, and a new paper is fitted only once.
     let on = (s.schematic.sheet, s.schematic.channel);
     let p = shown(l, s.session.project(), on);
-    let canvas = ui.available_rect_before_wrap();
-    if let Some(at) = ui.input(|i| {
-        i.pointer
-            .primary_pressed()
-            .then(|| i.pointer.interact_pos())
-    }) {
-        l.active = at.is_some_and(|q| canvas.contains(q));
-    }
-    let sheet = s.schematic.sheet;
-    s.pointer.canvas[0] = Some(canvas);
-    for e in cc_canvas::schematic::show(ui, &p, sheet, &mut s.schematic) {
-        handle(s, sheet, e);
-    }
-    project::welcome(ui, s, canvas);
-    let nav = [
-        ("fit", "fit", "Fit (F)"),
-        ("in", "zoom_in", "Zoom in"),
-        ("out", "zoom_out", "Zoom out"),
-    ];
-    match cc_ui::shell::nav_bar(ui, canvas, &nav).as_deref() {
-        Some("fit") => s.schematic.fitted = false,
-        Some("in") => s.schematic.view.zoom_at(canvas, canvas.center(), 1.25),
-        Some("out") => s.schematic.view.zoom_at(canvas, canvas.center(), 0.8),
-        _ => {}
-    }
-    menu::context(ui, s, &derived);
-    menu::quick(ui, s);
+    dock::stage(ui, |ui| {
+        let canvas = ui.available_rect_before_wrap();
+        if let Some(at) = ui.input(|i| {
+            i.pointer
+                .primary_pressed()
+                .then(|| i.pointer.interact_pos())
+        }) {
+            l.active = at.is_some_and(|q| canvas.contains(q));
+        }
+        let sheet = s.schematic.sheet;
+        s.pointer.canvas[0] = Some(canvas);
+        for e in cc_canvas::schematic::show(ui, &p, sheet, &mut s.schematic) {
+            handle(s, sheet, e);
+        }
+        project::welcome(ui, s, canvas);
+        let nav = [
+            ("fit", "fit", "Fit (F)"),
+            ("in", "zoom_in", "Zoom in"),
+            ("out", "zoom_out", "Zoom out"),
+        ];
+        match cc_ui::shell::nav_bar(ui, canvas, &nav).as_deref() {
+            Some("fit") => s.schematic.fitted = false,
+            Some("in") => s.schematic.view.zoom_at(canvas, canvas.center(), 1.25),
+            Some("out") => s.schematic.view.zoom_at(canvas, canvas.center(), 0.8),
+            _ => {}
+        }
+        menu::context(ui, s, &derived);
+        menu::quick(ui, s);
+    });
     if s.session.revision() != revision {
         // This frame still shows the project before the change.
         ui.ctx().request_repaint();

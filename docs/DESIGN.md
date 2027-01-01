@@ -6,12 +6,12 @@ This document replaces the ribbon layout in `SPEC.md` §4.1 and §4.3. The Solid
 ## Layout
 
 ```
-┌ top bar 40 ─ home · project name • ─────── Schematic PCB 3D Simulate Library ─────── search ⌘K · assistant · settings ┐
-├ toolbar 40 ─ tab names │ tools as 28 pt icons in groups │ … ───────────────────────────── one labelled main action ───┤
-│ left dock 240      │ canvas                                                              │ right dock 280             │
+┌ top bar 46 ─ home · project name • ─────── Schematic PCB 3D Simulate Library ─────── search ⌘K · assistant · settings ┐
+├ toolbar 44 ─ tab names │ tools as 28 pt icons in groups │ … ───────────────────────────── one labelled main action ───┤
+│ left dock 264      │ canvas                                                              │ right dock 312             │
 │ what is in the     │ nothing floats over it except the zoom buttons, the cursor          │ Properties of the          │
 │ project            │ hint of the active tool and short notices                           │ selection, always there    │
-├ status bar 28 ─ sheet or layer tabs ──────────────────────── checks · selection · cursor position · grid · zoom ──────┤
+├ status bar 34 ─ sheet or layer tabs ──────────────────────── checks · selection · cursor position · grid · zoom ──────┤
 ```
 
 - Two rows of chrome, not three. Docks are resizable, can be hidden (`Cmd+1`, `Cmd+2`) and never cover the canvas.
@@ -25,10 +25,14 @@ This document replaces the ribbon layout in `SPEC.md` §4.1 and §4.3. The Solid
 
 - One accent color. It marks the active tool, the selection and the one main action. Icons are single-color (`text_dim`,
   `text` on hover, `accent` when active).
-- Surfaces are separated by a 1 px border or by tone, not by both, and never by a card inside a card. No shadows except
-  for menus and dialogs.
-- Spacing is 4, 8, 12, 16, 24. Controls are 26–28 pt high, rows in lists 24 pt.
-- Text is 12 (body), 11 (secondary), 13 semibold (panel titles). Numbers and net names use the monospace face. Sentence
+- No text lies loose. The window is a quiet ground (`app_bar`); docks, the assistant and the canvas are rounded sheets on
+  it with 8 pt between them; rows that belong together lie in a card with their title (`dock::section`, `dock::rows`).
+  There is never a card inside a card. Messages are tinted strips (`dock::note`), status entries have their own plate,
+  and words over a canvas stand on a plate (`dock::caption`, `dock::placeholder`, `dock::on_canvas`).
+- Corners are soft: 12 for sheets and windows, 10 for cards, 8 for controls. Shadows only under what floats.
+- Every choice between views is the same strip with a raised pill (`base::segments`): workspaces, tabs, options.
+- Spacing is 4, 8, 12, 16, 24. Controls are 28 pt high, rows in lists 24 pt.
+- Text is 13 (body), 11.5 (secondary), 14 semibold (panel titles), 26 semibold (start page). Numbers and net names use the monospace face. Sentence
   case everywhere. Labels say what a thing is, buttons say what will happen.
 - The interface font is the system font when it can be read (San Francisco on macOS), otherwise the egui default.
 - Empty states tell the user the next step in one line and offer the button for it.

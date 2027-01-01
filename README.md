@@ -47,7 +47,7 @@
 
 | Schematic | Simulation |
 |---|---|
-| ![Choosing a footprint for a part in the schematic](docs/images/schematic.png) | ![DC sweep of a diode clipper with cursors](docs/images/simulate.png) |
+| ![A selected resistor in the schematic and its properties](docs/images/schematic.png) | ![DC sweep of a diode circuit with cursors](docs/images/simulate.png) |
 
 ![3D view of the same board with the real bodies of its parts](docs/images/board3d.png)
 

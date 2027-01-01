@@ -307,13 +307,8 @@ pub(super) fn welcome(ui: &Ui, s: &mut AppState, canvas: egui::Rect) {
         .order(egui::Order::Middle)
         .constrain_to(canvas)
         .show(ui.ctx(), |ui| {
-            ui.set_width(300.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new("This sheet is empty")
-                        .heading()
-                        .color(t.text),
-                );
+            dock::on_canvas(ui, |ui| {
+                forms::heading(ui, "This sheet is empty");
                 let text = "Place a part, then press W and connect its pins.";
                 ui.label(egui::RichText::new(text).color(t.text_dim));
                 ui.add_space(Tokens::GAP);

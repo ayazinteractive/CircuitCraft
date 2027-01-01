@@ -1001,43 +1001,45 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     // The docks may have changed the board.
     let p = s.session.project().clone();
     prune(s, p.board.as_ref());
-    let canvas: Rect = ui.available_rect_before_wrap();
-    local(|l| l.canvas = Some(canvas));
-    s.pointer.canvas[1] = Some(canvas);
-    let events = board::show(ui, &p, &mut s.board);
-    integrity::overlay(ui, s, canvas);
-    if !events.is_empty() {
-        // Shows the result at once, not the old board for one more frame.
-        ui.ctx().request_discard("the board changed");
-    }
-    for e in events {
-        tools::apply(s, e);
-    }
-    if !s.board.dragging()
-        && let Some(start) = local(|l| l.drag.take())
-        && s.session.undo_depth() > start + 1
-    {
-        // Turned, flipped and moved in one drag: one step.
-        s.session.squash(start);
-    }
-    tools::popup(ui.ctx(), s);
-    let blank =
-        |b: &Board| b.footprints.is_empty() && b.outline.is_empty() && b.drawings.is_empty();
-    if p.board.is_none() || (p.board.as_ref().is_some_and(blank) && s.board.tool == "select") {
-        no_board(ui, s, canvas, p.board.is_some());
-    } else {
-        let nav = [
-            ("fit", "fit", "Fit the board"),
-            ("zoom_in", "zoom_in", "Zoom in"),
-            ("zoom_out", "zoom_out", "Zoom out"),
-        ];
-        match shell::nav_bar(ui, canvas, &nav).as_deref() {
-            Some("zoom_in") => s.board.view.zoom_at(canvas, canvas.center(), 1.25),
-            Some("zoom_out") => s.board.view.zoom_at(canvas, canvas.center(), 0.8),
-            Some("fit") => s.board.fitted = false,
-            _ => {}
+    dock::stage(ui, |ui| {
+        let canvas: Rect = ui.available_rect_before_wrap();
+        local(|l| l.canvas = Some(canvas));
+        s.pointer.canvas[1] = Some(canvas);
+        let events = board::show(ui, &p, &mut s.board);
+        integrity::overlay(ui, s, canvas);
+        if !events.is_empty() {
+            // Shows the result at once, not the old board for one more frame.
+            ui.ctx().request_discard("the board changed");
         }
-    }
+        for e in events {
+            tools::apply(s, e);
+        }
+        if !s.board.dragging()
+            && let Some(start) = local(|l| l.drag.take())
+            && s.session.undo_depth() > start + 1
+        {
+            // Turned, flipped and moved in one drag: one step.
+            s.session.squash(start);
+        }
+        tools::popup(ui.ctx(), s);
+        let blank =
+            |b: &Board| b.footprints.is_empty() && b.outline.is_empty() && b.drawings.is_empty();
+        if p.board.is_none() || (p.board.as_ref().is_some_and(blank) && s.board.tool == "select") {
+            no_board(ui, s, canvas, p.board.is_some());
+        } else {
+            let nav = [
+                ("fit", "fit", "Fit the board"),
+                ("zoom_in", "zoom_in", "Zoom in"),
+                ("zoom_out", "zoom_out", "Zoom out"),
+            ];
+            match shell::nav_bar(ui, canvas, &nav).as_deref() {
+                Some("zoom_in") => s.board.view.zoom_at(canvas, canvas.center(), 1.25),
+                Some("zoom_out") => s.board.view.zoom_at(canvas, canvas.center(), 0.8),
+                Some("fit") => s.board.fitted = false,
+                _ => {}
+            }
+        }
+    });
     let ctx = ui.ctx().clone();
     match local(|l| l.window) {
         Some(Window::Rules) => rules::show(&ctx, s),
@@ -1059,19 +1061,11 @@ fn prune(s: &mut AppState, b: Option<&Board>) {
 }
 /// What to do when there is nothing to see: no board at all, or one without a part and an outline.
 fn no_board(ui: &egui::Ui, s: &mut AppState, canvas: Rect, empty: bool) {
-    // The canvas is dark in both themes, so the words on it need their own ground.
-    let t = Tokens::get(ui.ctx());
     egui::Area::new(egui::Id::unique("pcb_empty"))
         .pivot(egui::Align2::CENTER_CENTER)
         .fixed_pos(canvas.center())
         .show(ui.ctx(), |ui| {
-            egui::Frame::NONE
-                .fill(t.panel)
-                .corner_radius(Tokens::RADIUS_LG)
-                .inner_margin(24)
-                .show(ui, |ui| {
-                    ui.set_width(320.0);
-                    ui.vertical_centered(|ui| {
+            dock::on_canvas(ui, |ui| {
                         if empty {
                             forms::heading(ui, "The board is empty");
                             ui.label("Draw a schematic, then choose Update PCB there: its parts are placed here. The size of the board is on the right.");
@@ -1089,8 +1083,7 @@ fn no_board(ui: &egui::Ui, s: &mut AppState, canvas: Rect, empty: bool) {
                         {
                             s.board.fitted = false;
                         }
-                    });
-                });
+            });
         });
 }
 /// A click in a list selects; with Shift or Cmd it adds or removes.

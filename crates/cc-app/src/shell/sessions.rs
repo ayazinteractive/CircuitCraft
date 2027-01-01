@@ -539,6 +539,7 @@ fn find_in_a_crowded_sheet() {
 #[test]
 fn a_part_from_scratch() {
     let mut u = User::new(samples::divider());
+    u.size.y += 160.0;
     u.app.workspace = LIBRARY;
     u.wait(0.1);
     u.app.action("part.new");

@@ -182,6 +182,12 @@ impl Pen<'_> {
         // `halign` already places the galley left or right of its origin.
         let area = l.anchor.anchor_size(at, galley.size());
         let top = area.top();
+        if l.ink == Ink::Net {
+            // A tinted plate ties the name to its wire.
+            let back = area.expand2(vec2(4.0, 2.0));
+            let fill = self.eda.net_label.gamma_multiply(0.13);
+            self.painter.rect_filled(back, 5.0, fill);
+        }
         if own {
             // The same dot as in the parts table.
             let q = area.right_center() + vec2(6.0, 0.0);

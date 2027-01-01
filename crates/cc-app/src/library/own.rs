@@ -1,7 +1,7 @@
 //! The user's own libraries: their parts, the menu and the dragging of parts between them and the project, old versions,
 //! and what differs from the libraries.
 use super::draft::Draft;
-use super::props::{finish, group};
+use super::props::finish;
 use super::{Library, Panel};
 use crate::parts_panel::{self, Latest};
 use crate::state::AppState;
@@ -223,7 +223,7 @@ pub fn show(ui: &mut Ui, s: &mut AppState) {
     let mut run: Option<Step> = None;
     dock::title(ui, "My libraries", None);
     let mut close = false;
-    group(ui, |ui| {
+    dock::rows(ui, |ui| {
         ui.weak(
             "Your own libraries are KiCad files in one folder, so other programs read them too.",
         );

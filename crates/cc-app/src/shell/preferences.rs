@@ -131,31 +131,35 @@ impl Page {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                forms::heading(ui, t("Found on this computer"));
-                ui.add_space(4.0);
-                let all = both(&found);
-                if all.is_empty() {
-                    ui.label(dim(ui, "None"));
-                }
-                for (path, kinds) in all {
-                    folder(ui, &path, &kinds);
-                }
-                forms::heading(ui, t("Added by you"));
-                ui.add_space(4.0);
-                let all = both(&own);
-                if all.is_empty() {
-                    ui.label(dim(ui, "None. Add a folder with your own parts below."));
-                }
-                for (path, kinds) in all {
-                    let size = egui::vec2(ui.available_width(), 44.0);
-                    let side = egui::Layout::right_to_left(egui::Align::Center);
-                    ui.allocate_ui_with_layout(size, side, |ui| {
-                        if forms::icon_push(ui, "delete", t("Remove from the list")) {
-                            remove = Some(path.clone());
-                        }
+                dock::rows(ui, |ui| {
+                    forms::heading(ui, t("Found on this computer"));
+                    ui.add_space(4.0);
+                    let all = both(&found);
+                    if all.is_empty() {
+                        ui.label(dim(ui, "None"));
+                    }
+                    for (path, kinds) in all {
                         folder(ui, &path, &kinds);
-                    });
-                }
+                    }
+                });
+                dock::rows(ui, |ui| {
+                    forms::heading(ui, t("Added by you"));
+                    ui.add_space(4.0);
+                    let all = both(&own);
+                    if all.is_empty() {
+                        ui.label(dim(ui, "None. Add a folder with your own parts below."));
+                    }
+                    for (path, kinds) in all {
+                        let size = egui::vec2(ui.available_width(), 44.0);
+                        let side = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.allocate_ui_with_layout(size, side, |ui| {
+                            if forms::icon_push(ui, "delete", t("Remove from the list")) {
+                                remove = Some(path.clone());
+                            }
+                            folder(ui, &path, &kinds);
+                        });
+                    }
+                });
             });
         if let Some(path) = remove {
             s.prefs.folders.symbols.retain(|p| *p != path);
@@ -286,93 +290,106 @@ impl Page {
         if s.picker.is_none() {
             return;
         }
-        forms::heading(ui, t("Settings as a file"));
-        ui.label(dim(
-            ui,
-            "Shortcuts and looks, for another computer. Projects and folders are left out.",
-        ));
-        ui.horizontal(|ui| {
-            if forms::push_button(ui, t("Export…"), false)
-                && let Some(path) = s.pick(Pick::NewFile("CircuitCraft settings.json"))
-            {
-                match s.prefs.export(&path) {
-                    Ok(()) => s.good(format!("Settings exported: {}", path.display())),
-                    Err(e) => s.fail(format!("The settings were not exported: {e}")),
-                }
-            }
-            if forms::push_button(ui, t("Import…"), false)
-                && let Some(path) = s.pick(Pick::File("Settings", &["json"]))
-            {
-                let text = std::fs::read(&path).map_err(|e| e.to_string());
-                match text.and_then(|t| s.prefs.import(&t)) {
-                    Ok(p) => {
-                        s.prefs = p;
-                        s.good("Settings imported.");
+        dock::rows(ui, |ui| {
+            forms::heading(ui, t("Settings as a file"));
+            ui.label(dim(
+                ui,
+                "Shortcuts and looks, for another computer. Projects and folders are left out.",
+            ));
+            ui.horizontal(|ui| {
+                if forms::push_button(ui, t("Export…"), false)
+                    && let Some(path) = s.pick(Pick::NewFile("CircuitCraft settings.json"))
+                {
+                    match s.prefs.export(&path) {
+                        Ok(()) => s.good(format!("Settings exported: {}", path.display())),
+                        Err(e) => s.fail(format!("The settings were not exported: {e}")),
                     }
-                    Err(e) => s.fail(format!("The settings were not imported: {e}")),
                 }
-            }
+                if forms::push_button(ui, t("Import…"), false)
+                    && let Some(path) = s.pick(Pick::File("Settings", &["json"]))
+                {
+                    let text = std::fs::read(&path).map_err(|e| e.to_string());
+                    match text.and_then(|t| s.prefs.import(&t)) {
+                        Ok(p) => {
+                            s.prefs = p;
+                            s.good("Settings imported.");
+                        }
+                        Err(e) => s.fail(format!("The settings were not imported: {e}")),
+                    }
+                }
+            });
         });
     }
 }
 fn general(ui: &mut Ui, p: &mut Prefs) {
-    let mut theme = match (p.system_theme, p.light) {
-        (true, _) => 0,
-        (_, light) => 1 + usize::from(light),
-    };
-    let names = [t("System"), t("Dark"), t("Light")];
-    if forms::segmented_row(ui, t("Theme"), &names, &mut theme) {
-        p.system_theme = theme == 0;
-        if theme > 0 {
-            p.light = theme == 2;
+    dock::rows(ui, |ui| {
+        let mut theme = match (p.system_theme, p.light) {
+            (true, _) => 0,
+            (_, light) => 1 + usize::from(light),
+        };
+        let names = [t("System"), t("Dark"), t("Light")];
+        if forms::segmented_row(ui, t("Theme"), &names, &mut theme) {
+            p.system_theme = theme == 0;
+            if theme > 0 {
+                p.light = theme == 2;
+            }
         }
-    }
-    let sizes = prefs::TEXT.map(|n| format!("{n} %"));
-    let at = prefs::TEXT.iter().position(|n| *n == p.text);
-    let mut at = at.unwrap_or(prefs::TEXT.len());
-    if forms::choice_row(
-        ui,
-        t("Text size"),
-        &sizes.each_ref().map(String::as_str),
-        &mut at,
-    ) {
-        p.text = prefs::TEXT.get(at).copied().unwrap_or(100);
-    }
-    forms::check_row(
-        ui,
-        t("Less motion, also if the system does not ask for it"),
-        &mut p.still,
-    );
-    let safe = t("Layer colors that are easy to tell apart with a color vision deficiency");
-    forms::check_row(ui, safe, &mut p.safe_colors);
-    forms::heading(ui, t("Panels"));
-    forms::check_row(ui, t("Show the left panel"), &mut p.left_dock);
-    forms::check_row(ui, t("Show the right panel"), &mut p.right_dock);
-    forms::heading(ui, t("Drawing"));
-    forms::check_row(
-        ui,
-        t("Show the grid in the schematic"),
-        &mut p.schematic_grid,
-    );
-    forms::check_row(ui, t("Show the grid on the board"), &mut p.board_grid);
-    let push = t("Push other tracks aside while routing");
-    forms::check_row(ui, push, &mut p.push);
+        let sizes = prefs::TEXT.map(|n| format!("{n} %"));
+        let at = prefs::TEXT.iter().position(|n| *n == p.text);
+        let mut at = at.unwrap_or(prefs::TEXT.len());
+        if forms::choice_row(
+            ui,
+            t("Text size"),
+            &sizes.each_ref().map(String::as_str),
+            &mut at,
+        ) {
+            p.text = prefs::TEXT.get(at).copied().unwrap_or(100);
+        }
+        forms::check_row(
+            ui,
+            t("Less motion, also if the system does not ask for it"),
+            &mut p.still,
+        );
+        let safe = t("Layer colors that are easy to tell apart with a color vision deficiency");
+        forms::check_row(ui, safe, &mut p.safe_colors);
+    });
+    dock::rows(ui, |ui| {
+        forms::heading(ui, t("Panels"));
+        forms::check_row(ui, t("Show the left panel"), &mut p.left_dock);
+        forms::check_row(ui, t("Show the right panel"), &mut p.right_dock);
+    });
+    dock::rows(ui, |ui| {
+        forms::heading(ui, t("Drawing"));
+        forms::check_row(
+            ui,
+            t("Show the grid in the schematic"),
+            &mut p.schematic_grid,
+        );
+        forms::check_row(ui, t("Show the grid on the board"), &mut p.board_grid);
+        let push = t("Push other tracks aside while routing");
+        forms::check_row(ui, push, &mut p.push);
+    });
 }
 fn assistant(ui: &mut Ui, p: &mut Prefs) {
-    let modes = crate::chat::MODES.map(|m| m.0);
-    forms::choice_row(ui, t("The assistant may"), &modes, &mut p.permission);
-    let text = match p.permission {
-        1 => "It changes the project by itself and asks before it overwrites or replaces files.",
-        2 => "It does everything without asking, inside the project folder.",
-        _ => "It asks before every change.",
-    };
-    ui.label(dim(ui, text));
-    ui.add_space(8.0);
-    let speeds = crate::pointer::SPEEDS.map(|m| m.0);
-    forms::choice_row(ui, t("Its pointer"), &speeds, &mut p.pointer);
-    forms::check_row(ui, t("Show the place it works on"), &mut p.follow_agent);
-    let text = "A second pointer shows each change before it is made. The view goes along until you open another workspace yourself.";
-    ui.label(dim(ui, text));
+    dock::rows(ui, |ui| {
+        let modes = crate::chat::MODES.map(|m| m.0);
+        forms::choice_row(ui, t("The assistant may"), &modes, &mut p.permission);
+        let text = match p.permission {
+            1 => {
+                "It changes the project by itself and asks before it overwrites or replaces files."
+            }
+            2 => "It does everything without asking, inside the project folder.",
+            _ => "It asks before every change.",
+        };
+        ui.label(dim(ui, text));
+    });
+    dock::rows(ui, |ui| {
+        let speeds = crate::pointer::SPEEDS.map(|m| m.0);
+        forms::choice_row(ui, t("Its pointer"), &speeds, &mut p.pointer);
+        forms::check_row(ui, t("Show the place it works on"), &mut p.follow_agent);
+        let text = "A second pointer shows each change before it is made. The view goes along until you open another workspace yourself.";
+        ui.label(dim(ui, text));
+    });
 }
 /// "22,937"
 fn thousands(n: usize) -> String {

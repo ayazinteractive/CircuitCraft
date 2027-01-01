@@ -48,7 +48,7 @@ impl Hand {
             act,
             draw,
             main,
-            size: egui::vec2(1280.0, 720.0),
+            size: egui::vec2(1360.0, 860.0),
             time: 0.0,
             pos: pos2(640.0, 400.0),
             mods: Modifiers::NONE,

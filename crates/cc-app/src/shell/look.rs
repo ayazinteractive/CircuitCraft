@@ -438,3 +438,52 @@ fn parts() {
         u.shot("my-libraries");
     }
 }
+/// The pictures of the guide that need no more than an example; copy them to `docs/guide/images`.
+#[test]
+#[ignore = "only pictures"]
+fn guide() {
+    let mut u = user(vec2(1280.0, 720.0), false);
+    u.app.window = Some(Window::Start(Vec::new()));
+    u.wait(0.3);
+    u.shot("start");
+    u.app.window = None;
+    assert!(u.app.open_example(0));
+    go(&mut u, 0);
+    let resistor = u.sheet().symbols.iter().find(|y| y.1.designator == "R1");
+    let id = *resistor.unwrap().0;
+    u.app.s.schematic.selected = vec![Item::Symbol(u.app.s.schematic.sheet, id)];
+    u.wait(0.3);
+    u.shot("schematic");
+    u.app.action("tool.table");
+    u.wait(0.3);
+    u.shot("parts-table");
+    u.press(Key::Escape);
+    go(&mut u, 2);
+    u.app.command("sim.run");
+    settle(&mut u);
+    u.shot("simulation");
+    assert!(u.app.open_example(2));
+    go(&mut u, 1);
+    let b = u.app.s.session.project().board.clone().unwrap();
+    let q = b.footprints.iter().find(|f| f.1.designator == "Q1");
+    u.app.s.board.selected = vec![Item::Footprint(*q.unwrap().0)];
+    u.wait(0.3);
+    u.shot("board");
+    u.app.s.board.selected.clear();
+    for (id, name) in [
+        ("window.stackup", "layer-stack"),
+        ("window.output", "export"),
+    ] {
+        u.app.action(id);
+        settle(&mut u);
+        u.shot(name);
+        u.press(Key::Escape);
+    }
+    go(&mut u, 3);
+    u.shot("board-3d");
+    go(&mut u, 4);
+    u.app.action("part.new");
+    u.app.action("part.wizard");
+    settle(&mut u);
+    u.shot("footprint-wizard");
+}

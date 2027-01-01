@@ -172,11 +172,10 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
         egui::ScrollArea::vertical().show(ui, |ui| settings(ui, s, p.board.as_ref()));
     });
     if let Some(text) = missing {
-        let t = Tokens::get(ui.ctx());
-        let font = egui::FontId::proportional(Tokens::BODY);
-        let at = ui.available_rect_before_wrap().center();
-        ui.painter()
-            .text(at, egui::Align2::CENTER_CENTER, text, font, t.text_dim);
+        let ink = Tokens::get(ui.ctx()).accent;
+        dock::stage(ui, |ui| {
+            dock::placeholder(ui, ui.max_rect(), "view3d", text, ink);
+        });
         return;
     }
     s.board3d.locate = Some(cc_library::model_file);
@@ -185,7 +184,9 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     {
         action(s, "view.measure");
     }
-    cc_canvas::board3d::show(ui, &p, &mut s.board3d);
+    dock::stage(ui, |ui| {
+        cc_canvas::board3d::show(ui, &p, &mut s.board3d);
+    });
     match s.board3d.clicked.take() {
         Some(Some(id)) => select(ui, s, Item::Footprint(id)),
         Some(None) => s.board.selected.clear(),

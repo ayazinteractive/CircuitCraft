@@ -177,7 +177,7 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
             );
         });
         let height = (ui.ctx().content_rect().height() - 270.0).clamp(260.0, 460.0);
-        let left = ui.available_width() - 306.0;
+        let left = ui.available_width() - 290.0;
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(left);
@@ -185,11 +185,11 @@ pub fn show(ctx: &egui::Context, s: &mut AppState) {
                 egui::ScrollArea::vertical()
                     .id_salt("stack_rows")
                     .max_height(height)
-                    .show(ui, |ui| rows(ui, &mut d.layers));
+                    .show(ui, |ui| dock::rows(ui, |ui| rows(ui, &mut d.layers)));
             });
             ui.vertical(|ui| {
-                ui.set_width(290.0);
-                section(ui, &d.layers, vec2(290.0, (height - 280.0).max(130.0)));
+                ui.set_width(274.0);
+                section(ui, &d.layers, vec2(274.0, (height - 280.0).max(130.0)));
                 impedance(ui, s, &mut d);
             });
         });

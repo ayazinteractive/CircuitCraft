@@ -80,7 +80,7 @@ pub(crate) fn icon_at(ui: &Ui, center: egui::Pos2, name: &str, color: Color32) {
     let size = Vec2::splat(Tokens::ICON);
     icons::paint(ui, Rect::from_center_size(center, size), name, color);
 }
-/// A 28 pt icon button.
+/// A square icon button.
 pub(crate) fn icon_button(
     ui: &mut Ui,
     icon: &str,
@@ -129,23 +129,61 @@ pub(crate) fn line(
     ui.painter().galley(rect.min, galley, color);
     rect.width()
 }
-/// A choice in a row of choices: workspaces, toolbar tabs.
-pub(crate) fn tab(ui: &mut Ui, text: &str, selected: bool, height: f32) -> Response {
+/// Choices side by side in a groove: workspaces, tabs, options. Without `width` it is as wide as its names.
+/// `true` when another one was chosen.
+pub(crate) fn segments(
+    ui: &mut Ui,
+    salt: &str,
+    role: Role,
+    names: &[&str],
+    now: &mut usize,
+    width: Option<f32>,
+) -> bool {
+    const EDGE: f32 = 3.0;
     let tk = Tokens::get(ui.ctx());
     let font = fonts::medium(ui.ctx(), Tokens::BODY);
-    let size = vec2(text_width(ui, text, font.clone()) + 20.0, height);
-    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
-    r.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, text));
-    if selected {
-        ui.painter().rect_filled(rect, Tokens::RADIUS, tk.pressed);
-        focus_ring(ui, rect, &r);
-    } else {
-        surface(ui, rect, &r, true, false);
+    let need: Vec<f32> = names
+        .iter()
+        .map(|n| text_width(ui, n, font.clone()) + 22.0)
+        .collect();
+    let total = need.iter().sum::<f32>().max(1.0);
+    let size = vec2(width.unwrap_or(total + 2.0 * EDGE), Tokens::CONTROL);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, Tokens::RADIUS + 1, tk.track);
+    let inner = rect.shrink(EDGE);
+    let even = inner.width() / names.len().max(1) as f32;
+    let even = need.iter().all(|n| *n <= even).then_some(even);
+    let (before, mut x) = (*now, inner.left());
+    for (i, (name, need)) in names.iter().zip(need).enumerate() {
+        let w = even.unwrap_or(need * inner.width() / total);
+        let cell = Rect::from_min_size(egui::pos2(x, inner.top()), vec2(w, inner.height()));
+        x += w;
+        let r = ui.interact(cell, ui.scope_id().with((salt, i)), Sense::click());
+        let (on, enabled) = (i == before, ui.is_enabled());
+        r.widget_info(|| WidgetInfo::selected(role, enabled, on, *name));
+        if on {
+            let shadow = egui::Shadow {
+                offset: [0, 1],
+                blur: 3,
+                spread: 0,
+                color: Color32::from_black_alpha(if tk.dark { 60 } else { 30 }),
+            };
+            ui.painter().add(shadow.as_shape(cell, Tokens::RADIUS - 2));
+            ui.painter().rect_filled(cell, Tokens::RADIUS - 2, tk.pill);
+        }
+        let ink = if on || r.hovered() {
+            tk.text
+        } else {
+            tk.text_dim
+        };
+        let align = egui::Align2::CENTER_CENTER;
+        line(ui, cell.center(), align, name, font.clone(), ink, w - 8.0);
+        focus_ring(ui, cell, &r);
+        if r.clicked() {
+            *now = i;
+        }
     }
-    let ink = if selected { tk.text } else { tk.text_dim };
-    ui.painter()
-        .text(rect.center(), egui::Align2::CENTER_CENTER, text, font, ink);
-    r
+    *now != before
 }
 
 #[cfg(test)]

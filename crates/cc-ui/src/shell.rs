@@ -1,6 +1,6 @@
 //! The bars around the canvas: top bar, toolbar, status bar. Windows and notices are in `overlay`.
 pub use crate::base::keycap;
-use crate::base::{hit, icon_at, icon_button, line, tab as tab_button, text_width, tip};
+use crate::base::{hit, icon_at, icon_button, line, segments, text_width, tip};
 pub use crate::overlay::{
     Command, Hit, Kind, Page, busy, command_palette, confirm, drag_label, drop_mark, pages,
     progress, step, toast, window,
@@ -28,9 +28,9 @@ pub struct Tab {
     pub title: String,
     pub sections: Vec<Section>,
 }
-pub const TOP_BAR: f32 = 40.0;
-pub const TOOLBAR: f32 = 40.0;
-pub const STATUS_BAR: f32 = 28.0;
+pub const TOP_BAR: f32 = 46.0;
+pub const TOOLBAR: f32 = 44.0;
+pub const STATUS_BAR: f32 = 34.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -50,6 +50,8 @@ pub(crate) fn tone(ui: &Ui, tone: Tone) -> (&'static str, Color32) {
         Tone::Error => ("error", tk.error),
     }
 }
+/// Height of what lies in the status bar.
+const CHIP: f32 = 24.0;
 /// One entry on the right of the status bar. With an id it can be clicked.
 #[derive(Clone, Debug)]
 pub struct Status {
@@ -61,14 +63,6 @@ fn row(ui: &mut Ui, rect: Rect, layout: Layout, add: impl FnOnce(&mut Ui)) {
     // Not a scope: the rows of a bar lie side by side and must not move the cursor of the bar.
     add(&mut ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout)));
 }
-fn vline(ui: &mut Ui, height: f32) {
-    let tk = Tokens::get(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(vec2(13.0, height), Sense::hover());
-    let (x, y) = (rect.center().x, rect.center().y);
-    let stroke = Stroke::new(1.0, tk.border);
-    ui.painter().vline(x, y - 8.0..=y + 8.0, stroke);
-}
-
 /// Bottom bar of a workspace: tabs (sheets, layers) on the left, status on the right. Returns the clicked id.
 pub fn status_bar(
     ui: &mut Ui,
@@ -80,12 +74,13 @@ pub fn status_bar(
     let mut clicked = None;
     egui::Panel::bottom("cc_status")
         .exact_size(STATUS_BAR)
+        .show_separator_line(false)
         .frame(Frame::NONE.fill(tk.app_bar))
         .show(ui, |ui| {
             let full = ui.max_rect();
             let mut rest = full.shrink2(vec2(4.0, 0.0));
             row(ui, rest, Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for s in items.iter().rev().filter(|s| !s.text.is_empty()) {
                     if status(ui, s) {
                         clicked = Some(s.id.clone());
@@ -101,7 +96,7 @@ pub fn status_bar(
                     .id_salt("status_tabs")
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             for (i, (name, color)) in tabs.iter().enumerate() {
                                 if status_tab(ui, name, *color, i == *selected) {
                                     *selected = i;
@@ -128,7 +123,9 @@ fn status(ui: &mut Ui, s: &Status) -> bool {
         // Positions change with every move of the pointer; their neighbours must stay where they are.
         width = (width / 24.0).ceil() * 24.0;
     }
-    let size = vec2(width, STATUS_BAR - 4.0);
+    let size = vec2(width + 4.0, CHIP);
+    // Every entry has its own plate, so that neighbours do not run into each other.
+    let back = ui.painter().add(egui::Shape::Noop);
     let (rect, clicked) = if s.id.is_empty() {
         let (rect, r) = ui.allocate_exact_size(size, Sense::hover());
         r.widget_info(|| WidgetInfo::labeled(Role::Label, true, &s.text));
@@ -138,7 +135,13 @@ fn status(ui: &mut Ui, s: &Status) -> bool {
         (r.rect, r.clicked())
     };
     let y = rect.center().y;
-    let x = rect.left() + 8.0;
+    let x = rect.left() + 10.0;
+    let fill = match s.tone {
+        Tone::Warning | Tone::Error => tk.panel.lerp_to_gamma(tone(ui, s.tone).1, 0.12),
+        _ => tk.panel,
+    };
+    let shape = egui::Shape::rect_filled(rect, Tokens::RADIUS, fill);
+    ui.painter().set(back, shape);
     if s.tone == Tone::Busy {
         let at = Rect::from_center_size(pos2(x + 6.0, y), Vec2::splat(12.0));
         egui::Spinner::new().color(tk.text_dim).paint_at(ui, at);
@@ -161,25 +164,24 @@ fn status_tab(ui: &mut Ui, name: &str, color: Option<Color32>, selected: bool) -
     let font = fonts::medium(ui.ctx(), Tokens::SMALL);
     let mark = if color.is_some() { 16.0 } else { 0.0 };
     let width = text_width(ui, name, font.clone()) + mark + 20.0;
-    let (rect, r) = ui.allocate_exact_size(vec2(width, STATUS_BAR), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(width + 4.0, CHIP), Sense::click());
     r.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, name));
     let p = ui.painter();
     if selected {
-        p.rect_filled(rect, 0.0, tk.panel);
-        let top = Rect::from_min_size(rect.min, vec2(rect.width(), 2.0));
-        p.rect_filled(top, 0.0, tk.accent);
+        let edge = Stroke::new(1.0, tk.border);
+        p.rect(rect, Tokens::RADIUS, tk.pill, edge, StrokeKind::Inside);
     } else if r.hovered() {
-        p.rect_filled(rect, 0.0, tk.hover);
+        p.rect_filled(rect, Tokens::RADIUS, tk.hover);
     }
     crate::base::focus_ring(ui, rect, &r);
     let y = rect.center().y;
     if let Some(color) = color {
-        let at = Rect::from_center_size(pos2(rect.left() + 15.0, y), Vec2::splat(9.0));
+        let at = Rect::from_center_size(pos2(rect.left() + 17.0, y), Vec2::splat(9.0));
         let edge = Stroke::new(1.0, tk.field_border);
-        p.rect(at, 2.0, color, edge, StrokeKind::Outside);
+        p.rect(at, 3.0, color, edge, StrokeKind::Outside);
     }
     let ink = if selected { tk.text } else { tk.text_dim };
-    let at = pos2(rect.left() + 10.0 + mark, y);
+    let at = pos2(rect.left() + 12.0 + mark, y);
     p.text(at, Align2::LEFT_CENTER, name, font, ink);
     r.clicked()
 }
@@ -217,7 +219,8 @@ pub fn top_bar(
         .workspaces
         .iter()
         .map(|w| text_width(ui, w, font.clone()) + 22.0)
-        .sum();
+        .sum::<f32>()
+        + 6.0;
     // The workspaces are the middle; when there is no room for both sides they win.
     let half = middle / 2.0 + 8.0;
     let left = Rect::from_min_max(inner.min, pos2(rect.center().x - half, inner.max.y));
@@ -327,15 +330,11 @@ pub fn top_bar(
             }
         }
     });
-    if middle > 0.0 && middle <= rect.width() {
+    if !bar.workspaces.is_empty() && middle <= rect.width() {
         let at = Rect::from_center_size(rect.center(), vec2(middle, Tokens::CONTROL));
         row(ui, at, Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (i, name) in bar.workspaces.iter().enumerate() {
-                if tab_button(ui, name, i == *workspace, Tokens::CONTROL).clicked() {
-                    *workspace = i;
-                }
-            }
+            let names = bar.workspaces;
+            segments(ui, "workspaces", Role::Tab, names, workspace, None);
         });
     }
     clicked
@@ -344,11 +343,7 @@ fn search_button(ui: &mut Ui, width: f32, key: &str) -> bool {
     let tk = Tokens::get(ui.ctx());
     let (rect, r) = ui.allocate_exact_size(vec2(width, Tokens::CONTROL), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, cc_look::text::t("search")));
-    let fill = if r.hovered() {
-        tk.hover
-    } else {
-        tk.control_fill
-    };
+    let fill = if r.hovered() { tk.hover } else { tk.panel };
     let edge = Stroke::new(1.0, tk.border);
     ui.painter()
         .rect(rect, Tokens::RADIUS, fill, edge, StrokeKind::Inside);
@@ -393,7 +388,7 @@ pub fn button_at(ctx: &egui::Context, id: &str) -> Option<egui::Rect> {
     let (pass, rect) = ctx.data(|d| d.get_temp::<(u64, egui::Rect)>(place_id(id)))?;
     (pass + 2 >= ctx.cumulative_pass_nr()).then_some(rect)
 }
-/// The 40 pt row of tools: tab names, icons in groups, and the labelled main action at the right. Tools that do
+/// The row of tools: tab names, icons in groups, and the labelled main action at the right. Tools that do
 /// not fit go to a menu. `main` is the id of one of the buttons; `key` gives the shortcut of an id.
 pub fn toolbar(
     ui: &mut Ui,
@@ -439,19 +434,38 @@ pub fn toolbar(
             .map(|s| s.buttons.iter().filter(own).collect())
             .filter(|g: &Vec<_>| !g.is_empty())
             .collect();
-        let (step, gap) = (Tokens::CONTROL + 2.0, 15.0);
+        // Each group lies on a plate of its own.
+        let (step, gap) = (Tokens::CONTROL, 14.0);
+        let plate = |ui: &Ui, place: egui::layers::ShapeIdx, rect: Option<Rect>| {
+            if let Some(rect) = rect {
+                let edge = Stroke::new(1.0, tk.border);
+                let back = egui::epaint::RectShape::new(
+                    rect.expand(2.0),
+                    Tokens::RADIUS + 2,
+                    tk.panel,
+                    edge,
+                    StrokeKind::Inside,
+                );
+                ui.painter().set(place, back);
+            }
+        };
         let total: f32 = groups.iter().map(|g| g.len() as f32 * step + gap).sum();
         let mut room = ui.available_width();
         if total > room {
             room -= step;
         }
         let mut hidden: Vec<&Button> = Vec::new();
-        for (i, group) in groups.iter().enumerate() {
-            let line = i > 0 || tabs.len() > 1;
-            if line && hidden.is_empty() && room >= gap + step {
-                vline(ui, TOOLBAR);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if tabs.len() < 2 {
+            // The first plate stands on the edge of the dock below.
+            ui.add_space(2.0 - gap / 2.0);
+        }
+        for group in &groups {
+            if hidden.is_empty() && room >= gap + step {
+                ui.add_space(gap / 2.0);
                 room -= gap;
             }
+            let (place, mut all) = (ui.painter().add(egui::Shape::Noop), None::<Rect>);
             for b in group {
                 if room < step || !hidden.is_empty() {
                     hidden.push(b);
@@ -460,9 +474,14 @@ pub fn toolbar(
                 room -= step;
                 let r = icon_button(ui, &b.icon, &b.label, &key(&b.id), b.enabled, b.active);
                 keep_place(ui, &b.id, r.rect);
+                all = Some(all.map_or(r.rect, |a| a.union(r.rect)));
                 if r.clicked() {
                     clicked = Some(b.id.clone());
                 }
+            }
+            plate(ui, place, all);
+            if all.is_some() {
+                ui.add_space(gap / 2.0);
             }
         }
         if hidden.is_empty() || ui.available_width() < Tokens::CONTROL {
@@ -490,18 +509,15 @@ fn tab_names(ui: &mut Ui, tabs: &[Tab], tab: &mut usize, room: f32) {
     }
     let font = fonts::medium(ui.ctx(), Tokens::BODY);
     let width = |t: &Tab| text_width(ui, &t.title, font.clone()) + 22.0;
-    if tabs.iter().map(width).sum::<f32>() <= room {
-        for (i, t) in tabs.iter().enumerate() {
-            if tab_button(ui, &t.title, i == *tab, 26.0).clicked() {
-                *tab = i;
-            }
-        }
+    if tabs.iter().map(width).sum::<f32>() + 6.0 <= room {
+        let names: Vec<&str> = tabs.iter().map(|t| t.title.as_str()).collect();
+        segments(ui, "toolbar_tabs", Role::Tab, &names, tab, None);
         return;
     }
     let Some(now) = tabs.get(*tab).filter(|t| width(t) <= room) else {
         return;
     };
-    let r = tab_button(ui, &now.title, true, 26.0);
+    let r = crate::forms::button(ui, &Tokens::get(ui.ctx()), &now.title, false);
     egui::Popup::menu(&r).show(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, t) in tabs.iter().enumerate() {
@@ -525,8 +541,8 @@ pub fn nav_bar(ui: &mut Ui, canvas: egui::Rect, items: &[(&str, &str, &str)]) ->
             Frame::NONE
                 .fill(tk.panel)
                 .stroke(Stroke::new(1.0, tk.border))
-                .corner_radius(Tokens::RADIUS_LG)
-                .inner_margin(Margin::same(2))
+                .corner_radius(Tokens::RADIUS + 2)
+                .inner_margin(Margin::same(3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;

@@ -5,7 +5,8 @@ use crate::parts_panel::scene;
 use cc_canvas::{View, board, schematic};
 use cc_look::{EdaTokens, Tokens};
 use cc_model::*;
-use egui::{Align2, FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, vec2};
+use cc_ui::dock;
+use egui::{FontId, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, vec2};
 
 /// The drawing the active tool makes from its points so far.
 fn drawing(l: &Library, pads: bool, now: Pt) -> Vec<DrawingKind> {
@@ -226,12 +227,6 @@ pub fn show(ui: &mut egui::Ui, rect: Rect, l: &mut Library, p: &Project, pads: b
 }
 /// What is shown here, in a corner of the view.
 fn caption(ui: &egui::Ui, rect: Rect, l: &Library, part: &Part, pads: bool) {
-    let t = if pads {
-        // The board is dark in both themes.
-        Tokens::dark()
-    } else {
-        Tokens::get(ui.ctx())
-    };
     let named = part.footprint.as_ref().map(|f| f.name.as_str());
     let text = match named.filter(|_| pads) {
         Some(n) if !n.is_empty() => format!("Footprint  {n}"),
@@ -247,10 +242,7 @@ fn caption(ui: &egui::Ui, rect: Rect, l: &Library, part: &Part, pads: bool) {
             Some(x) => format!("Symbol  unit {}", x.unit_title(l.unit)),
         },
     };
-    let painter = ui.painter_at(rect);
-    let at = rect.left_top() + vec2(Tokens::PAD, Tokens::PAD);
-    let font = FontId::proportional(Tokens::SMALL);
-    painter.text(at, Align2::LEFT_TOP, text, font, t.text_dim);
+    dock::caption(ui, rect, &text);
     let empty = if pads {
         part.footprint.is_none()
     } else {
@@ -262,13 +254,8 @@ fn caption(ui: &egui::Ui, rect: Rect, l: &Library, part: &Part, pads: bool) {
         } else {
             "No symbol. Add pins, or let the footprint wizard draw a box with a pin for every pad."
         };
-        let font = FontId::proportional(Tokens::BODY);
-        let width = (rect.width() - 48.0).max(80.0);
-        let galley = painter.layout(text.into(), font, t.text_dim, width);
-        let at = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
-        // Below the designator in the middle.
-        let at = at.translate(vec2(0.0, if pads { 0.0 } else { 48.0 }));
-        painter.galley(at.min, galley, t.text_dim);
+        let ink = Tokens::get(ui.ctx()).accent;
+        dock::placeholder(ui, rect, if pads { "footprint" } else { "ic" }, text, ink);
     }
 }
 /// What the active tool needs now, next to the pointer.

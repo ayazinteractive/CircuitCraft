@@ -8,7 +8,7 @@ use egui::{
 
 /// Room for the labels of the y axis; fixed, so stacked plots line up.
 const GUTTER: f32 = 64.0;
-const RIGHT: f32 = 12.0;
+const RIGHT: f32 = 20.0;
 const X_LABELS: f32 = 20.0;
 const LEGEND: f32 = 20.0;
 /// How far from a cursor line a press still takes hold of it.
@@ -544,7 +544,7 @@ fn x_axis(
         };
         let galley = painter.layout_no_wrap(text, FontId::proportional(TEXT), t.text_dim);
         let w = galley.size().x;
-        let left = (at - w / 2.0).min(area.right() - w - 2.0);
+        let left = (at - w / 2.0).min(area.right() - w - 8.0);
         if left > free {
             painter.galley(pos2(left, plot.bottom() + 4.0), galley, t.text_dim);
             free = left + w + 10.0;

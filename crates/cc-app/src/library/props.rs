@@ -469,20 +469,6 @@ fn drawing_rows(ui: &mut Ui, d: &mut Drawing, footprint: bool, notice: &mut Opti
     }
     length_row(ui, "Line width", &mut d.width, 0, notice);
 }
-/// Rows of one kind belong together; the margin is the dock's.
-pub(super) fn group(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
-    let pad = Tokens::PAD as i8;
-    let margin = egui::Margin {
-        left: pad,
-        right: pad,
-        top: 4,
-        bottom: 10,
-    };
-    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        body(ui);
-    });
-}
 pub fn show(ui: &mut Ui, s: &mut AppState, p: &Project) {
     if let Some(f) = s.library.footprint_file.poll() {
         match f {
@@ -528,7 +514,7 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
             Tone::Plain,
             "Library part. A change starts a copy for this project.",
         );
-        group(ui, |ui| add = push_button(ui, "Add to project", true));
+        dock::rows(ui, |ui| add = push_button(ui, "Add to project", true));
     }
     let mut steps = (false, false);
     let (mut unit, mut refused) = (None, None);
@@ -540,14 +526,14 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
         let notice = &mut refused;
         let l = &mut s.library;
         match sel {
-            None if l.tool != Tool::Select => group(ui, |ui| {
+            None if l.tool != Tool::Select => dock::rows(ui, |ui| {
                 let mut layer = l.layer.unwrap_or(F_SILK);
                 layer_row(ui, &mut layer);
                 l.layer = Some(layer);
                 ui.weak("The layer is for drawings in the footprint. Press Esc to stop drawing.");
             }),
             None => {
-                group(ui, |ui| part_rows(ui, &mut part));
+                dock::rows(ui, |ui| part_rows(ui, &mut part));
                 dock::section(ui, "Other fields", |ui| {
                     other_fields(ui, &mut part, &mut l.new_field, notice);
                 });
@@ -562,24 +548,24 @@ fn properties(ui: &mut Ui, s: &mut AppState, p: &Project) {
             Some(Sel::Pin(i)) => {
                 let units = unit_names(&part);
                 if let Some(x) = part.pins.get_mut(i) {
-                    group(ui, |ui| pin_rows(ui, x, &units, notice));
+                    dock::rows(ui, |ui| pin_rows(ui, x, &units, notice));
                 }
             }
             Some(Sel::Pad(i)) => {
                 let pads = part.footprint.as_mut().map(|f| &mut f.pads);
                 if let Some(x) = pads.and_then(|v| v.get_mut(i)) {
-                    group(ui, |ui| pad_rows(ui, x, notice));
+                    dock::rows(ui, |ui| pad_rows(ui, x, notice));
                 }
             }
             Some(Sel::Shape(i)) => {
                 if let Some(x) = part.drawings.get_mut(i) {
-                    group(ui, |ui| drawing_rows(ui, x, false, notice));
+                    dock::rows(ui, |ui| drawing_rows(ui, x, false, notice));
                 }
             }
             Some(Sel::Art(i)) => {
                 let all = part.footprint.as_mut().map(|f| &mut f.drawings);
                 if let Some(x) = all.and_then(|v| v.get_mut(i)) {
-                    group(ui, |ui| drawing_rows(ui, x, true, notice));
+                    dock::rows(ui, |ui| drawing_rows(ui, x, true, notice));
                 }
             }
         }
@@ -617,7 +603,7 @@ pub(super) fn finish(ui: &mut Ui, label: &str, ready: bool) -> Option<bool> {
 fn import_form(ui: &mut Ui, s: &mut AppState, mut path: String) {
     dock::title(ui, "Import KiCad file", None);
     let mut done = None;
-    group(ui, |ui| {
+    dock::rows(ui, |ui| {
         ui.weak(
             "Reads the parts of a .kicad_sym file, or one .kicad_mod footprint, into this project.",
         );
@@ -637,7 +623,7 @@ fn import_form(ui: &mut Ui, s: &mut AppState, mut path: String) {
 fn models_form(ui: &mut Ui, s: &mut AppState, mut path: String, mut found: Vec<(String, String)>) {
     dock::title(ui, "Attach model from file", None);
     let (mut done, mut picked) = (None, None);
-    group(ui, |ui| {
+    dock::rows(ui, |ui| {
         ui.weak("The model is copied into the part, so the file is not needed later.");
         let old = path.clone();
         if text_row(ui, "Path", &mut path) && path != old {
@@ -683,7 +669,7 @@ fn array_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut a: Array) {
     dock::title(ui, if a.pads { "Add pads" } else { "Add pins" }, None);
     let (mut done, mut refused) = (None, None);
     ui.push_id(a.pads, |ui| {
-        group(ui, |ui| {
+        dock::rows(ui, |ui| {
             let notice = &mut refused;
             count_row(ui, "Columns", &mut a.columns);
             count_row(ui, "Rows", &mut a.rows);
@@ -744,7 +730,7 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
     let old = w.clone();
     let (mut done, mut refused) = (None, None);
     let mut i = Family::ALL.iter().position(|f| *f == w.family).unwrap_or(0);
-    group(ui, |ui| {
+    dock::rows(ui, |ui| {
         if choice_row(ui, "Package", &Family::ALL.map(Family::label), &mut i)
             && let Some(f) = Family::ALL.get(i)
         {
@@ -753,7 +739,7 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
     });
     let f = w.family;
     ui.push_id(f.label(), |ui| {
-        group(ui, |ui| {
+        dock::rows(ui, |ui| {
             let notice = &mut refused;
             ui.weak("Dimensions from the datasheet in mm. A range is typed as 5.8-6.2.");
             let some = |ui: &mut Ui, counts: &[u32], pins: &mut u32| {
@@ -844,7 +830,7 @@ fn wizard_form(ui: &mut Ui, s: &mut AppState, p: &Project, mut w: Wizard) {
         s.warn(text);
     }
     let built = w.build();
-    group(ui, |ui| {
+    dock::rows(ui, |ui| {
         match &built {
             Ok(f) => {
                 if let Some(pad) = f.pads.first() {

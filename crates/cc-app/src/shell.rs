@@ -21,7 +21,7 @@ use std::path::PathBuf;
 const WORKSPACES: [&str; 5] = ["Schematic", "PCB", "Simulate", "3D", "Library"];
 const LIBRARY: usize = 4;
 /// Width of the assistant.
-const CHAT: f32 = 340.0;
+const CHAT: f32 = 360.0;
 /// The menu at the right of the top bar.
 const MENU: [&str; 10] = [
     "app.save_as",
@@ -594,7 +594,6 @@ impl App {
             self.tab = 0;
             self.s.pointer.away = true;
         }
-        line(ui);
         let tabs = self.tabs(self.workspace);
         let here = |id: &str| tabs.iter().any(|t| has(t, id));
         // The tab's own main action, or that of the workspace.
@@ -938,14 +937,6 @@ fn key_of(p: &prefs::Prefs, workspace: usize, id: &str) -> String {
     let keys = groups.iter().map(|g| p.key_text(&format!("{g}.{name}")));
     keys.into_iter().find(|k| !k.is_empty()).unwrap_or_default()
 }
-/// A 1 pt line under a bar.
-fn line(ui: &mut egui::Ui) {
-    let size = egui::vec2(ui.available_width(), 1.0);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let ink = Tokens::get(ui.ctx()).border;
-    ui.painter().rect_filled(rect, 0.0, ink);
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
@@ -1070,7 +1061,8 @@ impl App {
             _ => false,
         };
         let left = s.prefs.left_dock && self.workspace != 3;
-        let canvas = width - CHAT - 280.0 - if left { 240.0 } else { 0.0 };
+        let left = if left { cc_ui::dock::LEFT } else { 0.0 };
+        let canvas = width - CHAT - cc_ui::dock::RIGHT - left;
         s.chat.open && s.prefs.right_dock && !self.keep_right && !asks && canvas < 560.0
     }
 
@@ -1078,7 +1070,8 @@ impl App {
         let ctx = ui.ctx().clone();
         let t = Tokens::get(&ctx);
         Panel::top("cc_bars")
-            .frame(Frame::NONE.fill(t.toolbar))
+            .show_separator_line(false)
+            .frame(Frame::NONE.fill(t.app_bar))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.bars(ui);
@@ -1087,8 +1080,16 @@ impl App {
             Panel::right("cc_chat")
                 .exact_size(CHAT)
                 .resizable(false)
-                .frame(Frame::NONE.fill(t.panel))
-                .show(ui, |ui| chat::show(ui, &mut self.s));
+                .show_separator_line(false)
+                .frame(Frame::NONE.fill(t.app_bar).inner_margin(egui::Margin {
+                    left: 0,
+                    right: 8,
+                    top: 4,
+                    bottom: 8,
+                }))
+                .show(ui, |ui| {
+                    cc_ui::dock::surface(ui, |ui| chat::show(ui, &mut self.s))
+                });
         }
         if let Some(Window::Start(recent)) = &self.window {
             let title = self.s.session.project().name.clone();
@@ -1112,7 +1113,11 @@ impl App {
             return;
         }
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(t.canvas))
+            .frame(
+                Frame::NONE
+                    .fill(t.app_bar)
+                    .inner_margin(egui::Margin::symmetric(4, 0)),
+            )
             .show(ui, |ui| match self.workspace {
                 0 => schematic::show(ui, &mut self.s),
                 1 => pcb::show(ui, &mut self.s),

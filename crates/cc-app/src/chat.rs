@@ -933,7 +933,7 @@ fn ask(ui: &mut egui::Ui, s: &mut AppState) {
     };
     let mut answer = None;
     let what = names(request);
-    egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
+    cc_ui::dock::rows(ui, |ui| {
         ui.label(format!("The assistant wants to: {what}"));
         let text = requested(request);
         whole(ui, &text);
@@ -969,7 +969,7 @@ fn permission(ui: &mut egui::Ui, chat: &mut Chat) {
         return;
     };
     let mut answer_id: Option<Option<String>> = None;
-    egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
+    cc_ui::dock::rows(ui, |ui| {
         let more = if more > 0 {
             format!(" ({more} more after this)")
         } else {
@@ -1043,7 +1043,7 @@ fn login(ui: &mut egui::Ui, chat: &mut Chat) -> Option<Event> {
     let agents = chat.agents.as_deref().unwrap_or_default();
     let agent = chat.agent.and_then(|i| agents.get(i));
     let (mut method, mut event) = (None, None);
-    egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
+    cc_ui::dock::rows(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         cc_ui::forms::heading(ui, &format!("Sign in to {}", chat.name()));
         ui.add(egui::Label::new(why).wrap());
@@ -1098,22 +1098,19 @@ pub fn show(ui: &mut egui::Ui, s: &mut AppState) {
     let (sees, _) = screen(s);
     let chat = &mut s.chat;
     let mut set = None;
-    egui::Frame::NONE
-        .inner_margin(egui::Margin::symmetric(12, 0))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            cc_ui::forms::choice_row(ui, "Permission", &names, &mut s.prefs.permission);
-            for x in chat.settings.iter().filter(|_| chat.show_settings) {
-                let names: Vec<&str> = x.choices.iter().map(|c| c.1.as_str()).collect();
-                let now = x.choices.iter().position(|c| c.0 == x.now);
-                let mut now = now.unwrap_or(usize::MAX);
-                if cc_ui::forms::choice_row(ui, &x.name, &names, &mut now)
-                    && let Some(c) = x.choices.get(now)
-                {
-                    set = Some((x.id.clone(), c.0.clone()));
-                }
+    cc_ui::dock::rows(ui, |ui| {
+        cc_ui::forms::choice_row(ui, "Permission", &names, &mut s.prefs.permission);
+        for x in chat.settings.iter().filter(|_| chat.show_settings) {
+            let names: Vec<&str> = x.choices.iter().map(|c| c.1.as_str()).collect();
+            let now = x.choices.iter().position(|c| c.0 == x.now);
+            let mut now = now.unwrap_or(usize::MAX);
+            if cc_ui::forms::choice_row(ui, &x.name, &names, &mut now)
+                && let Some(c) = x.choices.get(now)
+            {
+                set = Some((x.id.clone(), c.0.clone()));
             }
-        });
+        }
+    });
     if let (Some((id, value)), Some(c)) = (set, &mut chat.client) {
         match c.set(&id, &value) {
             Ok(()) => {

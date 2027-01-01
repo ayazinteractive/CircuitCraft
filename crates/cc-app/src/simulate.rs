@@ -661,31 +661,33 @@ pub fn show(ui: &mut Ui, s: &mut AppState) {
     if !ui.ctx().text_edit_focused() {
         keep(s);
     }
-    let full = ui.available_rect_before_wrap();
-    if s.sim.strip_open {
-        let t = Tokens::get(ui.ctx());
-        egui::Panel::top("sim_strip")
-            .resizable(true)
-            .default_size(full.height() * 0.36)
-            .size_range(120.0..=(full.height() - 160.0).max(121.0))
-            .frame(egui::Frame::NONE.fill(t.canvas))
-            .show(ui, |ui| schematic(ui, s, &project, !stale));
-    }
-    if stale {
-        banner(ui, s.work.is_some());
-    }
-    if s.sim.family.is_some() {
-        let t = Tokens::get(ui.ctx());
-        egui::Panel::bottom("sim_family")
-            .resizable(true)
-            .default_size(216.0)
-            .size_range(110.0..=(full.height() * 0.6).max(111.0))
-            .frame(egui::Frame::NONE.fill(t.panel))
-            .show(ui, |ui| family::show(ui, &mut s.sim));
-    }
-    s.sim.view.area = Some(ui.available_rect_before_wrap());
-    centre(ui, s, stale);
-    view::copy(ui, &mut s.sim);
+    dock::stage(ui, |ui| {
+        let full = ui.available_rect_before_wrap();
+        if s.sim.strip_open {
+            let t = Tokens::get(ui.ctx());
+            egui::Panel::top("sim_strip")
+                .resizable(true)
+                .default_size(full.height() * 0.36)
+                .size_range(120.0..=(full.height() - 160.0).max(121.0))
+                .frame(egui::Frame::NONE.fill(t.canvas))
+                .show(ui, |ui| schematic(ui, s, &project, !stale));
+        }
+        if stale {
+            banner(ui, s.work.is_some());
+        }
+        if s.sim.family.is_some() {
+            let t = Tokens::get(ui.ctx());
+            egui::Panel::bottom("sim_family")
+                .resizable(true)
+                .default_size(216.0)
+                .size_range(110.0..=(full.height() * 0.6).max(111.0))
+                .frame(egui::Frame::NONE.fill(t.panel))
+                .show(ui, |ui| family::show(ui, &mut s.sim));
+        }
+        s.sim.view.area = Some(ui.available_rect_before_wrap());
+        centre(ui, s, stale);
+        view::copy(ui, &mut s.sim);
+    });
     s.sim.cursor = s.sim.axis.cursors[0];
 }
 
@@ -784,12 +786,13 @@ fn status(ui: &mut Ui, s: &mut AppState, p: &Arc<Project>, stale: bool) {
 }
 
 fn message(ui: &Ui, rect: Rect, text: &str, color: Color32) {
-    let font = FontId::proportional(Tokens::BODY);
-    let galley = ui
-        .painter()
-        .layout(text.into(), font, color, (rect.width() - 48.0).min(460.0));
-    let at = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size());
-    ui.painter().galley(at.min, galley, color);
+    let error = color == Tokens::get(ui.ctx()).error;
+    let (icon, ink) = if error {
+        ("error", color)
+    } else {
+        ("plot", Tokens::get(ui.ctx()).accent)
+    };
+    dock::placeholder(ui, rect, icon, text, ink);
 }
 
 fn centre(ui: &mut Ui, s: &mut AppState, stale: bool) {

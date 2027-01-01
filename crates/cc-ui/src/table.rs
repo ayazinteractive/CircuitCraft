@@ -20,6 +20,19 @@ pub fn table(
     rows: &[Vec<String>],
     selected: Option<usize>,
 ) -> Option<usize> {
+    if crate::dock::in_card(ui) {
+        rows_of(ui, id, columns, rows, selected)
+    } else {
+        crate::dock::card(ui, |ui| rows_of(ui, id, columns, rows, selected))
+    }
+}
+fn rows_of(
+    ui: &mut Ui,
+    id: &str,
+    columns: &[Column],
+    rows: &[Vec<String>],
+    selected: Option<usize>,
+) -> Option<usize> {
     let tk = Tokens::get(ui.ctx());
     let key = Id::unique(("cc_table", id));
     let mut sort = ui
@@ -39,7 +52,7 @@ pub fn table(
             (i, c, egui::Rect::from_min_size(min, vec2(w, rect.height())))
         })
     };
-    let (head, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    let (head, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
     for (i, c, cell) in cells(head) {
         let r = ui.interact(cell, key.with(i), Sense::click());
         let on = sort.is_some_and(|s| s.0 == i);

@@ -5,11 +5,11 @@ use egui::{
     Align, Align2, Color32, Frame, Key, Layout, Margin, Response, RichText, Role, ScrollArea,
     Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
-/// A 28 pt button; `primary` fills it with the accent color.
+/// A button; `primary` fills it with the accent color.
 pub(crate) fn button(ui: &mut Ui, tk: &Tokens, text: &str, primary: bool) -> Response {
     let font = fonts::medium(ui.ctx(), Tokens::BUTTON);
     let enabled = ui.is_enabled();
-    let width = (text_width(ui, text, font.clone()) + 24.0).max(56.0);
+    let width = (text_width(ui, text, font.clone()) + 28.0).max(64.0);
     let (rect, r) = ui.allocate_exact_size(vec2(width, Tokens::CONTROL), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
     let down = r.is_pointer_button_down_on();
@@ -27,15 +27,10 @@ pub(crate) fn button(ui: &mut Ui, tk: &Tokens, text: &str, primary: bool) -> Res
             (false, ..) => Color32::TRANSPARENT,
             (_, true, _) => tk.pressed,
             (_, _, true) => tk.hover,
-            _ if tk.dark => tk.raised,
-            _ => tk.control_fill,
+            _ => tk.raised,
         };
         let ink = if enabled { tk.text } else { tk.text_dim };
-        let edge = if tk.dark && enabled {
-            tk.pressed
-        } else {
-            tk.border
-        };
+        let edge = if enabled { tk.pressed } else { tk.border };
         (fill, ink, edge)
     };
     let p = ui.painter();
@@ -78,7 +73,7 @@ pub(crate) fn has_primary(ui: &Ui) -> bool {
     let last = ui.data(|d| d.get_temp::<u64>(primary_id()));
     last.is_some_and(|n| n + 1 >= ui.ctx().cumulative_frame_nr())
 }
-/// A 28 pt icon button with a tooltip; returns `true` when clicked.
+/// A icon button with a tooltip; returns `true` when clicked.
 pub fn icon_push(ui: &mut Ui, icon: &str, text: &str) -> bool {
     let enabled = ui.is_enabled();
     crate::base::icon_button(ui, icon, text, "", enabled, false).clicked()
@@ -90,7 +85,7 @@ pub fn heading(ui: &mut Ui, text: &str) {
     let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
     ui.label(RichText::new(text).font(font).color(tk.text));
 }
-/// A label on the left and a 28 pt control filling the rest of the width.
+/// A label on the left and a control filling the rest of the width.
 fn row<R>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui, &Tokens) -> R) -> R {
     row_of(ui, Tokens::CONTROL, label, control)
 }
@@ -137,7 +132,7 @@ struct Look<'a> {
     mono: bool,
     secret: bool,
 }
-/// A 28 pt text field with the given id, as wide as the space left.
+/// A text field with the given id, as wide as the space left.
 fn field(ui: &mut Ui, id: egui::Id, look: &Look, draft: &mut String, left: i8) -> Response {
     let tk = Tokens::get(ui.ctx());
     let focus = ui.memory(|m| m.has_focus(id));
@@ -158,7 +153,7 @@ fn field(ui: &mut Ui, id: egui::Id, look: &Look, draft: &mut String, left: i8) -
     };
     let margin = Margin {
         left,
-        right: 8 + unit as i8,
+        right: 10 + unit as i8,
         top: 0,
         bottom: 0,
     };
@@ -195,8 +190,17 @@ fn field(ui: &mut Ui, id: egui::Id, look: &Look, draft: &mut String, left: i8) -
         Stroke::new(width, edge),
         StrokeKind::Inside,
     );
+    if focus && !look.bad {
+        // A soft glow outside the edge.
+        ui.painter().rect_stroke(
+            rect,
+            Tokens::RADIUS,
+            Stroke::new(2.5, tk.accent.gamma_multiply(0.22)),
+            StrokeKind::Outside,
+        );
+    }
     if unit > 0.0 {
-        let at = pos2(rect.right() - 8.0, rect.center().y);
+        let at = pos2(rect.right() - 10.0, rect.center().y);
         ui.painter().text(
             at,
             Align2::RIGHT_CENTER,
@@ -221,7 +225,7 @@ fn draft_field(
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| now.to_owned());
     look.bad = draft != now && !good(&draft);
-    let r = field(ui, id, look, &mut draft, 8);
+    let r = field(ui, id, look, &mut draft, 10);
     r.widget_info(|| {
         let mut info = WidgetInfo::labeled(Role::TextInput, true, label);
         info.current_text_value = Some(draft.clone());
@@ -338,7 +342,7 @@ pub fn live_field(ui: &mut Ui, hint: &str, text: &mut String, take: bool) -> Res
         mono: false,
         secret: false,
     };
-    let r = field(ui, id, &look, text, 8);
+    let r = field(ui, id, &look, text, 10);
     named(&r, hint, text);
     if take {
         r.request_focus();
@@ -357,7 +361,7 @@ pub fn secret_row(ui: &mut Ui, label: &str, hint: &str, text: &mut String) -> bo
             mono: false,
             secret: true,
         };
-        let r = field(ui, id, &look, text, 8);
+        let r = field(ui, id, &look, text, 10);
         named(&r, label, if text.is_empty() { "" } else { "•••" });
         r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
     })
@@ -373,10 +377,10 @@ pub fn search_field(ui: &mut Ui, hint: &str, text: &mut String) -> Response {
         mono: false,
         secret: false,
     };
-    let mut r = field(ui, id, &look, text, 28);
+    let mut r = field(ui, id, &look, text, 32);
     named(&r, hint, text);
     let y = r.rect.center().y;
-    icon_at(ui, pos2(r.rect.left() + 15.0, y), "search", tk.text_dim);
+    icon_at(ui, pos2(r.rect.left() + 17.0, y), "search", tk.text_dim);
     if !text.is_empty() {
         let at = egui::Rect::from_center_size(pos2(r.rect.right() - 14.0, y), vec2(22.0, 22.0));
         let clear = ui.interact(at, id.with("clear"), Sense::click());
@@ -419,8 +423,8 @@ pub fn choice_row(ui: &mut Ui, label: &str, options: &[&str], index: &mut usize)
         } else {
             tk.text_dim
         };
-        let at = pos2(rect.left() + 8.0, rect.center().y);
-        let room = rect.width() - 32.0;
+        let at = pos2(rect.left() + 10.0, rect.center().y);
+        let room = rect.width() - 36.0;
         line(ui, at, Align2::LEFT_CENTER, text, fonts::body(), ink, room);
         let arrow = egui::Rect::from_center_size(
             pos2(rect.right() - 13.0, rect.center().y),
@@ -494,50 +498,9 @@ pub(crate) fn menu_row(ui: &mut Ui, text: &str, key: &str, chosen: bool) -> Resp
 }
 /// Two to four choices side by side.
 pub fn segmented_row(ui: &mut Ui, label: &str, options: &[&str], index: &mut usize) -> bool {
-    row(ui, label, |ui, tk| {
-        let before = *index;
-        let size = vec2(ui.available_width(), Tokens::CONTROL);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let edge = Stroke::new(1.0, tk.field_border);
-        ui.painter().rect(
-            rect,
-            Tokens::RADIUS,
-            tk.control_fill,
-            edge,
-            StrokeKind::Inside,
-        );
-        let width = (rect.width() - 4.0) / options.len().max(1) as f32;
-        for (i, option) in options.iter().enumerate() {
-            let min = rect.min + vec2(2.0 + width * i as f32, 2.0);
-            let cell = egui::Rect::from_min_size(min, vec2(width, rect.height() - 4.0));
-            let r = ui.interact(cell, ui.scope_id().with((label, i)), Sense::click());
-            let on = i == before;
-            r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *option));
-            if on {
-                ui.painter()
-                    .rect_filled(cell, Tokens::RADIUS - 2, tk.accent_soft);
-            }
-            let ink = if on || r.hovered() {
-                tk.text
-            } else {
-                tk.text_dim
-            };
-            let font = fonts::medium(ui.ctx(), Tokens::BODY);
-            line(
-                ui,
-                cell.center(),
-                Align2::CENTER_CENTER,
-                option,
-                font,
-                ink,
-                width - 8.0,
-            );
-            focus_ring(ui, cell, &r);
-            if r.clicked() {
-                *index = i;
-            }
-        }
-        *index != before
+    row(ui, label, |ui, _| {
+        let width = Some(ui.available_width());
+        crate::base::segments(ui, label, Role::RadioButton, options, index, width)
     })
 }
 pub fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
@@ -558,7 +521,7 @@ pub fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
         _ => (tk.control_fill, tk.control_border),
     };
     ui.painter()
-        .rect(mark, 4.0, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+        .rect(mark, 5.0, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
     if *value {
         let ink = if enabled { tk.on_accent } else { tk.text_dim };
         cc_look::icons::paint(ui, mark.shrink(2.0), "check", ink);
@@ -579,7 +542,9 @@ pub fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
 }
 /// A value that cannot be changed here, in a lower row than the fields.
 pub fn info_row(ui: &mut Ui, label: &str, value: &str) {
-    row_of(ui, 20.0, label, |ui, tk| {
+    row_of(ui, 22.0, label, |ui, tk| {
+        // In line with the text in the fields above and below.
+        ui.add_space(2.0);
         let text = RichText::new(value).size(Tokens::BODY).color(tk.text);
         // Can be marked and copied.
         ui.add(egui::Label::new(text).truncate().selectable(true));

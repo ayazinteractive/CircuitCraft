@@ -120,9 +120,16 @@ pub fn show(ui: &mut egui::Ui, chat: &mut Chat, p: &mut Prefs) {
         return;
     };
     let (mut close, mut go) = (false, None::<(usize, String)>);
-    egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
+    cc_ui::dock::rows(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        forms::heading(ui, &if s.url.is_empty() { "Connect another service".into() } else { format!("Connect {}", s.name) });
+        forms::heading(
+            ui,
+            &if s.url.is_empty() {
+                "Connect another service".into()
+            } else {
+                format!("Connect {}", s.name)
+            },
+        );
         let text = if s.url.starts_with("http://localhost") {
             "It runs on this computer, so nothing leaves it. Start it first."
         } else {
@@ -148,7 +155,12 @@ pub fn show(ui: &mut egui::Ui, chat: &mut Chat, p: &mut Prefs) {
                 () => "",
             };
             enter = forms::secret_row(ui, t("API key"), hint, &mut form.key);
-            ui.add(egui::Label::new(t("The key is kept in the keychain of your system, not in the project.")).wrap());
+            ui.add(
+                egui::Label::new(t(
+                    "The key is kept in the keychain of your system, not in the project.",
+                ))
+                .wrap(),
+            );
         }
         if !s.keys.is_empty() {
             ui.hyperlink_to(t("Get a key"), s.keys);

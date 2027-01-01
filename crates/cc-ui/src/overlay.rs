@@ -26,13 +26,14 @@ fn modal_in(ctx: &Context, id: Id, area: egui::Area) -> Modal {
     // Otherwise egui starts with 600 x 400 and cuts what is larger.
     Modal::new(id)
         .area(area.default_size(ctx.content_rect().size()))
-        .frame(raised(ctx))
+        // Cards inside stand out from it.
+        .frame(raised(ctx).fill(Tokens::get(ctx).panel))
         .backdrop_color(Color32::from_black_alpha(shade))
 }
 /// The title and the close button of a window; `true` when it was clicked.
 fn head(ui: &mut Ui, title: &str) -> bool {
     let tk = Tokens::get(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
     let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
     let at = rect.left_center() + vec2(16.0, 0.0);
     let room = rect.width() - 70.0;
@@ -96,10 +97,10 @@ pub fn pages(
     let tk = Tokens::get(ctx);
     let screen = ctx.content_rect().size();
     let size = vec2(
-        720.0_f32.min(screen.x - 40.0),
-        480.0_f32.min(screen.y - 40.0),
+        780.0_f32.min(screen.x - 40.0),
+        520.0_f32.min(screen.y - 40.0),
     );
-    let side = 180.0;
+    let side = 196.0;
     let mut close = false;
     let shown = modal(ctx, Id::unique(("cc_window", title))).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -115,7 +116,7 @@ pub fn pages(
         ui.painter()
             .rect_filled(left.shrink(1.0), corners, tk.app_bar);
         ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            let (at, _) = ui.allocate_exact_size(vec2(side, 48.0), Sense::hover());
+            let (at, _) = ui.allocate_exact_size(vec2(side, 50.0), Sense::hover());
             let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
             let at = at.left_center() + vec2(16.0, 0.0);
             line(
@@ -127,22 +128,20 @@ pub fn pages(
                 tk.text,
                 side - 24.0,
             );
-            Frame::NONE
-                .inner_margin(Margin::symmetric(4, 0))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for (i, p) in list.iter().enumerate() {
-                        let row = Entry {
-                            icon: p.icon,
-                            title: p.title,
-                            selected: i == *page,
-                            ..Default::default()
-                        };
-                        if tree::entry(ui, &row).clicked() {
-                            *page = i;
-                        }
+            Frame::NONE.inner_margin(Margin::ZERO).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (i, p) in list.iter().enumerate() {
+                    let row = Entry {
+                        icon: p.icon,
+                        title: p.title,
+                        selected: i == *page,
+                        ..Default::default()
+                    };
+                    if tree::entry(ui, &row).clicked() {
+                        *page = i;
                     }
-                });
+                }
+            });
         });
         *page = (*page).min(list.len().saturating_sub(1));
         let name = list.get(*page).map_or("", |p| p.title);
@@ -174,8 +173,8 @@ pub fn confirm(ctx: &Context, title: &str, text: &str, answers: &[&str]) -> Opti
     let mut got = None;
     let mut focused = false;
     let shown = modal(ctx, Id::unique("cc_confirm")).show(ctx, |ui| {
-        ui.set_width(400.0);
-        Frame::NONE.inner_margin(Margin::same(20)).show(ui, |ui| {
+        ui.set_width(420.0);
+        Frame::NONE.inner_margin(Margin::same(24)).show(ui, |ui| {
             let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
             ui.label(RichText::new(title).font(font).color(tk.text));
             ui.add(egui::Label::new(RichText::new(text).color(tk.text_dim)).wrap());
@@ -280,7 +279,7 @@ pub fn command_palette(
             let edit = ui.add_sized(
                 vec2(ui.available_width() - 16.0, 48.0),
                 egui::TextEdit::singleline(query)
-                    .font(egui::FontId::proportional(14.0))
+                    .font(egui::FontId::proportional(Tokens::HEADING))
                     .text_color(tk.text)
                     .hint_text(RichText::new(hint).color(tk.text_dim))
                     .align(Align2::LEFT_CENTER)
@@ -377,7 +376,7 @@ pub fn drag_label(ctx: &Context, at: egui::Pos2, text: &str) {
         .interactable(false)
         .fixed_pos(at + vec2(12.0, 8.0))
         .show(ctx, |ui| {
-            let frame = raised(ctx).inner_margin(Margin::symmetric(8, 4));
+            let frame = raised(ctx).inner_margin(Margin::symmetric(10, 6));
             frame.show(ui, |ui| ui.label(text));
         });
 }
@@ -385,8 +384,12 @@ pub fn drag_label(ctx: &Context, at: egui::Pos2, text: &str) {
 pub fn drop_mark(ui: &Ui, area: Rect) {
     let tk = Tokens::get(ui.ctx());
     let edge = Stroke::new(2.0, tk.accent);
-    ui.painter()
-        .rect_stroke(area.shrink(1.0), 0.0, edge, egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        area.shrink(1.0),
+        Tokens::RADIUS,
+        edge,
+        egui::StrokeKind::Inside,
+    );
 }
 /// The place of notices: the bottom center, above the status bar and the zoom buttons.
 fn bottom(ctx: &Context, id: &str, body: impl FnOnce(&mut Ui)) -> egui::Response {
@@ -395,7 +398,7 @@ fn bottom(ctx: &Context, id: &str, body: impl FnOnce(&mut Ui)) -> egui::Response
         .anchor(Align2::CENTER_BOTTOM, [0.0, -92.0])
         .show(ctx, |ui| {
             raised(ctx)
-                .inner_margin(Margin::symmetric(12, 6))
+                .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, body);
         })
         .response

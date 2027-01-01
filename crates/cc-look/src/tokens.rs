@@ -1,7 +1,8 @@
 use egui::Color32;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-/// The colors of the interface around the drawing. Surfaces from back to front: `control_fill`, `app_bar`, `panel`,
-/// `panel_header`, `raised`; `hover`, `pressed` and `accent_soft` lie on any of them.
+/// The colors of the interface around the drawing. Surfaces from back to front: `app_bar` is the ground, `panel` a dock
+/// on it, `group` a card in a dock, `control_fill` a field in a card; `raised` floats above them. `hover`, `pressed` and
+/// `accent_soft` lie on any of them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub dark: bool,
@@ -9,6 +10,11 @@ pub struct Tokens {
     pub toolbar: Color32,
     pub panel: Color32,
     pub panel_header: Color32,
+    /// A card that holds rows which belong together.
+    pub group: Color32,
+    /// The groove of a row of choices, and the chosen one in it.
+    pub track: Color32,
+    pub pill: Color32,
     /// Menus, dialogs, notices.
     pub raised: Color32,
     pub hover: Color32,
@@ -54,70 +60,78 @@ impl Tokens {
     pub const MENU_ROW: f32 = 26.0;
     /// Width of the label column in a property row.
     pub const LABEL: f32 = 88.0;
-    pub const RADIUS: u8 = 5;
-    pub const RADIUS_LG: u8 = 8;
+    pub const RADIUS: u8 = 8;
+    pub const RADIUS_LG: u8 = 12;
     pub const GAP: f32 = 8.0;
-    /// Space between the edge of a dock and its content.
+    /// Space between two surfaces, and between a dock and the cards in it.
+    pub const GUTTER: f32 = 8.0;
+    /// Space between the edge of a surface and its text.
     pub const PAD: f32 = 12.0;
     pub const ICON: f32 = 16.0;
-    pub const SMALL: f32 = 11.0;
-    pub const BODY: f32 = 12.0;
-    pub const BUTTON: f32 = 12.0;
-    pub const HEADING: f32 = 13.0;
+    pub const SMALL: f32 = 11.5;
+    pub const BODY: f32 = 13.0;
+    pub const BUTTON: f32 = 13.0;
+    pub const HEADING: f32 = 14.0;
     /// The title of a whole page.
-    pub const TITLE: f32 = 20.0;
+    pub const TITLE: f32 = 26.0;
     pub const fn dark() -> Self {
         Tokens {
             dark: true,
-            app_bar: h(0x1a1b1e),
-            toolbar: h(0x1f2023),
-            panel: h(0x1f2023),
-            panel_header: h(0x26282c),
-            raised: h(0x292b2f),
-            hover: h(0x2d2f34),
-            pressed: h(0x373a40),
-            border: h(0x33353b),
-            control_border: h(0x70747d),
-            field_border: h(0x3d4047),
+            app_bar: h(0x17181b),
+            toolbar: h(0x17181b),
+            panel: h(0x1e2024),
+            panel_header: h(0x2a2d32),
+            group: h(0x25272c),
+            track: h(0x25272c),
+            pill: h(0x3a3e46),
+            raised: h(0x2a2d32),
+            hover: h(0x2f3239),
+            pressed: h(0x3a3e46),
+            border: h(0x33363d),
+            control_border: h(0x777b85),
+            field_border: h(0x3c4048),
             text: h(0xe6e7ea),
-            text_dim: h(0xa1a5ae),
-            disabled: h(0x63676f),
-            accent: h(0x3b82f0),
-            accent_fill: h(0x2f6fe0),
-            accent_soft: h(0x1d2b42),
+            text_dim: h(0xa8acb6),
+            disabled: h(0x6b6f79),
+            accent: h(0x5a94f6),
+            accent_fill: h(0x3470e6),
+            accent_soft: h(0x21314d),
             on_accent: h(0xffffff),
-            control_fill: h(0x17181a),
+            control_fill: h(0x191b1e),
             warning: h(0xe2a94c),
-            error: h(0xf0706a),
+            error: h(0xf58a84),
             success: h(0x5dbb7d),
             agent: h(0x7c3aed),
-            canvas: h(0x141518),
-            grid: h(0x26282d),
+            canvas: h(0x111214),
+            grid: h(0x25272c),
             grid_major: h(0x363940),
         }
     }
     pub const fn light() -> Self {
         Tokens {
             dark: false,
-            app_bar: h(0xf4f5f6),
-            toolbar: h(0xfbfbfc),
-            panel: h(0xfbfbfc),
-            panel_header: h(0xf1f2f4),
+            app_bar: h(0xebedf1),
+            toolbar: h(0xebedf1),
+            panel: h(0xf7f8fa),
+            panel_header: h(0xeff1f4),
+            group: h(0xffffff),
+            track: h(0xdfe3e9),
+            pill: h(0xffffff),
             raised: h(0xffffff),
-            hover: h(0xeceef1),
-            pressed: h(0xdfe2e6),
-            border: h(0xdcdfe4),
-            control_border: h(0x868b95),
-            field_border: h(0xd9dce1),
+            hover: h(0xe3e7ed),
+            pressed: h(0xd5dae2),
+            border: h(0xdde0e6),
+            control_border: h(0x7f8590),
+            field_border: h(0xdadee5),
             text: h(0x1e2126),
-            text_dim: h(0x5c626d),
-            disabled: h(0x9a9fa9),
-            accent: h(0x1f66d8),
-            accent_fill: h(0x1f66d8),
-            accent_soft: h(0xe2ecfc),
+            text_dim: h(0x59606b),
+            disabled: h(0x979ca6),
+            accent: h(0x2563dc),
+            accent_fill: h(0x2563dc),
+            accent_soft: h(0xdfe9fd),
             on_accent: h(0xffffff),
-            control_fill: h(0xf1f2f5),
-            warning: h(0x8f5700),
+            control_fill: h(0xf4f5f8),
+            warning: h(0x875200),
             error: h(0xb3322b),
             success: h(0x23703a),
             agent: h(0x7c3aed),
@@ -162,10 +176,10 @@ impl Tokens {
             s.text_styles.insert(style, FontId::new(size, family));
         }
         s.spacing.item_spacing = vec2(Self::GAP, Self::GAP);
-        s.spacing.button_padding = vec2(10.0, 4.0);
+        s.spacing.button_padding = vec2(12.0, 5.0);
         s.spacing.interact_size.y = Self::CONTROL;
         s.spacing.window_margin = Margin::same(12);
-        s.spacing.menu_margin = Margin::same(4);
+        s.spacing.menu_margin = Margin::same(6);
         s.spacing.scroll = egui::style::ScrollStyle::floating();
         s.spacing.tooltip_width = 320.0;
 
@@ -185,10 +199,10 @@ impl Tokens {
         v.window_corner_radius = CornerRadius::same(Self::RADIUS_LG);
         v.menu_corner_radius = CornerRadius::same(Self::RADIUS_LG);
         let shadow = egui::Shadow {
-            offset: [0, 6],
-            blur: 20,
+            offset: [0, 10],
+            blur: 32,
             spread: 0,
-            color: egui::Color32::from_black_alpha(if self.dark { 110 } else { 36 }),
+            color: egui::Color32::from_black_alpha(if self.dark { 120 } else { 40 }),
         };
         (v.window_shadow, v.popup_shadow) = (shadow, shadow);
         v.selection.bg_fill = self.accent_soft;
@@ -394,8 +408,19 @@ mod tests {
     #[test]
     fn text_and_edges_are_readable_on_every_surface() {
         for t in [Tokens::dark(), Tokens::light()] {
-            let still = [t.app_bar, t.toolbar, t.panel, t.panel_header, t.raised];
-            let all = [&still[..], &[t.control_fill, t.hover, t.accent_soft]].concat();
+            let still = [
+                t.app_bar,
+                t.toolbar,
+                t.panel,
+                t.panel_header,
+                t.group,
+                t.raised,
+            ];
+            let all = [
+                &still[..],
+                &[t.control_fill, t.hover, t.track, t.accent_soft],
+            ]
+            .concat();
             for s in all {
                 for ink in [t.text, t.text_dim, t.warning, t.error, t.success] {
                     assert!(contrast(ink, s) >= 4.5, "{ink:?} on {s:?}");

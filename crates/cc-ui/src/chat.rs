@@ -102,10 +102,10 @@ pub fn chat(ui: &mut Ui, v: &View, draft: &mut String) -> Option<Event> {
                     event = hit.or(event);
                 });
                 if v.agent.is_none() {
-                    event = agents(ui, &tk, v).or(event);
+                    crate::dock::rows(ui, |ui| event = agents(ui, &tk, v).or(event.take()));
                 } else if v.count == 0 {
                     let hint = t("Ask it to draw, check, simulate or route this project.");
-                    ui.add(Label::new(body(hint, tk.text_dim)).wrap());
+                    crate::dock::empty(ui, hint, None);
                 }
             });
         let r = ui.scope(|ui| compose(ui, &tk, v, draft));
@@ -317,12 +317,15 @@ fn rich(ui: &Ui, tk: &Tokens, text: &str) -> egui::text::LayoutJob {
 fn fold(ui: &mut Ui, tk: &Tokens, name: &str, can: bool, add: impl FnOnce(&mut Ui, f32)) -> bool {
     let id = ui.scope_id().with("fold");
     let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
-    let size = vec2(ui.available_width(), Tokens::ROW);
+    let size = vec2(ui.available_width(), Tokens::CONTROL);
+    let back = ui.painter().add(egui::Shape::Noop);
     let r = if can {
         hit(ui, size, name, true, false)
     } else {
         ui.allocate_exact_size(size, Sense::hover()).1
     };
+    let plate = egui::Shape::rect_filled(r.rect, Tokens::RADIUS, tk.group);
+    ui.painter().set(back, plate);
     if can {
         if r.clicked() {
             open = !open;
@@ -348,7 +351,7 @@ fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item, busy: bool) -> Option<Event>
                 Frame::NONE
                     .fill(tk.accent_soft)
                     .corner_radius(Tokens::RADIUS_LG)
-                    .inner_margin(Margin::symmetric(10, 6))
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width() * 0.85);
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -363,7 +366,7 @@ fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item, busy: bool) -> Option<Event>
         Item::Thought(text) => {
             let name = t("Thoughts");
             let open = fold(ui, tk, name, true, |ui, room| {
-                let at = ui.max_rect().left_center();
+                let at = ui.max_rect().left_center() + vec2(10.0, 0.0);
                 let align = Align2::LEFT_CENTER;
                 line(ui, at, align, name, fonts::body(), tk.text_dim, room);
             });
@@ -388,13 +391,13 @@ fn show_item(ui: &mut Ui, tk: &Tokens, item: &Item, busy: bool) -> Option<Event>
             let open = fold(ui, tk, &name, !detail.is_empty(), |ui, room| {
                 let rect = ui.max_rect();
                 let y = rect.center().y;
-                icon_at(ui, pos2(rect.left() + 8.0, y), icon, ink);
+                icon_at(ui, pos2(rect.left() + 16.0, y), icon, ink);
                 let at = pos2(rect.left() + room, y);
                 let align = Align2::RIGHT_CENTER;
                 let dim = tk.text_dim;
                 let used = line(ui, at, align, text, fonts::body(), dim, room / 2.0);
-                let at = pos2(rect.left() + 22.0, y);
-                let room = room - used - 30.0;
+                let at = pos2(rect.left() + 32.0, y);
+                let room = room - used - 40.0;
                 let align = Align2::LEFT_CENTER;
                 line(ui, at, align, title, fonts::body(), tk.text, room);
             });
@@ -510,8 +513,8 @@ fn compose(ui: &mut Ui, tk: &Tokens, v: &View, draft: &mut String) -> Option<Eve
     Frame::NONE
         .fill(tk.control_fill)
         .stroke(Stroke::new(1.0, tk.field_border))
-        .corner_radius(Tokens::RADIUS)
-        .inner_margin(Margin::symmetric(8, 6))
+        .corner_radius(Tokens::RADIUS + 2)
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ScrollArea::vertical()
                 .id_salt("composer")

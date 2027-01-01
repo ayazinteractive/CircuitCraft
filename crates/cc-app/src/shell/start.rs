@@ -1,6 +1,6 @@
 //! The start page.
 use cc_look::{Tokens, fonts, text::t};
-use cc_ui::{forms, tree};
+use cc_ui::{dock, forms, tree};
 use egui::{Align, Frame, Layout, RichText, Ui};
 
 pub enum Event {
@@ -26,10 +26,10 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str, setup: &Setup
     let tk = Tokens::get(ui.ctx());
     let mut event = None;
     egui::CentralPanel::default()
-        .frame(Frame::NONE.fill(tk.panel))
+        .frame(Frame::NONE.fill(tk.app_bar))
         .show(ui, |ui| {
             let full = ui.max_rect();
-            let width = 560.0_f32.min(full.width() - 48.0);
+            let width = 860.0_f32.min(full.width() - 48.0);
             let mut column = full;
             column.min.x = full.center().x - width / 2.0;
             column.max.x = full.center().x + width / 2.0;
@@ -70,46 +70,52 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str, setup: &Setup
                 if let Some(e) = missing(ui, setup) {
                     event = Some(e);
                 }
-                let head = |ui: &mut Ui, text| {
-                    let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
-                    ui.label(RichText::new(t(text)).font(font).color(tk.text));
-                    ui.add_space(6.0);
+                let wide = ui.available_width() >= 640.0;
+                let (mut left, mut right) = (None, None);
+                let mut recents = |ui: &mut Ui| {
+                    list(ui, "Recent projects", |ui| {
+                        if recent.is_empty() {
+                            let text = t("Projects you save or open appear here.");
+                            Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(16, 10))
+                                .show(ui, |ui| ui.label(RichText::new(text).color(tk.text_dim)));
+                        }
+                        for (path, exists) in recent {
+                            if project(ui, path, *exists) {
+                                left = Some(Event::Open(path.clone()));
+                            }
+                        }
+                    });
                 };
-                head(ui, "Examples");
-                let mut wide = ui.available_rect_before_wrap();
-                wide = wide.expand2(egui::vec2(12.0, 0.0));
-                let mut list = ui.new_child(egui::UiBuilder::new().max_rect(wide));
-                for (n, x) in super::examples::ALL.iter().enumerate() {
-                    let row = tree::Entry {
-                        icon: x.icon,
-                        title: x.title,
-                        detail: x.detail,
-                        tall: true,
-                        ..Default::default()
-                    };
-                    if tree::entry(&mut list, &row).clicked() {
-                        event = Some(Event::Example(n));
-                    }
+                let mut examples = |ui: &mut Ui| {
+                    list(ui, "Examples", |ui| {
+                        for (n, x) in super::examples::ALL.iter().enumerate() {
+                            let row = tree::Entry {
+                                icon: x.icon,
+                                title: x.title,
+                                detail: x.detail,
+                                tall: true,
+                                ..Default::default()
+                            };
+                            if tree::entry(ui, &row).clicked() {
+                                right = Some(Event::Example(n));
+                            }
+                        }
+                    });
+                };
+                if wide {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    ui.columns(2, |c| {
+                        recents(&mut c[0]);
+                        examples(&mut c[1]);
+                    });
+                } else {
+                    recents(ui);
+                    ui.add_space(8.0);
+                    examples(ui);
                 }
-                ui.add_space(list.min_rect().height());
                 ui.add_space(20.0);
-                head(ui, "Recent projects");
-                if recent.is_empty() {
-                    let text = t("Projects you save or open appear here.");
-                    ui.label(RichText::new(text).color(tk.text_dim));
-                }
-                // The icons of the rows line up with the text above.
-                let mut rows = ui
-                    .available_rect_before_wrap()
-                    .expand2(egui::vec2(12.0, 0.0));
-                rows.max.y = f32::INFINITY;
-                let mut list = ui.new_child(egui::UiBuilder::new().max_rect(rows));
-                for (path, exists) in recent {
-                    if project(&mut list, path, *exists) {
-                        event = Some(Event::Open(path.clone()));
-                    }
-                }
-                ui.add_space(list.min_rect().height() + 20.0);
+                event = left.or(right).or(event.take());
             };
             ui.scope_builder(area, |ui| {
                 egui::ScrollArea::vertical()
@@ -121,6 +127,26 @@ pub fn show(ui: &mut Ui, recent: &[(String, bool)], current: &str, setup: &Setup
             });
         });
     event
+}
+/// Entries in a card below their title.
+fn list(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    let tk = Tokens::get(ui.ctx());
+    dock::card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let font = fonts::semibold(ui.ctx(), Tokens::HEADING);
+        Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 16,
+                right: 16,
+                top: 14,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.label(RichText::new(t(title)).font(font).color(tk.text));
+            });
+        body(ui);
+        ui.add_space(8.0);
+    });
 }
 /// What is not installed, what that means and how to get it.
 fn missing(ui: &mut Ui, setup: &Setup) -> Option<Event> {
@@ -136,18 +162,13 @@ fn missing(ui: &mut Ui, setup: &Setup) -> Option<Event> {
         return None;
     }
     let mut event = None;
-    let tk = Tokens::get(ui.ctx());
-    let edge = egui::Stroke::new(1.0, tk.border);
-    Frame::NONE
-        .stroke(edge)
-        .corner_radius(Tokens::RADIUS_LG)
-        .inner_margin(egui::Margin::symmetric(4, 8))
-        .show(ui, |ui| {
+    dock::card(ui, |ui| {
+        Frame::NONE.inner_margin(12).show(ui, |ui| {
             for (_, text) in lines.iter().filter(|l| gone(l.0)) {
-                cc_ui::dock::note(ui, cc_ui::shell::Tone::Warning, text);
+                dock::note(ui, cc_ui::shell::Tone::Warning, text);
             }
+            ui.add_space(Tokens::GAP);
             ui.horizontal(|ui| {
-                ui.add_space(30.0);
                 if forms::push_button(ui, t("Check again"), false) {
                     event = Some(Event::Check);
                 }
@@ -156,7 +177,8 @@ fn missing(ui: &mut Ui, setup: &Setup) -> Option<Event> {
                 }
             });
         });
-    ui.add_space(20.0);
+    });
+    ui.add_space(12.0);
     event
 }
 /// A project folder with its name and where it is. `true` when clicked.
