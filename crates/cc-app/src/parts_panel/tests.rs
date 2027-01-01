@@ -30,7 +30,7 @@ fn index(name: &str) -> Option<cc_library::Index> {
     };
     let index = cc_library::Index::open(&folders, &dir.join("cache"), &Cancel::default()).unwrap();
     // Single parts are read later, so the caller removes the folder.
-    (!index.entries.is_empty()).then_some(index)
+    index.has_installed().then_some(index)
 }
 fn request(query: &str, family: Option<Family>) -> find::Request {
     find::Request {

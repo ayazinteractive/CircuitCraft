@@ -241,7 +241,7 @@ pub fn installed(id: &str) -> Option<Res<Part>> {
 fn load(id: &str, footprint: Option<&str>, cancel: &Cancel) -> Res<Part> {
     let index = index_of(&[Some(id), footprint], cancel)?;
     if index.entry(id).is_none() {
-        let hint = if index.entries.is_empty() {
+        let hint = if !index.has_installed() {
             "no installed KiCad libraries were found"
         } else {
             "look it up with library.search"
@@ -522,7 +522,7 @@ mod tests {
     }
     /// False with a note when KiCad is not installed.
     fn installed_libraries() -> bool {
-        let found = index(&Cancel::default()).is_ok_and(|i| !i.entries.is_empty());
+        let found = index(&Cancel::default()).is_ok_and(|i| i.has_installed());
         if !found {
             eprintln!("skipped: no KiCad libraries installed");
         }
